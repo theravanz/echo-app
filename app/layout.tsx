@@ -38,6 +38,10 @@ export default function RootLayout({
       data-scroll-behavior="smooth"
     >
       <body className="min-h-full flex flex-col">
+        {/* OTA: ловим CSP/hydration-ошибки до того, как React вызовет эффекты.
+            Обычный same-origin <script> (не next/script): next/script вставляет
+            inline-бутстрап, который после OTA блокируется CSP. */}
+        <script src="/ota-startup-health.js" />
         {/* Мост console.* → logcat/Console (диагностика на устройстве). */}
         <LogBridge />
         {/* OTA: notifyReady на старте + тихая проверка manifest.json из Supabase. */}

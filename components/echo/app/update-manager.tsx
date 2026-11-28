@@ -5,8 +5,10 @@
  *
  * Монтируется один раз в корневом layout. Логика:
  *  1. При старте подтверждаем текущий бандл (`notifyReady`) — это heartbeat
- *     tauri-plugin-hotswap: если новый бандл «сломался», следующий запуск
- *     автоматически откатится на предыдущую версию.
+ *     tauri-plugin-hotswap. Подтверждаем не сразу, а после загрузки и
+ *     короткого health-check: CSP-блокировка скриптов, ошибка загрузки чанка
+ *     или падение Flight-стрима оставляют бандл неподтверждённым, и плагин
+ *     откатывается на предыдущую версию по grace period.
  *  2. Раз в N часов (и при возврате в приложение) проверяем manifest.json
  *     в Supabase Storage с `?t=Date.now()` — CDN не должен отдавать старый
  *     манифест.
@@ -50,6 +52,27 @@ import { cn } from "@/lib/utils";
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 часов
 /** Не дёргаем сеть в первые секунды запуска — приложение и так грузится. */
 const STARTUP_DELAY_MS = 5_000;
+/** Даём hydration и Flight-стриму время «упасть» до подтверждения бандла. */
+const CONFIRM_SETTLE_MS = 3_000;
+/** Если `load` так и не наступил — бандл, скорее всего, завис; не подтверждаем. */
+const CONFIRM_LOAD_TIMEOUT_MS = 15_000;
+
+/**
+ * Состояние, которое заполняет `public/ota-startup-health.js` — он грузится
+ * синхронно до inline Flight-скриптов и успевает поймать ошибки, случающиеся
+ * до useEffect.
+ */
+type StartupHealthState = {
+  startedAt: number;
+  brokenReason: string | null;
+  markBroken: (reason: string) => void;
+};
+
+declare global {
+  interface Window {
+    __echoOtaStartupHealth?: StartupHealthState;
+  }
+}
 
 export function UpdateManager() {
   const pathname = usePathname();
@@ -207,11 +230,62 @@ export function UpdateManager() {
   // Heartbeat подтверждает текущий бандл независимо от авторизации: если
   // пользователь вышел из аккаунта, рабочий OTA-бандл не должен откатываться
   // после двух запусков.
+  //
+  // Подтверждаем не сразу: `public/ota-startup-health.js` грузится синхронно
+  // до inline Flight-скриптов и слушает CSP-нарушения, ошибки загрузки
+  // скриптов и падение Flight-стрима ещё до hydration. Здесь ждём `load` +
+  // settle и подтверждаем только здоровый бандл; сломанный откатится по
+  // grace period.
   useEffect(() => {
     if (!OTA_ENABLED || !isTauri()) return;
-    void notifyReady().catch((error) => {
-      console.warn("[OTA] notifyReady failed:", error);
-    });
+
+    const health = window.__echoOtaStartupHealth;
+    let cancelled = false;
+    let confirmed = false;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let loadTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const confirm = () => {
+      if (cancelled || confirmed) return;
+      confirmed = true;
+
+      // Bootstrap-скрипт обязателен: без него мы не видели ранние CSP- и
+      // hydration-ошибки. Fail-safe: не подтверждаем бандл.
+      if (!health) {
+        console.warn("[OTA] startup health tracker is missing; bundle not confirmed");
+        return;
+      }
+      if (health.brokenReason) return;
+
+      void notifyReady()
+        .then(() => console.info("[OTA] bundle confirmed as ready"))
+        .catch((error) => console.warn("[OTA] notifyReady failed:", error));
+    };
+
+    const scheduleConfirm = () => {
+      if (cancelled || confirmed || settleTimer) return;
+      settleTimer = setTimeout(confirm, CONFIRM_SETTLE_MS);
+    };
+
+    if (document.readyState === "complete") {
+      scheduleConfirm();
+    } else {
+      window.addEventListener("load", scheduleConfirm, { once: true });
+      loadTimeoutTimer = setTimeout(() => {
+        if (document.readyState === "loading") {
+          health?.markBroken("document did not finish loading");
+        } else {
+          scheduleConfirm();
+        }
+      }, CONFIRM_LOAD_TIMEOUT_MS);
+    }
+
+    return () => {
+      cancelled = true;
+      if (settleTimer) clearTimeout(settleTimer);
+      if (loadTimeoutTimer) clearTimeout(loadTimeoutTimer);
+      window.removeEventListener("load", scheduleConfirm);
+    };
   }, []);
 
   useEffect(() => {
