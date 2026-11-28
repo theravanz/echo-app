@@ -30,7 +30,14 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -104,6 +111,98 @@ function expandHome(p) {
   if (p === "~") return os.homedir();
   if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
   return p;
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Inline-скрипты и CSP
+// ────────────────────────────────────────────────────────────────────
+//
+// Tauri вычисляет CSP-хеши inline-скриптов из HTML, встроенного в нативный
+// бинарник, и добавляет их в заголовок `Content-Security-Policy`
+// (`script-src 'self' 'sha256-…'`). После OTA HTML берётся из нового бандла,
+// и его inline-скрипты (`self.__next_f.push(...)`) имеют другие хеши —
+// WebView их блокирует, React не гидрируется, а Flight-клиент падает с
+// `Error: Connection closed.`
+//
+// Поэтому перед упаковкой выносим все исполняемые inline-скрипты в отдельные
+// файлы внутри бандла: они загружаются как обычные same-origin скрипты и
+// проходят строгий `script-src 'self'` без ослабления CSP.
+const INLINE_SCRIPTS_DIR = "_ota-inline";
+const JS_MIME_RE = /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)$/i;
+
+function scriptType(attrs) {
+  const match = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+  if (!match) return "";
+  return (match[1] ?? match[2] ?? match[3] ?? "").trim().toLowerCase();
+}
+
+/** Выполняет ли браузер скрипт с такими атрибутами (а не читает как данные). */
+function isExecutableScript(attrs) {
+  const type = scriptType(attrs);
+  return type === "" || type === "module" || JS_MIME_RE.test(type);
+}
+
+function walkFiles(dir, predicate, result = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkFiles(full, predicate, result);
+    else if (entry.isFile() && predicate(entry.name)) result.push(full);
+  }
+  return result;
+}
+
+/**
+ * Заменяет `<script>code</script>` на `<script src="/_ota-inline/<hash>.js">`.
+ * Возвращает статистику и список HTML-файлов, где inline-скрипты остались.
+ */
+function externalizeInlineScripts(rootDir) {
+  const htmlFiles = walkFiles(rootDir, (name) => name.endsWith(".html"));
+  const written = new Set();
+  let replaced = 0;
+
+  for (const file of htmlFiles) {
+    const source = readFileSync(file, "utf8");
+    let changed = false;
+
+    const output = source.replace(
+      /<script\b([^>]*)>([\s\S]*?)<\/script>/gi,
+      (tag, attrs, body) => {
+        if (/\bsrc\s*=/i.test(attrs)) return tag;
+        if (!body.trim()) return tag;
+        if (!isExecutableScript(attrs)) return tag;
+
+        const hash = createHash("sha256").update(body).digest("hex").slice(0, 16);
+        const relative = `${INLINE_SCRIPTS_DIR}/${hash}.js`;
+        const target = path.join(rootDir, relative);
+        if (!written.has(target)) {
+          mkdirSync(path.dirname(target), { recursive: true });
+          writeFileSync(target, body);
+          written.add(target);
+        }
+
+        replaced += 1;
+        changed = true;
+        // attrs уже содержит ведущий пробел, если он непустой.
+        return `<script${attrs} src="/${relative}"></script>`;
+      },
+    );
+
+    if (changed) writeFileSync(file, output);
+  }
+
+  const leftovers = [];
+  for (const file of htmlFiles) {
+    const html = readFileSync(file, "utf8");
+    for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      const [, attrs, body] = match;
+      if (!/\bsrc\s*=/i.test(attrs) && body.trim() && isExecutableScript(attrs)) {
+        leftovers.push(path.relative(rootDir, file));
+        break;
+      }
+    }
+  }
+
+  return { htmlFiles: htmlFiles.length, replaced, files: written.size, leftovers };
 }
 
 /** Достаём строку `RW...` из .pub Tauri (base64 всего файла) или minisign .pub. */
@@ -193,6 +292,21 @@ if (skipBuild) {
   if (!existsSync(path.join(OUT_DIR, "index.html"))) {
     fail("После сборки out/index.html не найден. Проверь next.config output: 'export'.");
   }
+}
+
+// Tauri добавляет в CSP хеши inline-скриптов из встроенного HTML. После OTA
+// HTML другой, поэтому его inline-скрипты должны быть вынесены в файлы.
+log("Выносим inline-скрипты из HTML (совместимость с CSP script-src 'self')…");
+const inline = externalizeInlineScripts(OUT_DIR);
+log(
+  `HTML: ${inline.htmlFiles}, inline-скриптов заменено: ${inline.replaced}, ` +
+    `создано файлов: ${inline.files}`,
+);
+if (inline.leftovers.length > 0) {
+  fail(
+    `В HTML остались исполняемые inline-скрипты: ${inline.leftovers.join(", ")}.\n` +
+      `Их заблокирует CSP Tauri (script-src 'self') после OTA.`,
+  );
 }
 
 // ────────────────────────────────────────────────────────────────────

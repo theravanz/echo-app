@@ -118,10 +118,15 @@ pnpm deploy:ota -- --min-native=0.4.0
 Что произойдёт:
 
 1. `pnpm build` → `out/` (Next.js static export).
-2. `out/` упаковывается в `.ota-build/echo-web-<version>-seq<N>.tar.gz`
+2. Inline-скрипты Next.js (`self.__next_f.push(...)`) выносятся из всех
+   `*.html` в отдельные файлы `out/_ota-inline/<hash>.js`. Это обязательно:
+   Tauri вшивает в CSP хеши inline-скриптов **встроенного** HTML, а после OTA
+   HTML другой — иначе WebView блокирует их (`script-src`), React не
+   гидрируется, а консоль сыпет `Error: Connection closed.`
+3. `out/` упаковывается в `.ota-build/echo-web-<version>-seq<N>.tar.gz`
    (`index.html` в корне архива).
-3. Архив подписывается `tauri signer sign`.
-4. Генерируется `manifest.json`:
+4. Архив подписывается `tauri signer sign`.
+5. Генерируется `manifest.json`:
    ```json
    {
      "version": "0.2.7-ota.1",
@@ -136,9 +141,9 @@ pnpm deploy:ota -- --min-native=0.4.0
      "sha256": "..."
    }
    ```
-5. Архив → `bundles/...`, манифест → `manifest.json` и
+6. Архив → `bundles/...`, манифест → `manifest.json` и
    `manifests/seq-N.json`.
-6. Только после успешной загрузки обновляется `ota-version.json`
+7. Только после успешной загрузки обновляется `ota-version.json`
    (sequence увеличивается на 1).
 
 `sequence` — единственное поле, по которому плагин сравнивает версии.
@@ -206,6 +211,7 @@ curl -sI "https://<project>.supabase.co/storage/v1/object/public/echo-ota/bundle
 | `signature verification failed` | Публичный ключ в `tauri.conf.json` не соответствует приватному ключу, которым подписан архив. Скрипт проверяет это заранее. |
 | Обновление не приходит после публикации | CDN закэшировал `manifest.json`. Проверь `Cache-Control: max-age=0`; клиент дополнительно шлёт `?t=`. |
 | `CORS` в консоли WebView | Бакет должен быть **public**; Supabase Storage отдаёт `Access-Control-Allow-Origin` для публичных объектов. |
+| `Refused to execute a script… script-src` и `Unhandled Promise Rejection: Error: Connection closed.` после OTA | CSP Tauri содержит хеши inline-скриптов **встроенного** HTML, а в OTA-бандле они другие. `deploy:ota` выносит их в `/_ota-inline/*.js`; пересобери и опубликуй бандл. Уже сломанный клиент откатится по grace period (2 запуска) либо после переустановки. |
 | После `pnpm install` dev-сервер сыпет stale-chunk ошибками | Перезапусти `pnpm dev` / `pnpm tauri dev` (Next.js Turbopack кэш). |
 | `sequence` не растёт | `ota-version.json` обновляется только после успешной загрузки. Проверь, что скрипт дошёл до конца. |
 | Старая нативная версия не получает OTA | Это ожидаемо: `min_binary_version` выше. Покажи пользователю ссылку на установщик. |
