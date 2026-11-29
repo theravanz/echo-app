@@ -1,288 +1,150 @@
+[English](README.md) | [Русский](README.ru.md)
+
 # Echo Messenger
 
-Кроссплатформенный защищённый мессенджер с E2EE, звонками и FCM-пушами. Стек: Next.js 16 + React 19 + Tauri 2 (Rust) + Supabase.
+Cross-platform end-to-end-encrypted messenger with voice/video calls, group chats, OTA-updatable frontend and FCM push notifications. Built with Next.js 16 + React 19 + Tauri 2 (Rust) + Supabase.
 
-## Стек
+> Status: active development, version `0.3.3`. See [CHANGELOG.md](CHANGELOG.md) for the full history.
+
+## Features
+
+- **E2EE messaging** — X25519 + `crypto_box`, BIP-39 seed phrase; message content is never stored in plaintext.
+- **Encrypted local database** — the entire `echo.db` is encrypted with SQLCipher (device-bound key via Argon2id + HKDF-SHA256); a separate Vault layer encrypts sensitive rows (seed, tokens, OTP).
+- **Authentication** — Supabase Auth (phone / email), keys held in the encrypted Vault; 12-word recovery key.
+- **Real-time chats** — Supabase Realtime with a polling fallback and an offline outbox queue (local temp-id).
+- **Cache-first startup** — chat list and history render instantly from the SQLCipher cache; network sync happens afterwards and is skipped entirely when offline.
+- **Group chats** — roles (owner/admin/member), group management, adding members to existing groups, group media, and server-side invite privacy (`everyone / contacts / nobody`).
+- **Mutual contacts** — invite permissions based on mutually saved contacts, enforced on the server.
+- **QR device pairing** — desktop ↔ mobile via ephemeral X25519.
+- **WebRTC calls** — SVC (`L3T3_KEY`), codec priority AV1 > VP9 > H.264, min 500 kbps; call logs stored as `messages.type = call_log`.
+- **FCM data-only push** — high-priority, content-free notifications for messages and incoming calls (Supabase Edge Functions + FCM HTTP v1).
+- **Secure media** — media encrypted with a DH-derived key; private storage buckets with signed-URL fallback for legacy files.
+- **Themes & UI** — CSS-variable theming, glassmorphism, chat wallpapers, color overrides, light/dark.
+- **Stickers** — `webp`, `tgs` (zstd), `webm`, `png`, decoded in Rust and rendered on `<canvas>`.
+- **Link previews** — YouTube + Microlink.
+- **Public profiles** — `/p?u=<username>`.
+- **OTA frontend updates** — signed (minisign) bundles delivered via `tauri-plugin-hotswap`, no native rebuild required (see [OTA.md](OTA.md)).
+## Tech Stack
 
 - **Frontend**: Next.js 16, React 19, TypeScript
-- **UI**: Tailwind CSS 4, shadcn/ui (Radix UI), Framer Motion, postprocessing
-- **3D / FX**: `three`, `@react-three/fiber`
-- **Backend**: Supabase (PostgreSQL + Realtime + Auth + Edge Functions)
-- **Desktop Runtime**: Tauri 2 (Rust)
-- **Crypto**: `tweetnacl` (x25519/crypto_box), `bip39`, AES-256-GCM vault
-- **Push**: Supabase Edge Functions + FCM HTTP v1 (`send-message-push`, `send-call-push`)
-- **Local Storage**: `rusqlite` (SQLite) + `@tauri-apps/plugin-sql`
-- **Notifications**: `@tauri-apps/plugin-notification`, `sonner`
-- **Media**: `music-metadata`, `zstd` (TGS), `image` (webp/png/jpeg)
-- **Icons**: Tabler Icons (`react-icons/tb`), Lucide React
+- **UI**: Tailwind CSS 4, shadcn/ui (Radix UI), Framer Motion, `three` / `@react-three/fiber`
+- **Desktop/Mobile runtime**: Tauri 2 (Rust, edition 2021, **Rust 1.88+**)
+- **Backend**: Supabase (PostgreSQL + Realtime + Auth + Edge Functions + Storage)
+- **Local storage**: `rusqlite` (bundled SQLCipher) + `@tauri-apps/plugin-sql`
+- **Crypto**: `x25519-dalek`, `crypto_box`, `bip39`, `argon2`, `aes-gcm`, `hkdf`
+- **Push**: Supabase Edge Functions + FCM HTTP v1
+- **OTA**: `tauri-plugin-hotswap` + minisign signatures
 
-## Возможности
+## Quick Start
 
-- E2EE-мессенджер: X25519 + crypto_box, seed phrase BIP-39
-- Supabase Auth (телефон/email), хранение ключей в зашифрованном Vault
-- Чаты в реальном времени: Supabase Realtime + polling fallback
-- Офлайн-очередь: pending-сообщения с локальным temp-id
-- QR-авторизация устройств: десктоп ↔ mobile через ephemeral X25519
-- WebRTC звонки: SVC (L3T3_KEY), приоритет кодеков AV1>VP9>H.264, min 500 kbps
-- FCM data-only push для сообщений и входящих звонков (high-priority, TTL 0s)
-- Устройства: гео/VPN-детекция (ipwho.is → ipinfo.io → ipapi.co), карантин 32h
-- Темы: CSS-переменные, glassmorphism, обои чатов, оверрайды цветов
-- Стикеры: webp, tgs (zstd), webm, png
-- Превью ссылок: YouTube + Microlink
-- 3D-фон: PixelBlast, ParticleMesh, AnimatedSphere
-- Публичные профили: `/p?u=<username>`
-- Call log (не E2EE JSON в `messages.type = call_log`)
-- Мультиаккаунт, i18n: RU, EN, DE, FR, ES, IT, PT, ZH, JA, AR
-- Уведомления: on-screen toaster + системные (Tauri plugin) + background polling
-- Сетевые режимы: `direct` / `relay` / `normal`
+### Requirements
 
-## Структура проекта
+- Node.js >= 18 and [pnpm](https://pnpm.io)
+- Rust 1.88+ (required by `tauri-plugin-hotswap`)
+- A Supabase project
+- Platform Tauri prerequisites (e.g. Xcode for macOS/iOS, Android NDK/SDK for Android)
 
-```
-echo-tauri/
-├── app/
-│   ├── page.tsx                         # Session check → /app or /auth
-│   ├── layout.tsx
-│   ├── globals.css
-│   ├── auth/
-│   │   ├── page.tsx                     # Phone/email + BIP-39 + device register
-│   │   └── qr/
-│   │       └── page.tsx                 # QR pairing approval
-│   ├── app/
-│   │   └── page.tsx                     # Main app (chats, messages, calls)
-│   ├── p/
-│   │   ├── page.tsx                     # Static profile route
-│   │   └── PublicProfilePage.tsx        # Public profile viewer
-│   └── components/
-│       ├── MainApp.tsx
-│       ├── PixelBlast.tsx
-│       ├── ParticleMesh.tsx
-│       └── WelcomeScreen.tsx
-│
-├── components/
-│   ├── auth/
-│   │   └── country-selector.tsx
-│   ├── echo/
-│   │   ├── animated-sphere.tsx
-│   │   ├── app/
-│   │   │   ├── settings-modal.tsx       # Settings + devices + profile
-│   │   │   ├── message-bubble.tsx       # Bubble, reactions, edit, reply
-│   │   │   ├── message-context-menu.tsx
-│   │   │   ├── media-picker.tsx         # Stickers / gif / media
-│   │   │   ├── link-preview.tsx
-│   │   │   ├── chat-sidebar.tsx
-│   │   │   ├── chat-wallpaper.tsx
-│   │   │   ├── chat-background-picker.tsx
-│   │   │   ├── interface-settings.tsx
-│   │   │   ├── profile-edit-panel.tsx
-│   │   │   ├── profile-view-panel.tsx
-│   │   │   ├── qr-login-scanner.tsx
-│   │   │   ├── mobile-tab-bar.tsx
-│   │   │   ├── CallLogMessage.tsx
-│   │   │   └── CallOverlay.tsx
-│   │   └── ...
-│   ├── StickerRenderer.tsx
-│   ├── theme-provider.tsx
-│   └── ui/                              # shadcn/ui primitives
-│
-├── hooks/
-│   ├── use-mobile.ts
-│   ├── use-toast.ts
-│   ├── use-translation.ts               # i18n dictionary
-│   └── echo/
-│       ├── types.ts
-│       ├── use-echo-app.ts
-│       ├── use-e2ee.ts                  # X25519 encrypt/decrypt
-│       ├── use-messages.ts              # Send/read + push diagnostics
-│       ├── use-realtime.ts              # Postgres changes + broadcast
-│       ├── use-notifications.ts
-│       ├── use-notification-settings.ts
-│       ├── use-chat-list.ts
-│       ├── use-profiles.ts
-│       ├── use-profile-details.ts
-│       ├── use-connection.ts            # direct/relay/normal
-│       ├── use-network-queue.ts
-│       ├── use-contact-accent.ts
-│       ├── use-fcm.ts                   # FCM token registration
-│       ├── use-webrtc-call.ts           # WebRTC + SDP/ICE signaling
-│       └── call-log.ts
-│
-├── lib/
-│   ├── supabase.ts                      # Supabase client
-│   ├── db.ts                            # Native SQLite + device sessions
-│   ├── device-info.ts                   # OS/browser + geo/VPN detection
-│   ├── fcm.ts                           # FCM token getter (native + JS fallback)
-│   ├── firebase.ts                      # Legacy artifact
-│   ├── auth-hydrator.ts                 # Session restore
-│   ├── auth-storage.ts                  # Auth progress persistence
-│   ├── sticker-decoder.ts               # Sticker formats via Tauri IPC
-│   ├── color.ts
-│   ├── utils.ts
-│   └── themes/
-│       ├── types.ts
-│       ├── defaults.ts
-│       └── engine.ts                    # CSS vars, glass, wallpaper, icons
-│
-├── supabase/
-│   ├── config.toml
-│   ├── functions/
-│   │   ├── send-message-push/           # FCM data-only push for messages
-│   │   └── send-call-push/              # FCM data-only push for calls
-│   └── migrations/
-│       └── 0006_devices.sql             # devices schema: TEXT id, geo, VPN, RLS
-│
-├── src-tauri/
-│   ├── src/
-│   │   ├── main.rs
-│   │   ├── lib.rs                       # Tauri commands + init
-│   │   ├── crypto.rs                    # BIP-39 + x25519 keygen
-│   │   ├── vault.rs                     # AES-256-GCM encrypt/decrypt
-│   │   ├── storage.rs                   # SQLite: devices, themes, wallpapers, sessions
-│   │   ├── notification.rs              # FCM token, polling, settings
-│   │   ├── qr_auth.rs                   # QR E2EE key exchange
-│   │   └── stickers.rs                  # webp/tgs/webm/png decoders
-│   ├── capabilities/
-│   │   └── default.json
-│   ├── tauri.conf.json
-│   ├── Cargo.toml
-│   └── gen/schemas/
-│
-├── package.json
-├── tsconfig.json
-├── tailwind.config.ts
-├── postcss.config.mjs
-├── CHANGELOG.md
-└── README.md
-```
-
-## Архитектура и ключевые решения
-
-### Авторизация и ключи
-- Вход по телефону/email через Supabase Auth.
-- BIP-39 seed phrase для восстановления.
-- E2EE-ключи: x25519 (`crypto_box`), private key хранится в AES-256-GCM Vault (SQLite), localStorage не используется.
-
-### Устройства и безопасность
-- Устройства сохраняются в нативный SQLite и синхронизируются с Supabase (`devices`, upsert по `user_id, hwid`).
-- `device_tokens` хранит FCM-токен получателя для edge-функций.
-- Гео/VPN-детекция через цепочку `ipwho.is → ipinfo.io → ipapi.co`; при расхождении IP/таймзоны — `is_vpn = true`.
-- Новые устройства проходят 32-часовой карантин; в это время блокируются действия с приватными настройками.
-- RLS на `devices` + SECURITY DEFINER-функция `terminate_device_session` для безопасного завершения сессий.
-
-### Сообщения
-- E2EE: `nacl.box` перед INSERT в `messages`.
-- Realtime: `postgres_changes` INSERT/UPDATE + fallback polling.
-- Push: data-only FCM HTTP v1 через edge-функции. В пуш не попадает контент, только метаданные.
-- Типы: `text`, `sticker`, `gif`, `call_log` (системные логи звонков, не шифруются).
-
-### Звонки
-- WebRTC signaling через Supabase Realtime Broadcast (эфемерные каналы, без записи в БД).
-- ICE: публичные Google/Stunman STUN; российские серверы категорически запрещены.
-- Кодеки: AV1 > VP9 > H.264, SVC `L3T3_KEY`, min bitrate 500 kbps.
-- FCM high-priority data-only пуш будит Tauri-бэкенд из сна.
-- Call logs: INSERT в `messages` с `type = call_log`, статус `missed/outgoing/incoming`, длительность.
-
-### Темы и UI
-- Движок тем: CSS-переменные + glassmorphism + color override.
-- Обои чатов: solid/doodle/photo с blur режимом.
-- Иконки приложения: сменные пресеты (default/neon-cyber/minimal-dark).
-
-### Стикеры
-- Поддерживаемые форматы: webp, tgs (zstd), webm, png.
-- Декодинг через Rust + отрисовка на `<canvas>`.
-
-## Запуск
-
-### Требования
-
-- Node.js >= 18, pnpm
-- Rust 1.77+ (для Tauri)
-- Supabase проект
-
-### Команды
+### Install
 
 ```bash
 pnpm install
-pnpm dev                 # Next.js dev server
-pnpm tauri dev           # Tauri desktop (dev)
-pnpm build               # Next.js build
-pnpm tauri build         # Tauri desktop (prod)
-pnpm lint
 ```
 
-### Переменные окружения
+### Configure `.env`
 
-Файлы: `.env.local`, `.env.production`
+Create `.env.local` in the project root (it is git-ignored — never commit it):
 
 ```env
 # Supabase
-NEXT_PUBLIC_SUPABASE_URL=<project_url>
-NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon_key>
+NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
 
-# Firebase / FCM (для Edge Functions push)
-FIREBASE_PROJECT_ID=echo-mes
-FIREBASE_ACCESS_TOKEN=<service_account_oauth2_token>
+# Service role key — build/CI machine ONLY, never NEXT_PUBLIC_*
+SUPABASE_SERVICE_ROLE_KEY=<service-role-key>
+
+# Public app domain (profile links / sharing / metadataBase)
+NEXT_PUBLIC_APP_DOMAIN=https://echo-mes.vercel.app
+
+# OTA (optional; bucket must match plugins.hotswap.endpoint in tauri.conf.json)
+SUPABASE_BUCKET_NAME=echo-ota
+NEXT_PUBLIC_OTA_BUCKET=echo-ota
+OTA_SIGNING_KEY_PATH=~/.tauri/echo-ota.key
+OTA_SIGNING_KEY_PASSWORD=
+
+# Firebase / FCM (client)
+NEXT_PUBLIC_FIREBASE_API_KEY=
+NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=
+NEXT_PUBLIC_FIREBASE_PROJECT_ID=
+NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET=
+NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID=
+NEXT_PUBLIC_FIREBASE_APP_ID=
 ```
+### Database & Edge Functions
 
-Примечание: `NEXT_PUBLIC_*` переменные брендинга/аналитики можно оставить пустыми.
-
-### База данных
-
-Применить миграции Supabase:
 ```bash
 supabase migration up
-```
 
-Миграция `0006_devices.sql`:
-- `devices.id` → TEXT (идемпотентно для существующих UUID).
-- Новые колонки: `device_type`, `os_name`, `browser_name`, `ip_address`, `location`, `timezone`, `is_vpn`.
-- Уникальный индекс `(user_id, hwid)`.
-- RLS + `terminate_device_session`.
-
-### Edge Functions
-
-Развёртывание (пример):
-```bash
 supabase functions deploy send-message-push
 supabase functions deploy send-call-push
-```
+supabase functions deploy create-group
+supabase functions deploy qr-issue-session
 
-Не забудьте установить секреты в Supabase:
-```bash
+# Secrets for push (server-side)
 supabase secrets set FIREBASE_PROJECT_ID=echo-mes
 supabase secrets set FIREBASE_ACCESS_TOKEN=...
 ```
 
-## Деплой фронтенда (Tauri)
+### Run
 
-Сборка веб-фронтенда для Tauri:
 ```bash
-pnpm build
+pnpm dev          # Next.js dev server (http://localhost:3000)
+pnpm tauri dev    # Tauri desktop app (dev)
+pnpm build        # Next.js static export → out/
+pnpm tauri build  # Tauri desktop bundle (prod)
+pnpm lint         # ESLint
 ```
 
-Сборка десктопного бинаря:
-```bash
-pnpm tauri build
+## Usage
+
+- **Desktop / Mobile**: run `pnpm tauri dev` for development or `pnpm tauri build` for a production bundle. The frontend is a static export (`out/`) consumed by Tauri.
+- **Web preview**: `pnpm dev` serves the same frontend in a browser (Tauri-only features are no-ops outside the native shell).
+- **Deep links**: `echomes://<username>` opens the requested chat (cold and warm start).
+- **OTA publishing**: `pnpm deploy:ota` builds, signs and uploads a frontend bundle; `pnpm deploy:ota:dry` for a dry run. Full details in [OTA.md](OTA.md).
+
+## Project Structure
+
+```
+.
+├── app/                  # Next.js App Router (page, layout, auth, app, p, components)
+├── components/           # React components (echo/, ui/, auth/)
+├── hooks/                # React hooks (echo/ feature hooks, settings)
+├── lib/                  # Core logic (crypto, db, supabase, ota, media, themes, groups, contacts)
+├── public/               # Static assets
+├── scripts/              # publish-ota.mjs (OTA build & publish)
+├── supabase/             # migrations/ (0001–0019), functions/ (edge functions), config.toml
+├── src-tauri/            # Rust backend (src/), Tauri config, migrations/, capabilities/
+├── CHANGELOG.md          # Release history
+├── OTA.md                # OTA pipeline documentation
+└── package.json
 ```
 
-Иконки/брендинг обновляются через `pnpm tauri icon`.
+## Configuration
 
-## Известные ограничения
+Key runtime configuration lives in:
 
-- Основная логика мессенджера сконцентрирована в `app/app/page.tsx` (~1500+ строк).
-- Отдельных страниц `ChatView`, `ChatList`, `UserProfile`, `ProfilePage` нет.
-- Профиль живёт внутри `settings-modal.tsx` + фрагментами в `app/app/page.tsx`.
-- TURN-релеи пока заглушка (запланировано внедрение coturn на EU-инфраструктуре).
-- Иконки Android генерируются через `pnpm tauri icon`.
+- `src-tauri/tauri.conf.json` — product name, version, CSP, deep-link scheme, OTA (`plugins.hotswap`) endpoint and public key.
+- `next.config.ts` — static export (`output: 'export'`), `allowedDevOrigins`, image settings.
+- `supabase/migrations/` — 19 versioned SQL migrations.
+- Environment variables — see `.env` section above.
 
-## Безопасность
+## Changelog
 
-- E2EE end-to-end: контент сообщений не хранится в открытом виде.
-- Push-уведомления data-only: в системную шторку попадают только метаданные, контент не раскрывается.
-- В `messages` только `call_log` не шифруется намеренно.
-- Защита от СОРМ: ICE-сигналы идут только через независимые STUN (Google/Stunman), российские серверы не используются.
-- Логирование чувствительных данных сведено к минимуму; фолбэки гео-сервисов тихие.
+See [CHANGELOG.md](CHANGELOG.md) for the complete release history and the latest unreleased changes.
+
+## Contributing
+
+Contributions are welcome. Please open an issue to discuss significant changes before submitting a pull request, keep commits focused, and update [CHANGELOG.md](CHANGELOG.md) accordingly.
 
 ## License
 
-GNU General Public License v3.0 — Echo Messenger
+GNU General Public License v3.0 — see [LICENSE](LICENSE).
