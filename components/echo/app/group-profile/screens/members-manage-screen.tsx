@@ -8,7 +8,7 @@
  */
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { TbDots, TbSearch, TbShieldCheck, TbUserMinus } from "react-icons/tb";
+import { TbDots, TbSearch, TbShieldCheck, TbUserMinus, TbUserPlus } from "react-icons/tb";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,9 +31,11 @@ interface MembersManageScreenProps {
   myId: string | null;
   canManage: boolean;
   onBack: () => void;
+  /** Открыть экран приглашения людей из личных чатов. */
+  onAdd?: () => void;
 }
 
-export function MembersManageScreen({ members, myId, canManage, onBack }: MembersManageScreenProps) {
+export function MembersManageScreen({ members, myId, canManage, onBack, onAdd }: MembersManageScreenProps) {
   const [query, setQuery] = useState("");
 
   const filtered = useMemo(() => {
@@ -51,7 +53,21 @@ export function MembersManageScreen({ members, myId, canManage, onBack }: Member
   const dev = (label: string) => toast.info(`${label} — в разработке`);
 
   return (
-    <ScreenShell title="Участники" onBack={onBack}>
+    <ScreenShell
+      title="Участники"
+      onBack={onBack}
+      right={
+        onAdd ? (
+          <button
+            onClick={onAdd}
+            title="Добавить участников"
+            className="grid h-9 w-9 place-items-center rounded-full bg-primary/15 text-primary transition hover:bg-primary/25"
+          >
+            <TbUserPlus size={18} />
+          </button>
+        ) : undefined
+      }
+    >
       <div className="px-5 pb-3">
         <div className="relative">
           <TbSearch size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-muted-foreground/70" />

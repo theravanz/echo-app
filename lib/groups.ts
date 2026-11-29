@@ -36,6 +36,15 @@ export interface GroupKeyPacket {
   nonce: string;
 }
 
+/** Кто может добавлять меня в группы (profiles.group_invite_policy). */
+export type GroupInvitePolicy = "everyone" | "contacts" | "nobody";
+
+/** Результат пакетной проверки приглашения (RPC group_invite_check). */
+export interface GroupInviteStatus {
+  allowed: boolean;
+  policy: GroupInvitePolicy;
+}
+
 export interface GroupCreateInput {
   name: string;
   bio: string;
@@ -60,6 +69,27 @@ const TAG = "[GroupCreate]";
 function utf8ToB64(s: string): string {
   const bytes = new TextEncoder().encode(s);
   return bytesToBase64(bytes);
+}
+
+/**
+ * Достать HTTP-статус и текст ошибки Edge Function.
+ * У supabase-js тело ответа лежит в error.context (Response), а не в message.
+ */
+async function readFunctionError(error: unknown): Promise<{ status?: number; message: string }> {
+  const err = error as {
+    message?: string;
+    status?: number;
+    context?: { status?: number; json?: () => Promise<unknown> };
+  };
+  let message = String(err?.message ?? "");
+  try {
+    const body = await err?.context?.json?.();
+    const bodyMessage = (body as { error?: string } | null)?.error;
+    if (bodyMessage) message = bodyMessage;
+  } catch {
+    // context уже прочитан или это не JSON — оставляем message как есть.
+  }
+  return { status: err?.status ?? err?.context?.status, message };
 }
 
 /** Загрузить аватара группы: compressAvatar → encryptBlob → приватный bucket.
@@ -208,9 +238,17 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
   });
 
   if (error) {
-    // supabase-js FunctionsError: status доступен как error.status / в контексте.
-    const status = (error as { status?: number })?.status;
-    const msg = String((error as Error)?.message ?? "");
+    // supabase-js FunctionsError: status и тело ответа лежат в error/context.
+    const { status, message: msg } = await readFunctionError(error);
+    if (/invite blocked by recipient privacy|recipient privacy/i.test(msg)) {
+      throw new Error("Кто-то из выбранных запретил добавлять его в группы");
+    }
+    if (/already a group member/i.test(msg)) {
+      throw new Error("Кто-то из выбранных уже состоит в группе");
+    }
+    if (/public key not found/i.test(msg)) {
+      throw new Error("Не найден публичный ключ — обновите профиль и попробуйте снова");
+    }
     if (status === 400 || /limit exceeded|must|not a group member|duplicates|empty/i.test(msg)) {
       throw new Error(`Некорректные данные группы (400): ${msg || "проверьте участников и название"}`);
     }
@@ -220,7 +258,6 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
     throw new Error(`Не удалось создать группу${status ? ` (${status})` : ""}: ${msg || "ошибка сервера"}`);
   }
 
-  return { group_id: (data as { group_id?: string } | null)?.group_id ?? groupId, seed };
   return { group_id: (data as { group_id?: string } | null)?.group_id ?? groupId, seed };
 }
 
@@ -240,7 +277,136 @@ function groupRpcError(error: unknown, fallback: string): Error {
   if (/target is not a group member/i.test(msg)) return new Error("Этого участника нет в группе");
   if (/invalid ownership target/i.test(msg)) return new Error("Выбери другого участника");
   if (/group not found/i.test(msg)) return new Error("Группа не найдена");
+  if (/invite blocked by recipient privacy|recipient privacy/i.test(msg)) {
+    return new Error("Кто-то из выбранных запретил добавлять его в группы");
+  }
+  if (/already a group member/i.test(msg)) return new Error("Кто-то из выбранных уже состоит в группе");
+  if (/missing key packet/i.test(msg)) {
+    return new Error("Не удалось упаковать ключи для новых участников");
+  }
+  if (/group member limit exceeded/i.test(msg)) return new Error("Лимит участников группы превышен");
+  if (/invalid group invite policy/i.test(msg)) return new Error("Некорректная настройка приватности");
+  if (/profile not found/i.test(msg)) return new Error("Профиль не найден");
+  if (/public key not found/i.test(msg)) {
+    return new Error("Не найден публичный ключ — обновите профиль и попробуйте снова");
+  }
   return new Error(msg || fallback);
+}
+
+/** Сменить «кто может добавлять меня в группы» (только для себя). */
+export async function setGroupInvitePolicy(policy: GroupInvitePolicy): Promise<void> {
+  const { error } = await supabase.rpc("set_group_invite_policy", { p_policy: policy });
+  if (error) throw groupRpcError(error, "Не удалось сохранить настройку приватности");
+}
+
+/**
+ * Пакетная проверка: кого текущий пользователь может пригласить.
+ * Сервер всё равно перепроверит при создании/добавлении — это только UX.
+ */
+export async function fetchGroupInviteStatuses(
+  userIds: string[],
+): Promise<Record<string, GroupInviteStatus>> {
+  const ids = Array.from(new Set(userIds.filter(Boolean)));
+  if (ids.length === 0) return {};
+
+  const { data, error } = await supabase.rpc("group_invite_check", { p_user_ids: ids });
+  if (error) {
+    // Миграция ещё не применена / RPC недоступен: не блокируем UI,
+    // окончательное решение примет сервер при отправке.
+    console.warn("[Groups] group_invite_check failed:", error.message);
+    return {};
+  }
+
+  const out: Record<string, GroupInviteStatus> = {};
+  for (const row of (data ?? []) as Array<{ user_id: string; allowed: boolean; policy: string }>) {
+    if (!row?.user_id) continue;
+    out[row.user_id] = {
+      allowed: Boolean(row.allowed),
+      policy:
+        row.policy === "everyone" || row.policy === "nobody" || row.policy === "contacts"
+          ? row.policy
+          : "contacts",
+    };
+  }
+  return out;
+}
+
+export interface GroupAddMembersInput {
+  /** Кто добавляет (auth.uid) — его локальным ключом пакуются пакеты. */
+  inviterId: string;
+  groupId: string;
+  memberIds: string[];
+  /** Публичные X25519-ключи новых участников (base64). */
+  memberPubkeys: Map<string, string>;
+  /** Ключи группы; если нет — берём из локального кэша. */
+  keys?: GroupSeedBundle;
+}
+
+/**
+ * Добавить участников в существующую группу.
+ *
+ * Пакеты ключей пакует ТОТ, КТО ДОБАВЛЯЕТ: получатель восстановит DH по
+ * profiles.public_key[inviter] (сервер сохраняет его в
+ * group_key_mailbox.sender_pub). Поэтому добавлять может любой участник,
+ * у которого уже есть групповой seed.
+ */
+export async function addGroupMembers(input: GroupAddMembersInput): Promise<number> {
+  const memberIds = Array.from(new Set(input.memberIds)).filter((id) => id && id !== input.inviterId);
+  if (memberIds.length === 0) throw new Error("Выбери хотя бы одного участника");
+
+  const keys =
+    input.keys ??
+    (await loadGroupKeys(input.inviterId))[input.groupId];
+  if (!keys?.seed || !keys?.info_key || !keys?.msg_key_0) {
+    throw new Error("Ключи группы не найдены — откройте группу заново");
+  }
+
+  const encryptedKeys: GroupKeyPacket[] = [];
+  for (const memberId of memberIds) {
+    let pubkey = input.memberPubkeys.get(memberId) ?? null;
+    if (!pubkey) {
+      try {
+        const { data } = await supabase
+          .from("profiles")
+          .select("public_key")
+          .eq("id", memberId)
+          .maybeSingle();
+        pubkey = data?.public_key ?? null;
+      } catch {
+        pubkey = null;
+      }
+    }
+    if (!pubkey) {
+      throw new Error("Нет публичного ключа участника — приглашение невозможно");
+    }
+
+    try {
+      const sealed = await invoke<GroupSealedBox>("group_seal_key_packet", {
+        recipientPubkey: pubkey,
+        seedB64: keys.seed,
+        infoKeyB64: keys.info_key,
+        msgKey0B64: keys.msg_key_0,
+      });
+      encryptedKeys.push({
+        user_id: memberId,
+        encrypted_payload: sealed.ciphertext,
+        nonce: sealed.nonce,
+      });
+    } catch (e) {
+      throw new Error(`Не удалось упаковать ключ для участника: ${(e as Error)?.message ?? e}`);
+    }
+  }
+
+  const { data, error } = await supabase.rpc("group_add_members", {
+    p_group_id: input.groupId,
+    p_member_ids: memberIds,
+    p_key_user_ids: encryptedKeys.map((k) => k.user_id),
+    p_key_payloads: encryptedKeys.map((k) => k.encrypted_payload),
+    p_key_nonces: encryptedKeys.map((k) => k.nonce),
+  });
+  if (error) throw groupRpcError(error, "Не удалось добавить участников");
+
+  return typeof data === "number" ? data : memberIds.length;
 }
 
 export interface GroupMetadataInput {

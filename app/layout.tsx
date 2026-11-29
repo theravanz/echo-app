@@ -8,6 +8,7 @@ import "./globals.css";
 import { LogBridge } from "@/components/echo/app/log-bridge";
 import { UpdateManager } from "@/components/echo/app/update-manager";
 import { Toaster } from "@/components/ui/sonner";
+import { APP_DOMAIN } from "@/lib/app-url";
 
 export const viewport = {
   width: "device-width",
@@ -18,6 +19,7 @@ export const viewport = {
 };
 
 export const metadata: Metadata = {
+  metadataBase: new URL(APP_DOMAIN),
   title: "Echo",
   description: "Secure Encrypted Messenger",
   icons: {

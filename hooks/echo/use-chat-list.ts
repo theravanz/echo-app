@@ -76,7 +76,7 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Cha
   // Публичные ключи создателей — из общего кэша профилей (без лишнего
   // запроса, если эти люди уже есть в списке чатов).
   const [{ data: packets }, creatorProfiles] = await Promise.all([
-    supabase.from("group_key_mailbox").select("group_id, encrypted_payload, nonce").eq("user_id", userId).abortSignal(signal),
+    supabase.from("group_key_mailbox").select("group_id, encrypted_payload, nonce, sender_pub").eq("user_id", userId).abortSignal(signal),
     fetchProfiles(creatorIds as string[], { signal }),
   ]);
   const creatorPub = new Map<string, string>(
@@ -93,9 +93,14 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Cha
 
       if (!keys) {
         const pkt = packetByGroup.get(g.id);
-        if (!pkt || !creatorPublicKey) return null;
+        if (!pkt) return null;
+        // Пакет мог запечатать не создатель, а любой участник, добавивший
+        // нас позже. sender_pub хранит его публичный ключ; у старых строк
+        // колонки нет — тогда это создатель.
+        const packetSenderPub = (pkt.sender_pub as string | null) || creatorPublicKey;
+        if (!packetSenderPub) return null;
         try {
-          keys = await openGroupKeyPacket(creatorPublicKey, pkt.encrypted_payload, pkt.nonce);
+          keys = await openGroupKeyPacket(packetSenderPub, pkt.encrypted_payload, pkt.nonce);
           await saveGroupKey(userId, g.id, keys);
         } catch (e) {
           console.warn("[CHAT-CACHE] group key open failed:", g.id, e);

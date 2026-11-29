@@ -31,6 +31,8 @@ export interface Chat {
   avatar_mime?: string | null;
   bio?: string;
   public_key?: string;
+  /** Кто может добавлять этого пользователя в группы (профиль). */
+  group_invite_policy?: 'everyone' | 'contacts' | 'nobody' | null;
   creator_id?: string;
   member_ids?: string[];
   member_count?: number;

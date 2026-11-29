@@ -6,6 +6,7 @@ import { cn, formatRelativeTime } from "@/lib/utils";
 import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
 import { useContactAccentColor } from "@/hooks/echo/use-contact-accent";
+import { useContactStatus } from "@/hooks/echo/use-contact-status";
 import { useProfileDetails } from "@/hooks/echo/use-profile-details";
 import { useGroupSenders } from "@/hooks/echo/use-group-senders";
 import { useGroupMembers } from "@/hooks/echo/use-group-members";
@@ -133,6 +134,16 @@ export function ChatArea({
       ? (profileViewUserId ?? (!isGroupChat ? selectedChat?.id ?? null : null))
       : null,
   );
+  // «Сохранить контакт» в профиле: у участника группы — его id, у DM —
+  // id собеседника. Взаимность для групп проверяет сервер.
+  const contactTargetId = isRightPanelOpen
+    ? (profileViewUserId ?? (!isGroupChat ? selectedChat?.id ?? null : null))
+    : null;
+  const {
+    isContact,
+    saving: contactSaving,
+    toggleContact,
+  } = useContactStatus(contactTargetId);
 
   const [chatWallpaper, setChatWallpaper] = useState<{ preset: WallpaperPreset; photoUrl: string | null }>({
     preset: (selectedChat as any)?.wallpaper_preset || 'solid',
@@ -633,6 +644,9 @@ export function ChatArea({
                 }}
                 onClose={() => { setProfileViewUserId(null); }}
                 onMuteToggle={() => {}}
+                isContact={isContact}
+                contactBusy={contactSaving}
+                onToggleContact={toggleContact}
                 onCall={() => onCall(false)}
                 onVideoCall={() => onCall(true)}
                 onBlock={async () => {
@@ -663,6 +677,7 @@ export function ChatArea({
                 (настройки = твоя часть: имя/ава, участники, админы, кик). */}
             <GroupProfilePanel
               chat={selectedChat}
+              chats={chats}
               myId={user?.id ?? null}
               members={groupMembersState.members}
               myRole={groupMembersState.myRole}
@@ -695,6 +710,9 @@ export function ChatArea({
               }}
               onClose={() => setIsRightPanelOpen(false)}
               onMuteToggle={() => {}}
+              isContact={isContact}
+              contactBusy={contactSaving}
+              onToggleContact={toggleContact}
               onCall={() => onCall(false)}
               onVideoCall={() => onCall(true)}
               onBlock={async () => {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence, useDragControls } from "framer-motion";
 import { toast } from "sonner";
@@ -20,7 +20,12 @@ import {
 } from "react-icons/tb";
 import { cn, safeChar } from "@/lib/utils";
 import { compressAvatar } from "@/lib/media";
-import { createStandardGroup, saveGroupKey } from "@/lib/groups";
+import {
+  createStandardGroup,
+  fetchGroupInviteStatuses,
+  saveGroupKey,
+  type GroupInviteStatus,
+} from "@/lib/groups";
 import { supabase } from "@/lib/supabase";
 import { SecureAvatar } from "./secure-avatar";
 import type { Chat } from "@/hooks/echo/types";
@@ -100,16 +105,46 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
 
   const activeKind = GROUP_KINDS.find((k) => k.id === kind) ?? GROUP_KINDS[0];
 
+  // Только люди (не группы): в участники нельзя добавить групповой чат.
+  const directChats = useMemo(
+    () => chats.filter((c) => c.type !== "group"),
+    [chats],
+  );
+  const candidateIdsKey = useMemo(
+    () => directChats.map((c) => c.id).sort().join(","),
+    [directChats],
+  );
+
+  // «Кто может меня добавить» проверяем на сервере пакетно: кого-то
+  // нельзя выбрать (nobody / нет взаимного контакта), но окончательно
+  // решение всё равно принимает create-group/group_add_members.
+  const [inviteStatuses, setInviteStatuses] = useState<Record<string, GroupInviteStatus>>({});
+
+  useEffect(() => {
+    if (!open || !candidateIdsKey) {
+      setInviteStatuses({});
+      return;
+    }
+    let cancelled = false;
+    void fetchGroupInviteStatuses(candidateIdsKey.split(",")).then((map) => {
+      if (!cancelled) setInviteStatuses(map);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, candidateIdsKey]);
+
   const q = memberQuery.trim().toLowerCase();
   const candidates = q
-    ? chats.filter((c) =>
+    ? directChats.filter((c) =>
         (c.display_name || c.username || "").toLowerCase().includes(q) ||
         (c.username || "").toLowerCase().includes(q)
       )
-    : chats;
+    : directChats;
 
-  const selectedMembers = chats.filter((c) => memberIds.includes(c.id));
+  const selectedMembers = directChats.filter((c) => memberIds.includes(c.id));
   const limitReached = memberIds.length >= activeKind.limit;
+  const selectableCandidates = candidates.filter((c) => inviteStatuses[c.id]?.allowed !== false);
 
   // ── Блокируем скролл страницы, пока открыт мобильный шит ──
   useEffect(() => {
@@ -200,7 +235,20 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
     onClose();
   };
 
+  const inviteBlockedReason = (id: string): string | null => {
+    const status = inviteStatuses[id];
+    if (!status || status.allowed) return null;
+    if (status.policy === "nobody") return "Запретил добавлять в группы";
+    if (status.policy === "contacts") return "Нет взаимного контакта (сохраните друг друга в профиле)";
+    return "Недоступен для приглашения";
+  };
+
   const toggleMember = (id: string) => {
+    const blocked = inviteBlockedReason(id);
+    if (blocked) {
+      toast.error("Нельзя добавить", { description: blocked });
+      return;
+    }
     setMemberIds((prev) => {
       if (prev.includes(id)) return prev.filter((m) => m !== id);
       if (prev.length >= activeKind.limit) {
@@ -208,6 +256,17 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
         return prev;
       }
       return [...prev, id];
+    });
+  };
+
+  const selectAllCandidates = () => {
+    setMemberIds((prev) => {
+      const next = [...prev];
+      for (const c of selectableCandidates) {
+        if (next.length >= activeKind.limit) break;
+        if (!next.includes(c.id)) next.push(c.id);
+      }
+      return next;
     });
   };
 
@@ -272,7 +331,7 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
       // Публичные X25519-ключи участников из контактов чата (fallback внутри
       // createStandardGroup — profiles.public_key, как в use-e2ee).
       const memberPubkeys = new Map<string, string>();
-      for (const c of chats) {
+      for (const c of directChats) {
         const pk = (c as { public_key?: string | null }).public_key;
         if (c.id && pk) memberPubkeys.set(c.id, pk);
       }
@@ -503,16 +562,35 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
   );
 
   const membersHead = (
-    <div className="flex items-center justify-between ml-1">
+    <div className="flex items-center justify-between ml-1 gap-2">
       <label className="text-[10px] font-mono uppercase tracking-[0.3em] text-white/30">
         Add members
       </label>
-      <span className={cn(
-        "text-[10px] font-mono tabular-nums",
-        limitReached ? "text-destructive" : "text-white/40"
-      )}>
-        {memberIds.length}/{activeKind.limit.toLocaleString("ru-RU")}
-      </span>
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={selectAllCandidates}
+          disabled={selectableCandidates.length === 0 || limitReached}
+          className="text-[10px] font-semibold text-primary transition hover:text-primary/80 disabled:opacity-40"
+        >
+          Выбрать всех
+        </button>
+        {memberIds.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setMemberIds([])}
+            className="text-[10px] text-white/40 transition hover:text-white"
+          >
+            Снять
+          </button>
+        )}
+        <span className={cn(
+          "text-[10px] font-mono tabular-nums",
+          limitReached ? "text-destructive" : "text-white/40"
+        )}>
+          {memberIds.length}/{activeKind.limit.toLocaleString("ru-RU")}
+        </span>
+      </div>
     </div>
   );
 
@@ -675,18 +753,22 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
                         <div className="max-h-56 overflow-y-auto settings-scroll p-1.5">
                           {candidates.length === 0 && (
                             <div className="px-3 py-6 text-center text-xs text-white/35">
-                              {chats.length === 0 ? "Пока нет чатов — некого добавлять" : "Никого не найдено"}
+                              {directChats.length === 0 ? "Пока нет чатов — некого добавлять" : "Никого не найдено"}
                             </div>
                           )}
-                          {candidates.map((c) => (
-                            <MemberRow
-                              key={c.id}
-                              chat={c}
-                              checked={memberIds.includes(c.id)}
-                              disabled={!memberIds.includes(c.id) && limitReached}
-                              onToggle={() => toggleMember(c.id)}
-                            />
-                          ))}
+                          {candidates.map((c) => {
+                            const blockedReason = inviteBlockedReason(c.id);
+                            return (
+                              <MemberRow
+                                key={c.id}
+                                chat={c}
+                                checked={memberIds.includes(c.id)}
+                                disabled={!memberIds.includes(c.id) && (limitReached || Boolean(blockedReason))}
+                                blockedReason={blockedReason}
+                                onToggle={() => toggleMember(c.id)}
+                              />
+                            );
+                          })}
                         </div>
                       </motion.div>
                     )}
@@ -704,7 +786,19 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
   );
 }
 
-function MemberRow({ chat: c, checked, disabled, onToggle }: { chat: Chat; checked: boolean; disabled: boolean; onToggle: () => void }) {
+function MemberRow({
+  chat: c,
+  checked,
+  disabled,
+  blockedReason,
+  onToggle,
+}: {
+  chat: Chat;
+  checked: boolean;
+  disabled: boolean;
+  blockedReason?: string | null;
+  onToggle: () => void;
+}) {
   return (
     <button
       disabled={disabled}
@@ -729,7 +823,11 @@ function MemberRow({ chat: c, checked, disabled, onToggle }: { chat: Chat; check
       </span>
       <span className="flex-1 min-w-0">
         <span className="block text-sm font-semibold truncate">{c.display_name || c.username}</span>
-        {c.username && <span className="block text-[11px] text-white/35 truncate">@{c.username}</span>}
+        {blockedReason ? (
+          <span className="block text-[11px] text-amber-400/80 truncate">{blockedReason}</span>
+        ) : c.username ? (
+          <span className="block text-[11px] text-white/35 truncate">@{c.username}</span>
+        ) : null}
       </span>
     </button>
   );

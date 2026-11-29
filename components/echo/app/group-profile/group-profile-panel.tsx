@@ -27,7 +27,13 @@ import {
   TbUserPlus,
 } from "react-icons/tb";
 import { cn } from "@/lib/utils";
-import { deleteGroup, transferGroupOwner, updateGroupMetadata, type GroupMetadataResult } from "@/lib/groups";
+import {
+  addGroupMembers,
+  deleteGroup,
+  transferGroupOwner,
+  updateGroupMetadata,
+  type GroupMetadataResult,
+} from "@/lib/groups";
 import type { Chat, GroupMember, GroupRole } from "@/hooks/echo/types";
 import {
   GROUP_BG_PRESETS,
@@ -48,12 +54,15 @@ import { TextEditorScreen } from "./screens/text-editor-screen";
 import { LinkEditorScreen } from "./screens/link-editor-screen";
 import { TempLinksScreen } from "./screens/temp-links-screen";
 import { MembersManageScreen } from "./screens/members-manage-screen";
+import { AddMembersScreen } from "./screens/add-members-screen";
 import { AdminsManageScreen } from "./screens/admins-manage-screen";
 import { ConfirmNameDialog } from "./dialogs/confirm-name-dialog";
 import { OwnerExitDialog } from "./dialogs/owner-exit-dialog";
 
 export interface GroupProfilePanelProps {
   chat: Chat;
+  /** Все чаты пользователя — кандидаты для приглашения в группу. */
+  chats?: Chat[];
   myId: string | null;
   members: GroupMember[];
   myRole: GroupRole | null;
@@ -72,6 +81,7 @@ export interface GroupProfilePanelProps {
 
 export function GroupProfilePanel({
   chat,
+  chats = [],
   myId,
   members,
   myRole,
@@ -213,6 +223,42 @@ export function GroupProfilePanel({
     }
   };
 
+  /** Пригласить людей из личных чатов в текущую группу. */
+  const handleAddMembers = async (ids: string[]) => {
+    if (!myId) {
+      toast.error("Нужно войти в аккаунт");
+      throw new Error("Нужно войти в аккаунт");
+    }
+    if (busy) return;
+    setBusy(true);
+    try {
+      const memberPubkeys = new Map<string, string>();
+      for (const c of chats) {
+        if (c.type !== "group" && c.id && c.public_key) {
+          memberPubkeys.set(c.id, c.public_key);
+        }
+      }
+
+      const added = await addGroupMembers({
+        inviterId: myId,
+        groupId: meta.id,
+        memberIds: ids,
+        memberPubkeys,
+      });
+
+      await onRefreshMembers?.();
+      toast.success(
+        added === 1 ? "Участник добавлен" : `Добавлено участников: ${added}`,
+      );
+      back();
+    } catch (e) {
+      toast.error(errorText(e));
+      throw e;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleOwnerExit = async (mode: "transfer" | "delete", memberId?: string) => {
     if (busy) return;
     setBusy(true);
@@ -313,7 +359,7 @@ export function GroupProfilePanel({
                 <QuickAction
                   icon={<TbUserPlus size={20} />}
                   label="Добавить"
-                  onClick={() => toast.info("Приглашение участников — в разработке")}
+                  onClick={() => openScreen("addMembers")}
                 />
               )}
               <QuickAction
@@ -398,7 +444,23 @@ export function GroupProfilePanel({
           )}
           {current === "tempLinks" && <TempLinksScreen onBack={back} />}
           {current === "members" && (
-            <MembersManageScreen members={members} myId={myId} canManage={canManage} onBack={back} />
+            <MembersManageScreen
+              members={members}
+              myId={myId}
+              canManage={canManage}
+              onBack={back}
+              onAdd={showAdd ? () => openScreen("addMembers") : undefined}
+            />
+          )}
+          {current === "addMembers" && (
+            <AddMembersScreen
+              chats={chats}
+              existingMemberIds={members.map((m) => m.user_id)}
+              myId={myId}
+              busy={busy}
+              onBack={back}
+              onSubmit={handleAddMembers}
+            />
           )}
           {current === "admins" && (
             <AdminsManageScreen members={members} isOwner={isOwner} onBack={back} />

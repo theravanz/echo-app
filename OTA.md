@@ -32,6 +32,10 @@ Tauri app (Rust: tauri-plugin-hotswap)
 NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
 
+# Публичный домен приложения (ссылки на профили/шаринг). Пока vercel-субдомен;
+# после покупки основного домена меняется здесь и в .env.local.
+NEXT_PUBLIC_APP_DOMAIN=https://echo-mes.vercel.app
+
 # Публичный бакет OTA. Должен совпадать с endpoint в tauri.conf.json.
 SUPABASE_BUCKET_NAME=echo-ota
 NEXT_PUBLIC_OTA_BUCKET=echo-ota

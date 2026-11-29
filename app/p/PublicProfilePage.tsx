@@ -3,6 +3,7 @@
 import { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
+import { profileShareUrl } from '@/lib/app-url';
 import { safeChar } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import {
@@ -147,7 +148,7 @@ function PublicProfilePageInner() {
   // Вторичная кнопка — открыть публичную страницу в браузере.
   const handleOpenInBrowser = () => {
     if (!profile) return;
-    window.open(`https://echo-mes.vercel.app/@${profile.username}`, '_blank');
+    window.open(profileShareUrl(profile.username), '_blank');
   };
 
   if (loading) {

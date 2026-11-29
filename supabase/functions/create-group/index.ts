@@ -153,7 +153,10 @@ Deno.serve(async (req: Request) => {
         msg.includes('for creator is not allowed') ||
         msg.includes('must be included in members') ||
         msg.includes('length mismatch') ||
-        msg.includes('Ultra-private')
+        msg.includes('Ultra-private') ||
+        msg.includes('recipient privacy') ||
+        msg.includes('invite blocked') ||
+        msg.includes('public key not found')
       ) {
         return json(400, { error: msg });
       }

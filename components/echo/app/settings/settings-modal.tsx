@@ -2,7 +2,9 @@
 
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
+import { setGroupInvitePolicy, type GroupInvitePolicy } from "@/lib/groups";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { clearCryptoKeys } from "@/lib/db";
@@ -29,6 +31,32 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ user, onClose, isQuaranti
   const [desktopBooted, setDesktopBooted] = useState(false);
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [isLastSeenVisible, setIsLastSeenVisible] = useState(user?.user_metadata?.privacy_last_seen !== false);
+  const [groupInvitePolicy, setGroupInvitePolicyState] = useState<GroupInvitePolicy>(() => {
+    const value = user?.user_metadata?.group_invite_policy;
+    return value === 'everyone' || value === 'nobody' || value === 'contacts' ? value : 'contacts';
+  });
+
+  // Источник истины — profiles.group_invite_policy. user_metadata может быть
+  // устаревшим (или отсутствовать), поэтому подтягиваем актуальное значение.
+  useEffect(() => {
+    if (!user?.id) return;
+    let cancelled = false;
+    void supabase
+      .from('profiles')
+      .select('group_invite_policy')
+      .eq('id', user.id)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (cancelled || error) return;
+        const value = (data as { group_invite_policy?: string | null } | null)?.group_invite_policy;
+        if (value === 'everyone' || value === 'nobody' || value === 'contacts') {
+          setGroupInvitePolicyState(value);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
   const [currentLang, setCurrentLang] = useState(() => {
     if (typeof window !== 'undefined') {
       return localStorage.getItem('echo_language') || 'ru';
@@ -123,6 +151,36 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ user, onClose, isQuaranti
     }).eq('id', user.id);
   };
 
+  const changeGroupInvitePolicy = async (policy: GroupInvitePolicy) => {
+    if (isQuarantined) {
+      alert('Action limited. New devices must pass 32-hour quarantine before changing privacy settings.');
+      return;
+    }
+    if (!user || policy === groupInvitePolicy) return;
+
+    const previous = groupInvitePolicy;
+    setGroupInvitePolicyState(policy);
+    try {
+      await setGroupInvitePolicy(policy);
+      onUpdateUser?.({
+        user_metadata: { ...user.user_metadata, group_invite_policy: policy },
+      });
+      toast.success('Настройка сохранена', {
+        description:
+          policy === 'everyone'
+            ? 'Тебя может добавить в группу любой пользователь'
+            : policy === 'nobody'
+              ? 'Тебя больше нельзя добавить в группы'
+              : 'Добавлять могут только взаимные контакты (вы оба сохранили друг друга)',
+      });
+    } catch (e) {
+      setGroupInvitePolicyState(previous);
+      toast.error('Не удалось сохранить настройку', {
+        description: (e as Error)?.message ?? 'Попробуйте ещё раз',
+      });
+    }
+  };
+
   // ─── Main Render ───
 
   // If a sub-view is active on mobile, show it fullscreen
@@ -155,6 +213,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ user, onClose, isQuaranti
             quarantineTime={quarantineTime}
             isLastSeenVisible={isLastSeenVisible}
             onToggleLastSeen={toggleLastSeen}
+            groupInvitePolicy={groupInvitePolicy}
+            onChangeGroupInvitePolicy={changeGroupInvitePolicy}
           />
         );
         break;
@@ -255,6 +315,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ user, onClose, isQuaranti
                  quarantineTime={quarantineTime}
                  isLastSeenVisible={isLastSeenVisible}
                  onToggleLastSeen={toggleLastSeen}
+                 groupInvitePolicy={groupInvitePolicy}
+                 onChangeGroupInvitePolicy={changeGroupInvitePolicy}
                />
              ) :
              activeView === 'language' ? (

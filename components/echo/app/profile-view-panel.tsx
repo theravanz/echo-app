@@ -24,6 +24,8 @@ import {
   TbCalendar as Calendar,
   TbGift as GiftIcon,
   TbShare2,
+  TbUserPlus,
+  TbUserMinus,
 } from "react-icons/tb";
 import { cn, safeChar } from "@/lib/utils";
 import { SecureImage } from "./secure-image";
@@ -158,6 +160,9 @@ export function ProfileViewPanel({
   onCall,
   onVideoCall,
   isMuted,
+  isContact,
+  contactBusy,
+  onToggleContact,
 }: {
   profile: ViewedProfile;
   onClose: () => void;
@@ -168,6 +173,9 @@ export function ProfileViewPanel({
   onCall?: () => void;
   onVideoCall?: () => void;
   isMuted?: boolean;
+  isContact?: boolean;
+  contactBusy?: boolean;
+  onToggleContact?: () => void;
 }) {
   const [avatarLevel, setAvatarLevel] = useState<0 | 1 | 2>(0);
   const isMobile = typeof window !== "undefined" && "ontouchstart" in window;
@@ -210,6 +218,16 @@ export function ProfileViewPanel({
                 {isMuted ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
                 {isMuted ? "Включить уведомления" : "Отключить уведомления"}
               </DropdownMenuItem>
+              {onToggleContact && (
+                <DropdownMenuItem
+                  onClick={onToggleContact}
+                  disabled={contactBusy}
+                  className="rounded-xl gap-3 py-2.5 cursor-pointer"
+                >
+                  {isContact ? <TbUserMinus className="w-4 h-4" /> : <TbUserPlus className="w-4 h-4" />}
+                  {isContact ? "Удалить из контактов" : "Сохранить контакт"}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onClick={onClearHistory} className="rounded-xl gap-3 py-2.5 cursor-pointer">
                 <Trash2 className="w-4 h-4" />
                 Очистить историю переписки
@@ -364,12 +382,20 @@ export function ProfileViewPanel({
         {/* Quick actions */}
         <div className="flex px-2 pt-5 pb-2">
           {[
-            { icon: MessageCircle, label: "Чат" },
-            { icon: Phone, label: "Звонок", onClick: onCall },
-            { icon: Video, label: "Видео", onClick: onVideoCall },
-            { icon: isMuted ? BellOff : Bell, label: isMuted ? "Включить" : "Звук", onClick: onMuteToggle },
+            { icon: MessageCircle, label: "Чат", disabled: false },
+            { icon: Phone, label: "Звонок", onClick: onCall, disabled: false },
+            { icon: Video, label: "Видео", onClick: onVideoCall, disabled: false },
+            { icon: isMuted ? BellOff : Bell, label: isMuted ? "Включить" : "Звук", onClick: onMuteToggle, disabled: false },
+            ...(onToggleContact
+              ? [{
+                  icon: isContact ? TbUserMinus : TbUserPlus,
+                  label: isContact ? "Убрать" : "Контакт",
+                  onClick: onToggleContact,
+                  disabled: Boolean(contactBusy),
+                }]
+              : []),
           ].map((a, i) => (
-            <button key={i} onClick={a.onClick} className="flex-1 flex flex-col items-center gap-1.5">
+            <button key={i} onClick={a.onClick} disabled={a.disabled} className="flex-1 flex flex-col items-center gap-1.5 disabled:opacity-50">
               <a.icon className="w-[22px] h-[22px]" />
               <span className="text-[11px] text-foreground/80 font-semibold">{a.label}</span>
             </button>
