@@ -34,6 +34,7 @@ import {
   TbShare2,
 } from "react-icons/tb";
 import { cn, safeChar } from "@/lib/utils";
+import { registerNavLayer } from "@/lib/back-nav";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import * as mm from "music-metadata";
@@ -943,6 +944,19 @@ export function ProfilePanel({
   isMuted?: boolean;
 }) {
   const [mode, setMode] = useState<"view" | "edit">(isOwn ? "view" : "view");
+
+  // ─── BACK-NAV: редактирование профиля — отдельный слой ───
+  // Системный back возвращает из редактора в просмотр профиля, а не
+  // закрывает весь раздел настроек/панель.
+  useEffect(() => {
+    if (mode !== "edit") return;
+    return registerNavLayer({
+      id: "profile-editor",
+      priority: 116,
+      isOpen: () => true,
+      close: () => setMode("view"),
+    });
+  }, [mode]);
 
   if (mode === "edit" && isOwn) {
     return (

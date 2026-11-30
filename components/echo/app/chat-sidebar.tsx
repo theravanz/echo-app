@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   TbSearch as Search,
@@ -30,6 +30,9 @@ import {
   DropdownMenuLabel,
 } from "@/components/ui/dropdown-menu";
 import type { Chat, UserProfile, AppTab, ConnectionStatus, NetworkMode } from "@/hooks/echo/types";
+import { registerNavLayer } from "@/lib/back-nav";
+import { useKeyboardVisible } from "@/hooks/echo/use-keyboard-visible";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { SecureAvatar } from "./secure-avatar";
 
 interface ChatSidebarProps {
@@ -70,7 +73,6 @@ export function ChatSidebar({
   searchQuery,
   searchResults,
   isSearching,
-  isSearchFocused,
   recentSearches,
   onSearchOpen,
   onSearch,
@@ -105,6 +107,44 @@ export function ChatSidebar({
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeNotice, setComposeNotice] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const isMobile = useIsMobile();
+  const keyboardVisible = useKeyboardVisible(isMobile);
+
+  /** Полный сброс поиска: запрос, фокус/клавиатура и сам overlay. */
+  const closeSearch = () => {
+    searchInputRef.current?.blur();
+    onSearch("");
+    onSearchFocus(false);
+    onSearchOpen(false);
+  };
+
+  // ─── BACK-NAV: системный back выходит из поиска поэтапно ───
+  // 1) клавиатура открыта → только скрываем её, поиск остаётся активным;
+  // 2) клавиатура скрыта, но поиск открыт → сбрасываем запрос и закрываем его;
+  // 3) следующий back уходит в обычную навигацию по экранам.
+  // Слой остаётся зарегистрированным, пока не выполнен шаг 2, поэтому
+  // повторные closeTopLayer() корректно проходят по этапам.
+  useEffect(() => {
+    if (!searchOpen) return;
+    return registerNavLayer({
+      id: "chat-search",
+      priority: 65,
+      isOpen: () => true,
+      close: () => {
+        const input = searchInputRef.current;
+        if (keyboardVisible) {
+          input?.blur();
+          onSearchFocus(false);
+          return;
+        }
+        input?.blur();
+        onSearch("");
+        onSearchFocus(false);
+        onSearchOpen(false);
+      },
+    });
+  }, [searchOpen, keyboardVisible, onSearch, onSearchFocus, onSearchOpen]);
 
   const handleCreateGroup = () => {
     setComposeOpen(false);
@@ -235,12 +275,12 @@ export function ChatSidebar({
             <div className="flex flex-col h-full">
               <div className="px-4 pt-4 pb-2 space-y-4">
                 <div className="flex items-center gap-3">
-                  <button onClick={() => onSearchOpen(false)} className="w-9 h-9 rounded-xl flex items-center justify-center text-muted-foreground hover:bg-white/5 hover:text-foreground transition-all">
+                  <button onClick={closeSearch} className="w-9 h-9 rounded-xl flex items-center justify-center text-muted-foreground hover:bg-white/5 hover:text-foreground transition-all">
                     <ArrowLeft className="w-5 h-5" />
                   </button>
                   <div className="flex-1 relative">
                     <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-                    <input autoFocus value={searchQuery} onChange={(e) => onSearch(e.target.value)} onFocus={() => onSearchFocus(true)}
+                    <input ref={searchInputRef} autoFocus value={searchQuery} onChange={(e) => onSearch(e.target.value)} onFocus={() => onSearchFocus(true)} onBlur={() => onSearchFocus(false)}
                       placeholder="Search contacts, messages..."
                       className="relative w-full h-10 bg-white/5 border border-white/10 rounded-xl pl-10 pr-4 text-sm text-foreground placeholder:text-muted-foreground/60 outline-none focus:border-primary/40 transition-all" />
                   </div>

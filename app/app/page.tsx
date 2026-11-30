@@ -36,6 +36,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { registerNavLayer, canGoBack, closeTopLayer, isVoiceRecordingActive } from "@/lib/back-nav";
 import { useEdgeBackGesture } from "@/hooks/echo/use-edge-back";
+import { useMobileViewport } from "@/hooks/echo/use-mobile-viewport";
 const SettingsModal = dynamic(
   () => import("@/components/echo/app/settings/settings-modal"),
   { ssr: false }
@@ -52,6 +53,7 @@ function EchoAppContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const isMobile = useIsMobile();
+  const mobileViewport = useMobileViewport(isMobile);
   const { language } = useTranslation();
 
   // App State
@@ -982,7 +984,21 @@ useEffect(() => {
 }, [selectedChat]);
 
   return (
-    <div id="echo-app-root" className="flex h-dvh bg-background text-foreground overflow-hidden selection:bg-primary/30 antialiased relative noise-overlay">
+    <div
+      id="echo-app-root"
+      style={
+        isMobile && mobileViewport
+          ? { height: `${mobileViewport.height}px`, top: `${mobileViewport.top}px` }
+          : undefined
+      }
+      className={cn(
+        "flex h-dvh bg-background text-foreground overflow-hidden selection:bg-primary/30 antialiased noise-overlay",
+        // На мобиле корень вынут из потока: при панорамировании страницы
+        // клавиатурой (iOS) он не создаёт лишней прокрутки, а top из
+        // visualViewport удерживает шапку чата на месте.
+        isMobile ? "fixed inset-x-0 top-0" : "relative",
+      )}
+    >
 
       {/* Immersive Background Orbs */}
       <div className="absolute inset-0 z-0 pointer-events-none overflow-hidden opacity-30">

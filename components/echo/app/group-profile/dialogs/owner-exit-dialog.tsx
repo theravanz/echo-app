@@ -5,10 +5,11 @@
  *  1) «Передать владельца» → выбор участника → подтверждение вводом названия
  *  2) «Удалить группу» → подтверждение вводом названия
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { TbArrowLeft, TbChevronRight, TbTrash, TbUserCheck } from "react-icons/tb";
 import { cn } from "@/lib/utils";
+import { registerNavLayer } from "@/lib/back-nav";
 import type { GroupMember } from "@/hooks/echo/types";
 import { MemberAvatar } from "../group-avatar";
 import { getMemberName } from "../lib/group-profile-utils";
@@ -41,6 +42,20 @@ export function OwnerExitDialog({ groupName, members, onConfirm, onCancel }: Own
       onCancel();
     }
   };
+
+  // Системный back повторяет стрелку внутри диалога: confirm → transfer →
+  // choose → закрыть. Слой выше, чем у самого диалога в GroupProfilePanel,
+  // чтобы не закрывать его целиком с первого нажатия.
+  const goBackRef = useRef(goBack);
+  goBackRef.current = goBack;
+  useEffect(() => {
+    return registerNavLayer({
+      id: "group-owner-exit",
+      priority: 107,
+      isOpen: () => true,
+      close: () => goBackRef.current(),
+    });
+  }, []);
 
   return (
     <motion.div

@@ -15,7 +15,7 @@
  *
  * НАВИГАЦИЯ — стек: openScreen() кладёт экран, back() снимает верхний.
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { toast } from "sonner";
 import {
@@ -27,6 +27,7 @@ import {
   TbUserPlus,
 } from "react-icons/tb";
 import { cn } from "@/lib/utils";
+import { registerNavLayer } from "@/lib/back-nav";
 import {
   addGroupMembers,
   deleteGroup,
@@ -116,10 +117,34 @@ export function GroupProfilePanel({
     setDir(1);
     setStack((prev) => [...prev, s]);
   };
-  const back = () => {
+  const back = useCallback(() => {
     setDir(-1);
     setStack((prev) => prev.slice(0, -1));
-  };
+  }, []);
+
+  // ─── BACK-NAV: внутренний стек панели ───
+  // Системный back обязан снимать ровно один экран (редактор → профиль),
+  // а не закрывать весь чат: слои выше "chat-right-panel" (80).
+  useEffect(() => {
+    if (!current) return;
+    return registerNavLayer({
+      id: "group-profile-screen",
+      priority: 85,
+      isOpen: () => true,
+      close: back,
+    });
+  }, [current, back]);
+
+  // Диалоги панели (выход из группы / передача владельца) закрываются первыми.
+  useEffect(() => {
+    if (!dialog) return;
+    return registerNavLayer({
+      id: "group-profile-dialog",
+      priority: 105,
+      isOpen: () => true,
+      close: () => setDialog(null),
+    });
+  }, [dialog]);
 
   const sortedMembers = useMemo(() => {
     const weight: Record<GroupRole, number> = { owner: 0, admin: 1, member: 2 };

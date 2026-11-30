@@ -16,6 +16,9 @@ export const viewport = {
   maximumScale: 1,
   userScalable: false,
   viewportFit: "cover",
+  // Android Chromium: клавиатура сжимает content viewport, а не панорамирует
+  // всю страницу — header чата остаётся на месте.
+  interactiveWidget: "resizes-content" as const,
 };
 
 export const metadata: Metadata = {

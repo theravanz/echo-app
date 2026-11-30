@@ -4,11 +4,20 @@
 // Модель: системный back закрывает ВЕРХНИЙ слой UI, а не приложение.
 // Каждый компонент регистрирует свои закрываемые слои с приоритетом;
 // closeTopLayer() закрывает верхний открытый. Приоритеты (сверху вниз):
+//   130 group-create (шаг details → members → закрыть)
+//   120 settings-qr-scanner
+//   116 profile-editor (редактор профиля → просмотр)
+//   115 settings-sub-view
 //   110 settings-modal (глобальный оверлей z-[100])
+//   107 group-owner-exit (внутренние шаги диалога владельца)
+//   106 group-text-editor-confirm (несохранённые изменения)
+//   105 group-profile-dialog
 //   100 contextMenu (внутри ChatArea)
 //    90 bgPicker
+//    85 group-profile-screen (внутренний стек профиля группы)
 //    80 mediaPicker / rightPanel
 //    70 editingMessage / replyingTo (отмена)
+//    65 активный поиск в сайдбаре
 //    60 выбранный чат (закрыть → onBack)
 //
 // Инварианты CHANGELOG 0.3.0: существующая onBack-логика не переписывается —

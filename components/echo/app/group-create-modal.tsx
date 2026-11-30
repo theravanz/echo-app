@@ -27,11 +27,15 @@ import {
   type GroupInviteStatus,
 } from "@/lib/groups";
 import { supabase } from "@/lib/supabase";
+import { registerNavLayer } from "@/lib/back-nav";
 import { SecureAvatar } from "./secure-avatar";
 import type { Chat } from "@/hooks/echo/types";
 
 // ── Типы групп: лимит участников + дефолт ──
 export type GroupKind = "standard" | "super" | "superprivate";
+
+/** Шаги флоу создания: сначала участники, затем название/настройки. */
+type GroupCreateStep = "members" | "details";
 
 export const GROUP_KINDS: { id: GroupKind; label: string; limit: number; hint: string; icon: typeof UsersIcon }[] = [
   { id: "standard", label: "Обычная группа", limit: 5_000, hint: "До 5 000 участников", icon: UserIcon },
@@ -87,13 +91,14 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
-  const [membersOpen, setMembersOpen] = useState(false);
+  const [step, setStep] = useState<GroupCreateStep>("members");
   const [memberQuery, setMemberQuery] = useState("");
   const [memberIds, setMemberIds] = useState<string[]>([]);
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const dragControls = useDragControls();
   const bgAnimsRef = useRef<Animation[]>([]);
   const openTokenRef = useRef(0);
+  const goBackRef = useRef<() => void>(() => {});
   const isMobile = useIsMobile();
   // SSR: document.body существует только после монтирования в браузере.
   // Без гейта createPortal(document.body) падает на серверном рендере.
@@ -225,7 +230,7 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
     setAvatarFile(null);
     setAvatarPreview(null);
     setAvatarMenuOpen(false);
-    setMembersOpen(false);
+    setStep("members");
     setMemberQuery("");
     setMemberIds([]);
   };
@@ -234,6 +239,32 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
     resetAll();
     onClose();
   };
+
+  /** Кнопка «Назад» в шапке и системный back: details → members → закрыть. */
+  const goBack = () => {
+    if (step === "details") {
+      setStep("members");
+      return;
+    }
+    handleClose();
+  };
+  goBackRef.current = goBack;
+
+  // Каждое открытие флоу начинается с выбора участников.
+  useEffect(() => {
+    if (open) setStep("members");
+  }, [open]);
+
+  // ─── BACK-NAV: системный back дублирует кнопку «Назад» в шапке ───
+  useEffect(() => {
+    if (!open) return;
+    return registerNavLayer({
+      id: "group-create",
+      priority: 130,
+      isOpen: () => true,
+      close: () => goBackRef.current(),
+    });
+  }, [open]);
 
   const inviteBlockedReason = (id: string): string | null => {
     const status = inviteStatuses[id];
@@ -384,23 +415,34 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
     >
       <button
         className="w-9 h-9 rounded-xl hover:bg-white/5 flex items-center justify-center text-white/60 hover:text-white transition-colors"
-        onClick={handleClose}
-        aria-label="Отмена"
-        title="Отмена"
+        onClick={goBack}
+        aria-label={step === "details" ? "Назад к участникам" : "Отмена"}
+        title={step === "details" ? "Назад" : "Отмена"}
       >
         <ArrowLeft className="w-5 h-5" />
       </button>
       <div className="flex-1 min-w-0">
-        <h2 className="text-base font-display font-bold tracking-tight truncate">New Group</h2>
+        <h2 className="text-base font-display font-bold tracking-tight truncate">
+          {step === "details" ? "Название и настройки" : "New Group"}
+        </h2>
       </div>
-      <button
-        className="px-4 h-9 rounded-xl bg-primary text-primary-foreground text-xs font-bold uppercase tracking-widest disabled:opacity-40 disabled:pointer-events-none transition-all active:scale-95 flex items-center gap-2"
-        disabled={!canSubmit}
-        onClick={handleSubmit}
-      >
-        {submitting && <Loader className="w-4 h-4 animate-spin" />}
-        {submitting ? "Создание…" : "Далее"}
-      </button>
+      {step === "members" ? (
+        <button
+          className="px-4 h-9 rounded-xl bg-primary text-primary-foreground text-xs font-bold uppercase tracking-widest transition-all active:scale-95"
+          onClick={() => setStep("details")}
+        >
+          Далее
+        </button>
+      ) : (
+        <button
+          className="px-4 h-9 rounded-xl bg-primary text-primary-foreground text-xs font-bold uppercase tracking-widest disabled:opacity-40 disabled:pointer-events-none transition-all active:scale-95 flex items-center gap-2"
+          disabled={!canSubmit}
+          onClick={handleSubmit}
+        >
+          {submitting && <Loader className="w-4 h-4 animate-spin" />}
+          {submitting ? "Создание…" : "Создать"}
+        </button>
+      )}
     </div>
   );
 
@@ -594,22 +636,6 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
     </div>
   );
 
-  const membersTrigger = (
-    <button
-      className="w-full flex items-center gap-3 p-3 rounded-2xl bg-white/[0.03] border border-white/10 hover:border-primary/40 transition-all text-left"
-      onClick={() => setMembersOpen((v) => !v)}
-      aria-expanded={membersOpen}
-    >
-      <span className="w-10 h-10 rounded-xl bg-primary/10 flex items-center justify-center shrink-0">
-        <UsersIcon className="w-5 h-5 text-primary" />
-      </span>
-      <span className="flex-1 min-w-0 text-sm text-white/60 truncate">
-        {memberIds.length === 0 ? "Выбрать из чатов…" : `Выбрано: ${memberIds.length}`}
-      </span>
-      <ChevronDown className={cn("w-4 h-4 text-white/40 transition-transform", membersOpen && "rotate-180")} />
-    </button>
-  );
-
   const membersSearch = (
     <div className="p-2 border-b border-white/5">
       <div className="flex items-center gap-2 px-3 h-10 rounded-xl bg-white/[0.04] border border-white/5 focus-within:border-primary/40 transition-all">
@@ -660,8 +686,73 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
       className="w-full h-12 rounded-2xl border border-white/10 hover:bg-white/5 text-xs font-bold uppercase tracking-widest transition-all active:scale-[0.98]"
       onClick={handleClose}
     >
-      Отмена
+      Отменить создание
     </button>
+  );
+
+  const candidateList = (
+    <div className="min-h-0 flex-1 overflow-y-auto settings-scroll rounded-2xl border border-white/5 p-1.5">
+      {candidates.length === 0 && (
+        <div className="px-3 py-6 text-center text-xs text-white/35">
+          {directChats.length === 0 ? "Пока нет чатов — некого добавлять" : "Никого не найдено"}
+        </div>
+      )}
+      {candidates.map((c) => {
+        const blockedReason = inviteBlockedReason(c.id);
+        return (
+          <MemberRow
+            key={c.id}
+            chat={c}
+            checked={memberIds.includes(c.id)}
+            disabled={!memberIds.includes(c.id) && (limitReached || Boolean(blockedReason))}
+            blockedReason={blockedReason}
+            onToggle={() => toggleMember(c.id)}
+          />
+        );
+      })}
+    </div>
+  );
+
+  const membersStepBody = (
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {membersHead}
+      {membersSearch}
+      {membersChips}
+      {candidateList}
+      <p className="shrink-0 px-1 text-[11px] leading-relaxed text-white/35">
+        Участников можно добавить позже. На следующем шаге — название, фото и тип группы.
+      </p>
+    </div>
+  );
+
+  const detailsStepBody = (
+    <>
+      {avatarBlock}
+      {nameBlock}
+      {kindBlock}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <span className="text-[10px] font-mono uppercase tracking-[0.3em] text-white/30">
+            Участники
+          </span>
+          <button
+            type="button"
+            onClick={() => setStep("members")}
+            className="text-[11px] font-semibold text-primary transition hover:text-primary/80"
+          >
+            Изменить · {memberIds.length}
+          </button>
+        </div>
+        {selectedMembers.length > 0 ? (
+          membersChips
+        ) : (
+          <div className="rounded-2xl border border-dashed border-white/10 px-4 py-3 text-[12px] text-white/35">
+            Участники не выбраны — группа будет только для тебя.
+          </div>
+        )}
+      </div>
+      {footerBlock}
+    </>
   );
 
   if (!mounted) return null;
@@ -730,53 +821,13 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
             )}
             {portalHeader}
             <div className={cn(
-              "flex-1 min-h-0 overflow-y-auto settings-scroll p-5 space-y-6 overscroll-contain",
+              "flex-1 min-h-0 p-5 overscroll-contain",
+              step === "details"
+                ? "overflow-y-auto settings-scroll space-y-6"
+                : "flex flex-col overflow-hidden",
               isMobile && "pb-[max(1.25rem,var(--safe-area-bottom))]"
             )}>
-              {avatarBlock}
-              {nameBlock}
-              {kindBlock}
-              <div className="space-y-2">
-                {membersHead}
-                <div className="relative">
-                  {membersTrigger}
-                  <AnimatePresence>
-                    {membersOpen && (
-                      <motion.div
-                        initial={{ opacity: 0, scale: 0.97, y: -4 }}
-                        animate={{ opacity: 1, scale: 1, y: 0 }}
-                        exit={{ opacity: 0, scale: 0.97, y: -4 }}
-                        transition={{ duration: 0.15 }}
-                        className="absolute left-0 right-0 top-[calc(100%+8px)] z-20 rounded-2xl border border-white/10 bg-zinc-900/95 backdrop-blur-xl shadow-2xl overflow-hidden"
-                      >
-                        {membersSearch}
-                        <div className="max-h-56 overflow-y-auto settings-scroll p-1.5">
-                          {candidates.length === 0 && (
-                            <div className="px-3 py-6 text-center text-xs text-white/35">
-                              {directChats.length === 0 ? "Пока нет чатов — некого добавлять" : "Никого не найдено"}
-                            </div>
-                          )}
-                          {candidates.map((c) => {
-                            const blockedReason = inviteBlockedReason(c.id);
-                            return (
-                              <MemberRow
-                                key={c.id}
-                                chat={c}
-                                checked={memberIds.includes(c.id)}
-                                disabled={!memberIds.includes(c.id) && (limitReached || Boolean(blockedReason))}
-                                blockedReason={blockedReason}
-                                onToggle={() => toggleMember(c.id)}
-                              />
-                            );
-                          })}
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
-                {membersChips}
-              </div>
-              {footerBlock}
+              {step === "members" ? membersStepBody : detailsStepBody}
             </div>
           </motion.div>
         </motion.div>
