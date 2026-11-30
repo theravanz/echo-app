@@ -117,9 +117,8 @@ Deno.serve(async (req: Request) => {
       if (!members.includes(k.user_id)) {
         return json(400, { error: `key recipient ${k.user_id} is not a group member` });
       }
-      if (k.user_id === user.id) {
-        return json(400, { error: 'key packet for creator is not allowed' });
-      }
+      // Пакет для создателя разрешён: это self-packet, чтобы группа
+      // открывалась на остальных устройствах того же аккаунта.
     }
     if (new Set(encrypted_keys.map((k) => k.user_id)).size !== encrypted_keys.length) {
       return json(400, { error: 'encrypted_keys contains duplicate recipients' });
@@ -150,7 +149,6 @@ Deno.serve(async (req: Request) => {
         msg.includes('Not authenticated') ||
         msg.includes('must not be empty') ||
         msg.includes('not a group member') ||
-        msg.includes('for creator is not allowed') ||
         msg.includes('must be included in members') ||
         msg.includes('length mismatch') ||
         msg.includes('Ultra-private') ||

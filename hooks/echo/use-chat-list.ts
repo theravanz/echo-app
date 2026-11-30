@@ -5,7 +5,14 @@ import { supabase } from "@/lib/supabase";
 import { useE2EE } from "./use-e2ee";
 import { cacheGetBounded, cacheSetBounded } from "./chat-cache";
 import { fetchProfiles, rememberProfiles } from "./profile-cache";
-import { openGroupKeyPacket, openGroupMetadata, loadGroupKeys, saveGroupKey } from "@/lib/groups";
+import {
+  openGroupKeyPacket,
+  openGroupMetadata,
+  loadGroupKeys,
+  saveGroupKey,
+  syncOwnGroupKeyPacket,
+  type GroupSeedBundle,
+} from "@/lib/groups";
 import type { Chat, UserProfile, Message, ConnectionStatus } from "./types";
 
 interface UseChatListReturn {
@@ -31,6 +38,38 @@ interface UseChatListReturn {
 const CHATS_NET_TIMEOUT_MS = 8000;
 
 /**
+ * Результат сборки групп.
+ * `memberGroupIds === null` — состав групп узнать не удалось (сеть), поэтому
+ * кэш групп не чистим: лучше показать прошлые группы, чем потерять их.
+ */
+interface GroupChatsResult {
+  chats: Chat[];
+  memberGroupIds: Set<string> | null;
+}
+
+// Self-packet досылаем один раз на группу за сеанс: успешные больше не
+// трогаем, неуспешные повторяем при следующем fetchChats.
+const groupPacketSynced = new Set<string>();
+const groupPacketInFlight = new Set<string>();
+
+/** Дослать self-packet, чтобы группа открылась на остальных устройствах. */
+function repairOwnGroupKeyPacket(groupId: string, keys: GroupSeedBundle): void {
+  if (groupPacketSynced.has(groupId) || groupPacketInFlight.has(groupId)) return;
+  groupPacketInFlight.add(groupId);
+  void syncOwnGroupKeyPacket(groupId, keys)
+    .then(() => {
+      groupPacketSynced.add(groupId);
+      console.info("[CHAT-CACHE] self key packet uploaded for group", groupId);
+    })
+    .catch((e) => {
+      console.warn("[CHAT-CACHE] self key packet upload failed:", groupId, e);
+    })
+    .finally(() => {
+      groupPacketInFlight.delete(groupId);
+    });
+}
+
+/**
  * Построить список групповых чатов текущего пользователя (Zero-Knowledge).
  *
  * Поток на каждую группу:
@@ -41,28 +80,38 @@ const CHATS_NET_TIMEOUT_MS = 8000;
  *  5. Локальный кэш ключей (SQLCipher): если info_key уже раскрыт — не лезем
  *     в mailbox. Иначе openGroupKeyPacket → info_key → openGroupMetadata →
  *     { name, bio, avatar_url } → сохраняем ключ локально.
+ *  6. Если ключи есть локально, а пакета в mailbox нет (группа создана до
+ *     0019) — досылаем self-packet, чтобы остальные устройства аккаунта
+ *     тоже увидели группу.
  *
- * Возвращает Chat[] с type:'group'. Ошибки одной группы не роняют остальные.
+ * Ошибки одной группы не роняют остальные.
  */
-async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Chat[]> {
+async function buildGroupChats(userId: string, signal: AbortSignal): Promise<GroupChatsResult> {
   const { data: memberships, error: memErr } = await supabase
     .from("group_members")
     .select("group_id")
     .eq("user_id", userId)
     .abortSignal(signal);
-  if (memErr || !memberships?.length) return [];
+  if (memErr) return { chats: [], memberGroupIds: null };
+  if (!memberships?.length) return { chats: [], memberGroupIds: new Set() };
   const groupIds = memberships.map((m: any) => m.group_id);
+  const memberGroupIds = new Set<string>(groupIds);
 
-  // Подтягиваем всех участников этих групп для подсчета member_count
-  const { data: allMembers } = await supabase
-    .from("group_members")
-    .select("group_id, user_id")
-    .in("group_id", groupIds)
-    .abortSignal(signal);
-
+  // Размер группы считает сервер: RLS group_members отдаёт только свою
+  // строку, поэтому клиентский COUNT по ней всегда давал 1. Если RPC ещё
+  // не задеплоен (старый сервер), молча остаёмся на 1.
   const memberCountMap = new Map<string, number>();
-  for (const m of allMembers || []) {
-    memberCountMap.set(m.group_id, (memberCountMap.get(m.group_id) || 0) + 1);
+  try {
+    const { data: counts, error: countsErr } = await supabase
+      .rpc("group_member_counts", { p_group_ids: groupIds })
+      .abortSignal(signal);
+    if (!countsErr) {
+      for (const row of (counts ?? []) as { group_id: string; member_count: number }[]) {
+        if (row?.group_id) memberCountMap.set(row.group_id, row.member_count);
+      }
+    }
+  } catch {
+    /* нет RPC/сети — member_count остаётся 1 */
   }
 
   const { data: groups, error: gErr } = await supabase
@@ -70,15 +119,19 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Cha
     .select("*")
     .in("id", groupIds)
     .abortSignal(signal);
-  if (gErr || !groups?.length) return [];
+  if (gErr || !groups?.length) return { chats: [], memberGroupIds };
 
   const creatorIds = Array.from(new Set(groups.map((g: any) => g.creator_id).filter(Boolean)));
   // Публичные ключи создателей — из общего кэша профилей (без лишнего
   // запроса, если эти люди уже есть в списке чатов).
-  const [{ data: packets }, creatorProfiles] = await Promise.all([
+  const [packetsResult, creatorProfiles] = await Promise.all([
     supabase.from("group_key_mailbox").select("group_id, encrypted_payload, nonce, sender_pub").eq("user_id", userId).abortSignal(signal),
     fetchProfiles(creatorIds as string[], { signal }),
   ]);
+  const packets = packetsResult.data;
+  // Если запрос пакетов упал, «пакета нет» ≠ «его правда нет»: self-packet
+  // не досылаем, иначе затрём существующий пакет без необходимости.
+  const packetsKnown = !packetsResult.error;
   const creatorPub = new Map<string, string>(
     Array.from(creatorProfiles.values()).map((p: any) => [p.id, p.public_key]),
   );
@@ -106,6 +159,10 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Cha
           console.warn("[CHAT-CACHE] group key open failed:", g.id, e);
           return null;
         }
+      } else if (packetsKnown && !packetByGroup.has(g.id)) {
+        // Ключи есть только на этом устройстве (группа создана до 0019).
+        // Публикуем self-packet — остальные устройства аккаунта подхватят.
+        repairOwnGroupKeyPacket(g.id, keys);
       }
       // Метаданные мог запечатать не только создатель (owner/admin меняет
       // название/аватар): для новых строк есть metadata_sender_pub.
@@ -143,7 +200,7 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Cha
     }),
   );
 
-  return chats.filter((c): c is Chat => c !== null);
+  return { chats: chats.filter((c): c is Chat => c !== null), memberGroupIds };
 }
 
 export function useChatList(
@@ -215,41 +272,65 @@ export function useChatList(
 
     const run = (async () => {
     const cacheKey = `echo_chats_cache_${currentUserId}`;
+    // Отдельный кэш групп: даже если общий кэш чатов перезаписан или
+    // повреждён, список групп в SQLCipher остаётся и показывается офлайн.
+    const groupsCacheKey = `echo_groups_cache_${currentUserId}`;
     let cachedChatsAvailable = false;
+    let cachedChats: Chat[] = [];
 
     // 1. Load from cache immediately (SQLCipher через Rust-слой, см. chat-cache.ts)
     try {
-      const cached = await cacheGetBounded(cacheKey);
+      const [cached, cachedGroupsRaw] = await Promise.all([
+        cacheGetBounded(cacheKey),
+        cacheGetBounded(groupsCacheKey),
+      ]);
+
       if (cached) {
         const parsed = JSON.parse(cached);
         if (parsed.chats && Array.isArray(parsed.chats)) {
-          // Профили из кэша списка — в общий кэш профилей: офлайн-панель,
-          // упоминания и групповые отправители работают без сети.
-          rememberProfiles(
-            (parsed.chats as any[])
-              .filter((c) => c?.type !== "group" && c?.id)
-              .map((c) => ({
-                id: c.id,
-                username: c.username,
-                display_name: c.display_name,
-                avatar_url: c.avatar_url,
-                avatar_color: c.avatar_color,
-                avatar_storage_path: c.avatar_storage_path,
-                avatar_nonce: c.avatar_nonce,
-                avatar_mime: c.avatar_mime,
-                bio: c.bio,
-                public_key: c.public_key,
-              })),
-            // Из кэша, а не из сети: не делаем профили «свежими», иначе
-            // fetchProfiles ниже никогда не ревалидирует имя/аватар.
-            { touch: false },
-          );
-          setChats((prev) => {
-            if (JSON.stringify(prev) === JSON.stringify(parsed.chats)) return prev;
-            return parsed.chats;
-          });
-          cachedChatsAvailable = true;
+          cachedChats = parsed.chats as Chat[];
         }
+      }
+
+      if (cachedGroupsRaw) {
+        const parsedGroups = JSON.parse(cachedGroupsRaw);
+        if (Array.isArray(parsedGroups?.groups)) {
+          const known = new Set(cachedChats.map((c) => c?.id));
+          for (const g of parsedGroups.groups as Chat[]) {
+            if (g?.type !== "group" || !g.id || known.has(g.id)) continue;
+            cachedChats.push(g);
+            known.add(g.id);
+          }
+        }
+      }
+
+      if (cachedChats.length > 0) {
+        // Профили из кэша списка — в общий кэш профилей: офлайн-панель,
+        // упоминания и групповые отправители работают без сети.
+        rememberProfiles(
+          cachedChats
+            .filter((c) => c?.type !== "group" && c?.id)
+            .map((c) => ({
+              id: c.id,
+              username: c.username,
+              display_name: c.display_name,
+              avatar_url: c.avatar_url,
+              avatar_color: c.avatar_color,
+              avatar_storage_path: c.avatar_storage_path,
+              avatar_nonce: c.avatar_nonce,
+              avatar_mime: c.avatar_mime,
+              bio: c.bio,
+              public_key: c.public_key,
+            })),
+          // Из кэша, а не из сети: не делаем профили «свежими», иначе
+          // fetchProfiles ниже никогда не ревалидирует имя/аватар.
+          { touch: false },
+        );
+        setChats((prev) => {
+          if (JSON.stringify(prev) === JSON.stringify(cachedChats)) return prev;
+          return cachedChats;
+        });
+        cachedChatsAvailable = true;
       }
     } catch (e) {
       console.warn("[CHAT-CACHE] failed to read chats cache:", e);
@@ -371,7 +452,18 @@ export function useChatList(
 
       // Объединяем DM + группы в один плоский список, сортируем по
       // последнему обновлению (lastMessageTime, fallback — created_at группы).
-      const groupChats = await groupChatsPromise;
+      const groupResult = await groupChatsPromise;
+      const freshGroupIds = new Set(groupResult.chats.map((g) => g.id));
+      // Группа может «не открыться» на этом устройстве: нет пакета ключей,
+      // сетевой сбой, ключ ещё не дослан. Если пользователь всё ещё состоит
+      // в ней, оставляем прошлую кэшированную копию — иначе группа исчезала
+      // бы из списка и из кэша на одном неудачном fetchChats.
+      const preservedGroups = cachedChats.filter((c) => {
+        if (c?.type !== "group" || !c.id || freshGroupIds.has(c.id)) return false;
+        if (groupResult.memberGroupIds === null) return true; // состав неизвестен
+        return groupResult.memberGroupIds.has(c.id);
+      });
+      const groupChats = [...groupResult.chats, ...preservedGroups];
       const allChats = [...dmChats, ...groupChats];
       allChats.sort(
         (a, b) =>
@@ -389,6 +481,10 @@ export function useChatList(
       // записи в chat-cache; при таймауте запись всё равно доедет).
       void cacheSetBounded(cacheKey, JSON.stringify({ chats: allChats }))
         .catch((e) => console.warn("[CHAT-CACHE] chats cache write failed:", e));
+      // Группы — отдельной записью: офлайн-список групп переживёт сброс
+      // общего кэша чатов и не зависит от DM-пайплайна.
+      void cacheSetBounded(groupsCacheKey, JSON.stringify({ v: 1, groups: groupChats }))
+        .catch((e) => console.warn("[CHAT-CACHE] groups cache write failed:", e));
       setChatsFetchError(false);
     } catch (err) {
       // [CHAT-CACHE] Оффлайн: если кэш уже отрендерен (шаг 1 выше) — тихо

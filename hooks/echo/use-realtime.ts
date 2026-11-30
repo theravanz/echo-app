@@ -246,6 +246,16 @@ export function useRealtime({
           if (isMountedRef.current) debouncedFetchChats();
         },
       );
+      // Второе устройство того же аккаунта дослало self-packet ключей —
+      // сразу перечитываем список, чтобы группа появилась без перезапуска.
+      // RLS отдаёт подписчику только его собственные пакеты.
+      msgChannel.on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "group_key_mailbox" },
+        () => {
+          if (isMountedRef.current) debouncedFetchChats();
+        },
+      );
 
       msgChannel.subscribe((status: string, err?: Error) => {
         if (!isMountedRef.current) return;
@@ -308,23 +318,10 @@ export function useRealtime({
       }
       reconnectAttempts = 0;
       subscribeMsgChannel();
-      (async () => {
-        try {
-          const { data } = await supabase
-            .from("messages")
-            .select("id, created_at")
-            .or(`receiver_id.eq.${user.id},sender_id.eq.${user.id}`)
-            .order("created_at", { ascending: false })
-            .limit(1);
-          if (data && data.length > 0) {
-            const latestMessageId = data[0].id;
-            if (latestMessageId !== lastKnownMessageIdRef.current) {
-              lastKnownMessageIdRef.current = latestMessageId;
-              debouncedFetchChats();
-            }
-          }
-        } catch { /* ignore */ }
-      })();
+      // Возврат в приложение/сеть: не ждём, пока изменится последнее
+      // сообщение. Группу могли создать или добавить нас на другом
+      // устройстве — там новых сообщений нет, а список обновить нужно.
+      debouncedFetchChats();
     };
 
     let bgUnlisten: (() => void) | undefined;

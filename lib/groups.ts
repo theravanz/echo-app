@@ -13,8 +13,9 @@ import { bytesToBase64, base64ToBytes, compressAvatar, encryptBlob } from "@/lib
  *      (HKDF "echo/group/info") + Message_Key_0 (HKDF "echo/group/msg0").
  *   2. group_seal_metadata(info_key, metadata_json_b64) → encrypted_metadata.
  *   3. group_seal_key_packet(recipient_pub, seed, info_key, msg_key_0) × N →
- *      encrypted_keys[] для Edge Function (создателю пакет не нужен —
- *      контракт create-group отвергает пакет для creator 400).
+ *      encrypted_keys[] для Edge Function. Пакет создаётся и для самого
+ *      создателя (self-packet): так остальные устройства того же аккаунта
+ *      открывают группу, ведь X25519-ключ деривируется из мнемоники.
  *   4. supabase.functions.invoke('create-group', { body }) → 201 { group_id }.
  */
 
@@ -190,11 +191,11 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
   }
 
   // 4. Пакеты ключей участникам (X25519 DH + SalsaBox, Rust KeyStore).
-  //    Создателя пропускаем: сид сгенерирован на его устройстве, контракт
-  //    create-group отвергает пакет для creator (400).
+  //    Создателю тоже кладём self-packet: сид нужен всем устройствам
+  //    аккаунта, а не только тому, где группа создана.
   const encryptedKeys: GroupKeyPacket[] = [];
   for (const memberId of members) {
-    if (memberId === input.creatorId) continue;
+    const isCreator = memberId === input.creatorId;
     let pubkey = input.memberPubkeys.get(memberId) ?? null;
     if (!pubkey) {
       // Fallback: публичный ключ из метаданных профиля (как в use-e2ee).
@@ -209,7 +210,17 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
         pubkey = null;
       }
     }
+    if (!pubkey && isCreator) {
+      // Rust KeyStore знает свой публичный ключ даже если профиль устарел.
+      pubkey = await getOwnPublicKey();
+    }
     if (!pubkey) {
+      if (isCreator) {
+        // Без self-packet группа будет видна только на этом устройстве —
+        // не блокируем создание, но пишем причину в лог.
+        console.warn(`${TAG} creator public key not found; self key packet skipped`);
+        continue;
+      }
       throw new Error("Нет публичного ключа участника — invite невозможен");
     }
     try {
@@ -226,16 +237,33 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
   }
 
   // 5. Edge Function: атомарная запись (группа → участники → mailbox).
-  const { data, error } = await supabase.functions.invoke("create-group", {
-    body: {
-      group_id: groupId,
-      creator_id: input.creatorId,
-      encrypted_metadata: sealedMeta.ciphertext,
-      metadata_nonce: sealedMeta.nonce,
-      members,
-      encrypted_keys: encryptedKeys,
-    },
-  });
+  const invokeCreate = (keys: GroupKeyPacket[]) =>
+    supabase.functions.invoke("create-group", {
+      body: {
+        group_id: groupId,
+        creator_id: input.creatorId,
+        encrypted_metadata: sealedMeta.ciphertext,
+        metadata_nonce: sealedMeta.nonce,
+        members,
+        encrypted_keys: keys,
+      },
+    });
+
+  let { data, error } = await invokeCreate(encryptedKeys);
+
+  // Во время раскатки Edge Function/RPC могут ещё отвергать self-packet
+  // создателя. Не блокируем создание: повторяем без него. Группа будет
+  // видна на этом устройстве, а на остальных — после деплоя миграции 0019.
+  if (error) {
+    const first = await readFunctionError(error);
+    if (/key packet for creator|for creator is not allowed/i.test(first.message)) {
+      console.warn(`${TAG} creator self-packet rejected by server; retrying without it`);
+      const fallback = encryptedKeys.filter((k) => k.user_id !== input.creatorId);
+      const retry = await invokeCreate(fallback);
+      data = retry.data;
+      error = retry.error;
+    }
+  }
 
   if (error) {
     // supabase-js FunctionsError: status и тело ответа лежат в error/context.
@@ -291,6 +319,64 @@ function groupRpcError(error: unknown, fallback: string): Error {
     return new Error("Не найден публичный ключ — обновите профиль и попробуйте снова");
   }
   return new Error(msg || fallback);
+}
+
+// ── Пакеты ключей: self-packet для остальных устройств аккаунта ─────
+
+/** Публичный ключ текущей сессии из Rust KeyStore ("" если ключ не загружен). */
+export async function getOwnPublicKey(): Promise<string> {
+  try {
+    const pub = await invoke<string>("crypto_get_public_key");
+    return pub || "";
+  } catch {
+    return "";
+  }
+}
+
+/** Запечатать пакет ключей для получателя (включая себя). */
+export async function sealGroupKeyPacket(
+  recipientPubkey: string,
+  keys: GroupSeedBundle,
+): Promise<GroupSealedBox> {
+  return invoke<GroupSealedBox>("group_seal_key_packet", {
+    recipientPubkey,
+    seedB64: keys.seed,
+    infoKeyB64: keys.info_key,
+    msgKey0B64: keys.msg_key_0,
+  });
+}
+
+/**
+ * Положить/обновить СВОЙ пакет ключей в group_key_mailbox.
+ * Другие устройства аккаунта прочитают его и откроют группу.
+ */
+export async function putOwnGroupKeyPacket(
+  groupId: string,
+  sealed: GroupSealedBox,
+  senderPub: string,
+): Promise<void> {
+  const { error } = await supabase.rpc("group_put_key_packet", {
+    p_group_id: groupId,
+    p_encrypted_payload: sealed.ciphertext,
+    p_nonce: sealed.nonce,
+    p_sender_pub: senderPub || sealed.eph_pub,
+  });
+  if (error) throw groupRpcError(error, "Не удалось сохранить ключи группы");
+}
+
+/**
+ * Дослать self-packet для уже существующей группы: устройство, у которого
+ * ключи лежат в локальном кэше, публикует их для остальных устройств.
+ * Идемпотентно (RPC делает upsert).
+ */
+export async function syncOwnGroupKeyPacket(
+  groupId: string,
+  keys: GroupSeedBundle,
+): Promise<void> {
+  const ownPub = await getOwnPublicKey();
+  if (!ownPub) throw new Error("E2EE-ключ не загружен");
+  const sealed = await sealGroupKeyPacket(ownPub, keys);
+  await putOwnGroupKeyPacket(groupId, sealed, ownPub);
 }
 
 /** Сменить «кто может добавлять меня в группы» (только для себя). */

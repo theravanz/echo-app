@@ -79,6 +79,18 @@ function EchoAppContent() {
 
   const { chats, setChats, chatsFetchError, fetchChats, selectedChat, setSelectedChat, selectedChatRef, drafts, saveDraft, onlineUsers } = useChatList(user, connectionStatus);
 
+  // Группа создана только что: fetchChats подтянет её в список, а эффект
+  // ниже откроет чат, как только элемент появится (realtime/сеть).
+  const pendingGroupOpenRef = useRef<string | null>(null);
+  useEffect(() => {
+    const id = pendingGroupOpenRef.current;
+    if (!id) return;
+    const created = chats.find((c) => c.id === id && c.type === "group");
+    if (!created) return;
+    pendingGroupOpenRef.current = null;
+    setSelectedChat(created);
+  }, [chats, setSelectedChat]);
+
   // Проход по очереди, который применяет swap temp-id → real-id к стейту
   // сообщений, объявляется ПОСЛЕ useMessages — здесь только стабильная ссылка,
   // чтобы reconnect-колбэк всегда дёргал актуальную версию.
@@ -1030,14 +1042,11 @@ useEffect(() => {
           open={isGroupCreateOpen}
           chats={chats}
           onClose={() => setIsGroupCreateOpen(false)}
-          // Успех: модалка уже закрыта изнутри; пробуем открыть чат группы
-          // из локального списка (если его там ещё нет — список подтянет
-          // ресинк; глубокая интеграция групп в useChatList — след. итерация).
+          // Успех: модалка уже закрыта изнутри; перечитываем список, чтобы
+          // группа появилась сразу, и открываем её, когда данные приедут.
           onCreated={(groupId) => {
-            const existing = chats.find((c) => c.id === groupId);
-            if (existing) {
-              setSelectedChat(existing);
-            }
+            pendingGroupOpenRef.current = groupId;
+            if (user?.id) void fetchChats(user.id);
           }}
         />
       </motion.div>
