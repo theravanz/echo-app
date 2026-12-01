@@ -61,6 +61,10 @@ interface MessageBubbleProps {
   resolveSenderName?: (senderId: string) => string;
   /** Подсветка после перехода к сообщению по reply-плашке. */
   isHighlighted?: boolean;
+  /** Анимировать появление только у новых (pending) сообщений, а не у
+   *  всей загруженной истории — иначе при открытии чата запускаются
+   *  десятки одновременных анимаций и первый кадр фризит. */
+  animateIn?: boolean;
 }
 
 // --- Helpers ---
@@ -171,11 +175,11 @@ function MentionMiniCard({ username, onClick }: { username: string; onClick?: (u
 }
 
 const renderMessageContent = (content: string, type: string) => {
-  if (type === "sticker" || type === "gif") return <img src={content} alt="Media" className="max-w-[140px] max-h-[140px] rounded-2xl object-contain drop-shadow-md" />;
+  if (type === "sticker" || type === "gif") return <img src={content} alt="Media" className="max-w-[140px] max-h-[140px] rounded-2xl object-contain drop-shadow-md" loading="lazy" decoding="async" />;
   const isJumbo = isJumboEmoji(content, type);
   if (isJumbo) {
     const hex = Array.from(content).map((c) => c.codePointAt(0)?.toString(16)).join("-");
-    return <img src={`https://fonts.gstatic.com/s/e/notoemoji/latest/${hex}/512.gif`} alt={content} className="w-24 h-24 drop-shadow-md" loading="lazy" onError={(e) => { (e.target as HTMLImageElement).src = `https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg/${hex}.svg`; }} />;
+    return <img src={`https://fonts.gstatic.com/s/e/notoemoji/latest/${hex}/512.gif`} alt={content} className="w-24 h-24 drop-shadow-md" loading="lazy" decoding="async" onError={(e) => { (e.target as HTMLImageElement).src = `https://cdn.jsdelivr.net/gh/twitter/twemoji@latest/assets/svg/${hex}.svg`; }} />;
   }
   return renderFormattedText(content);
 };
@@ -450,7 +454,7 @@ function VideoNoteBubble({ msg, onContextMenu, innerRef }: { msg: any; onContext
   function toggle(e: React.MouseEvent) { e.stopPropagation(); if (!videoRef.current) return; playing ? videoRef.current.pause() : videoRef.current.play(); setPlaying(!playing); }
   return (
     <div ref={innerRef} onContextMenu={onContextMenu} onClick={toggle} className="relative w-[160px] h-[160px] rounded-2xl overflow-hidden cursor-pointer bg-black border border-white/5 shadow-lg">
-      <video ref={videoRef} src={msg.media_url} className="w-full h-full object-cover" onEnded={() => setPlaying(false)} loop={false} playsInline />
+      <video ref={videoRef} src={msg.media_url} preload="metadata" className="w-full h-full object-cover" onEnded={() => setPlaying(false)} loop={false} playsInline />
       {!playing && <div className="absolute inset-0 flex items-center justify-center bg-black/30 backdrop-blur-[1px]"><div className="w-10 h-10 rounded-full bg-white/90 flex items-center justify-center shadow-lg"><Play className="w-5 h-5 text-black ml-0.5" /></div></div>}
       {msg.media_duration != null && <span className="absolute bottom-2.5 right-2.5 text-[10px] font-medium text-white bg-black/60 backdrop-blur-sm px-2 py-0.5 rounded-md tabular-nums">{formatDuration(msg.media_duration)}</span>}
     </div>
@@ -458,7 +462,7 @@ function VideoNoteBubble({ msg, onContextMenu, innerRef }: { msg: any; onContext
 }
 
 function ImageBubble({ msg, onContextMenu, innerRef }: { msg: any; onContextMenu: (e: React.MouseEvent) => void; innerRef: React.RefObject<HTMLDivElement | null> }) {
-  return <div ref={innerRef} onContextMenu={onContextMenu} className="rounded-2xl overflow-hidden max-w-[240px] cursor-pointer border border-white/5 shadow-lg"><img src={msg.media_url} alt="" className="w-full h-auto object-cover" /></div>;
+  return <div ref={innerRef} onContextMenu={onContextMenu} className="rounded-2xl overflow-hidden max-w-[240px] cursor-pointer border border-white/5 shadow-lg"><img src={msg.media_url} alt="" className="w-full h-auto object-cover" loading="lazy" decoding="async" /></div>;
 }
 
 type GroupSenderAvatarInfo = NonNullable<MessageBubbleProps["groupSenderAvatar"]>;
@@ -607,6 +611,7 @@ export const MessageBubble = memo(({
   uploadState, onFileOpen, onFileCancel, onFileResume,
   groupSenderName, groupSenderColor, groupSenderAvatar, groupKeyB64,
   onOpenSenderProfile, onJumpToMessage, resolveSenderName, isHighlighted,
+  animateIn = false,
 }: MessageBubbleProps) => {
   const bubbleRef = useRef<HTMLDivElement>(null);
   const isJumbo = isJumboEmoji(msg.content, msg.type);
@@ -672,7 +677,8 @@ export const MessageBubble = memo(({
       <div
         data-message-id={String(msg.id)}
         className={cn(
-        "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
+        "flex items-end gap-2 group",
+        animateIn && "animate-message-in",
         "transition-all duration-300 ease-out relative select-none",
         isMe ? "flex-row-reverse" : "flex-row",
         // ЧИСТЫЙ БЛЮР ДЛЯ СОСЕДЕЙ, Z-50 ДЛЯ ЦЕЛЕВОГО. НИКАКИХ RING И SCALE.
@@ -707,7 +713,8 @@ export const MessageBubble = memo(({
         data-message-id={String(msg.id)}
         onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd} onTouchMove={handleTouchMove}
         className={cn(
-          "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300 relative select-none [-webkit-touch-callout:none]",
+          "flex items-end gap-2 group relative select-none [-webkit-touch-callout:none]",
+          animateIn && "animate-message-in",
           isMe ? "flex-row-reverse" : "flex-row",
           isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
           rootHighlight,
@@ -764,7 +771,8 @@ export const MessageBubble = memo(({
         <div
           data-message-id={String(msg.id)}
           className={cn(
-          "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
+          "flex items-end gap-2 group",
+        animateIn && "animate-message-in",
           isMe ? "flex-row-reverse" : "flex-row",
           isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
           rootHighlight,
@@ -812,7 +820,8 @@ export const MessageBubble = memo(({
         onContextMenu={handleContextMenu}
         data-message-id={String(msg.id)}
         className={cn(
-          "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
+          "flex items-end gap-2 group",
+        animateIn && "animate-message-in",
           "transition-all duration-300 ease-out relative select-none [-webkit-touch-callout:none]",
           isMe ? "flex-row-reverse" : "flex-row",
           isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
@@ -869,7 +878,8 @@ export const MessageBubble = memo(({
     <div
       data-message-id={String(msg.id)}
       className={cn(
-      "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
+      "flex items-end gap-2 group",
+      animateIn && "animate-message-in",
       "transition-all duration-300 ease-out relative",
       isMe ? "flex-row-reverse" : "flex-row",
       // ЧИСТЫЙ БЛЮР ДЛЯ СОСЕДЕЙ, Z-50 ДЛЯ ЦЕЛЕВОГО. НИКАКИХ RING И SCALE.

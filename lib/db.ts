@@ -6,6 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { clearDecryptedMessageCache } from "@/lib/message-memory-cache";
 
 // ═══════════════════════════════════════════════════════════════════
 // Supabase клиент (для облачной синхронизации устройств)
@@ -481,6 +482,9 @@ export async function cryptoKeyStatus(): Promise<boolean> {
 
 /** Очистить E2EE-ключ + vault в памяти (logout / purge). */
 export async function clearCryptoKeys(): Promise<void> {
+  // Расшифрованный plaintext в RAM привязан к текущему ключу/аккаунту:
+  // после logout или смены ключа он непригоден и должен быть стёрт.
+  clearDecryptedMessageCache();
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("crypto_clear");

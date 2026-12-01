@@ -59,7 +59,7 @@ export const LinkPreview = memo(({ url }: { url: string }) => {
   if (!preview || preview.error) return null;
   return (
     <div className="mt-3 rounded-2xl bg-white/5 border border-white/5 overflow-hidden group/link cursor-pointer hover:bg-white/10 transition-all shadow-xl shadow-black/20" onClick={() => window.open(url, '_blank')}>
-      {preview.image && <img src={preview.image.url} alt="" className="w-full aspect-video object-cover opacity-80 group-hover:opacity-100 transition-opacity" />}
+      {preview.image && <img src={preview.image.url} alt="" className="w-full aspect-video object-cover opacity-80 group-hover:opacity-100 transition-opacity" loading="lazy" decoding="async" />}
       <div className="p-4">
         <div className="text-[10px] font-mono text-primary uppercase tracking-widest mb-1">{preview.publisher || 'External Link'}</div>
         <div className="text-sm font-bold mb-1 group-hover:text-primary transition-colors">{preview.title}</div>

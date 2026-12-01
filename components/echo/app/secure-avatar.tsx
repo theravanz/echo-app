@@ -24,6 +24,8 @@ export function SecureAvatar({
   fallback,
   className,
   alt,
+  loading = "lazy",
+  decoding = "async",
 }: {
   src?: string | null;
   bucket: string;
@@ -33,6 +35,8 @@ export function SecureAvatar({
   fallback?: React.ReactNode;
   className?: string;
   alt?: string;
+  loading?: "eager" | "lazy";
+  decoding?: "async" | "sync" | "auto";
 }) {
   return (
     <SecureImage
@@ -44,6 +48,8 @@ export function SecureAvatar({
       fallback={fallback}
       className={className}
       alt={alt}
+      loading={loading}
+      decoding={decoding}
     />
   );
 }

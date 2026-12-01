@@ -8,6 +8,7 @@ import { CountrySelector } from '@/components/auth/country-selector';
 import { auth } from '@/lib/firebase';
 import { supabase } from '@/lib/supabase';
 import { persistSession, cryptoKeyStatus } from '@/lib/db';
+import { clearDecryptedMessageCache } from '@/lib/message-memory-cache';
 import { saveAuthProgress, loadAuthProgress, clearAuthProgress } from '@/lib/auth-storage';
 import { QRCodeSVG } from 'qrcode.react';
 // @ts-ignore
@@ -279,6 +280,8 @@ function AuthPageContent() {
 
         // Ключ передаётся в Rust KeyStore — он не пишется в localStorage/SQLite/JS.
         await invoke('crypto_set_key', { secretKeyB64: e2eeKeyB64 });
+        // Новый ключ = другой контекст расшифровки: RAM-снимки недействительны.
+        clearDecryptedMessageCache();
 
         // Гасим тикет в НЕЗАВИСИМУЮ сессию этого устройства.
         if (ticket?.token_hash) {

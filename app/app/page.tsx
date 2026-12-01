@@ -17,6 +17,7 @@ import { useMessages } from "@/hooks/echo/use-messages";
 import { useNetworkQueue } from "@/hooks/echo/use-network-queue";
 import { useRealtime } from "@/hooks/echo/use-realtime";
 import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
+import { messageMemoryCache, clearDecryptedMessageCache } from "@/lib/message-memory-cache";
 import { useConnection } from "@/hooks/echo/use-connection";
 import { useProfiles } from "@/hooks/echo/use-profiles";
 import { fetchProfileByUsername, primeProfileCache, rememberProfile } from "@/hooks/echo/profile-cache";
@@ -138,7 +139,7 @@ function EchoAppContent() {
     }
   }, [selectedChat, setSelectedChat]);
 
-  const { messages, setMessages, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, handleSendMessage, handleSendVoice } = useMessages(chats, connectionStatus, pendingQueue);
+  const { messages, setMessages, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, handleSendMessage, handleSendVoice, historyLoading } = useMessages(chats, connectionStatus, pendingQueue, selectedChat?.id ?? null);
   const { searchOpen, setSearchOpen, searchQuery, searchResults, isSearching, isSearchFocused, setIsSearchFocused, recentSearches, searchRef, searchTimeoutRef, handleSearch, handleStartChat, clearSearch, setCurrentUserId } = useProfiles();
 
   // ─── ОФЛАЙН-ОЧЕРЕДЬ: досылка + swap temp-id → real-id ───
@@ -229,6 +230,23 @@ const setEditingMessageSafe = (msg: any) => {
   useEffect(() => {
     if (user?.id) setCurrentUserId(user.id);
   }, [user?.id, setCurrentUserId]);
+
+  // ─── Приватность RAM-кэша расшифрованных сообщений ───
+  // Кэш живёт только в памяти и нужен для мгновенного переключения чатов.
+  // Стираем его при закрытии приложения и при блокировке экрана
+  // (lock-экран шлёт событие echo-app-lock). Обычный alt-tab/фон кэш не
+  // трогает — иначе мгновенное переключение терялось бы после каждого
+  // перехода в другое окно.
+  useEffect(() => {
+    const clear = () => clearDecryptedMessageCache();
+    const onLock = () => clear();
+    window.addEventListener('pagehide', clear);
+    window.addEventListener('echo-app-lock', onLock as EventListener);
+    return () => {
+      window.removeEventListener('pagehide', clear);
+      window.removeEventListener('echo-app-lock', onLock as EventListener);
+    };
+  }, []);
 
   // ─── BACK-NAV: единый back-стек (см. lib/back-nav.ts) ───
   // Внутренние слои ChatArea (contextMenu/bgPicker/mediaPicker) регистрирует
@@ -1101,6 +1119,7 @@ useEffect(() => {
           onMentionClick={handleMentionClick}
           messages={messages}
           setMessages={setMessages}
+          historyLoading={historyLoading}
           replyingTo={replyingTo}
           setReplyingTo={setReplyingToSafe}
           editingMessage={editingMessage}
@@ -1118,6 +1137,7 @@ useEffect(() => {
             setSelectedChat((prev) => (prev && prev.id === chatId ? { ...prev, ...patch } : prev));
           }}
           onChatRemoved={(chatId) => {
+            messageMemoryCache.delete(chatId);
             setChats((prev) => prev.filter((c) => c.id !== chatId));
             setSelectedChat((prev) => (prev?.id === chatId ? null : prev));
             setIsRightPanelOpen(false);

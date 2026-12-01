@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { cn, formatRelativeTime } from "@/lib/utils";
 import { supabase } from "@/lib/supabase";
@@ -46,7 +46,18 @@ import { generateTempId } from "@/hooks/echo/use-network-queue";
 import { putOutboxBlob } from "@/lib/outbox-media";
 import { insertByCreatedAt } from "@/hooks/echo/use-messages";
 import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
+import { messageMemoryCache } from "@/lib/message-memory-cache";
 
+// ─── История сообщений: окно рендера ───
+// Открываем чат с последними 30 сообщениями. Остальное подгружается
+// чанками при скролле вверх (IntersectionObserver на верхний якорь),
+// поэтому первый кадр не зависит от размера истории.
+const INITIAL_VISIBLE_MESSAGES = 30;
+const HISTORY_CHUNK = 30;
+/** Насколько близко к низу считаем, что пользователь «прилип» к последнему сообщению. */
+const BOTTOM_STICK_THRESHOLD = 120;
+/** Скелетон показываем только если расшифровка реально затянулась. */
+const SKELETON_DELAY_MS = 220;
 
 interface ChatAreaProps {
   user: UserProfile | null;
@@ -62,6 +73,8 @@ interface ChatAreaProps {
 
   messages: Message[];
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>;
+  /** true, пока для активного чата нет готового списка (память/диск/сеть). */
+  historyLoading: boolean;
   replyingTo: Message | null;
   setReplyingTo: (msg: any) => void;
   editingMessage: Message | null;
@@ -93,7 +106,7 @@ interface ChatAreaProps {
 
 export function ChatArea({
   user, selectedChat, isMobile, activeMode, activeTab, onlineUsers, chats, onBack, onCall, onMentionClick,
-  messages, setMessages, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, handleSendMessage, handleSendVoice, isRightPanelOpen, setIsRightPanelOpen, onOpenChat,
+  messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, handleSendMessage, handleSendVoice, isRightPanelOpen, setIsRightPanelOpen, onOpenChat,
   onChatUpdated, onChatRemoved,
   enqueuePending, onCancelPending,
 }: ChatAreaProps) {
@@ -105,6 +118,45 @@ export function ChatArea({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ─── Окно истории: последние N сообщений + ленивая подгрузка старых ───
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  // Anti-flicker: НЕ показываем фейковые пузыри сразу. Если расшифровка
+  // из памяти/диска быстрая, пользователь вообще не увидит скелетон.
+  const [showSkeleton, setShowSkeleton] = useState(false);
+  /** Crossfade готовой пачки: только после реальной загрузки, не для RAM-хита. */
+  const [revealHistory, setRevealHistory] = useState(false);
+  const historyWasReadyRef = useRef(false);
+  const topAnchorRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  /** scrollHeight - scrollTop до вставки старых сообщений (для якоря). */
+  const pendingPrependRef = useRef<number | null>(null);
+  const loadingOlderRef = useRef(false);
+  /** Кэш стабильных объектов аватарок отправителей (memo-дружелюбность). */
+  const groupSenderAvatarCacheRef = useRef(new Map<string, any>());
+
+  // Готовый снимок из RAM = рендерим сразу, без задержек и скелетона.
+  const hasMemorySnapshot = Boolean(
+    selectedChat && messageMemoryCache.has(selectedChat.id),
+  );
+  const historyReady = Boolean(selectedChat) && !historyLoading;
+
+  const visibleMessages = useMemo(
+    () =>
+      messages.length > visibleCount
+        ? messages.slice(messages.length - visibleCount)
+        : messages,
+    [messages, visibleCount],
+  );
+  const hasOlderMessages = visibleMessages.length < messages.length;
+
+  const handleChatScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current =
+      el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_STICK_THRESHOLD;
+  }, []);
 
   /** Переход к исходному сообщению по клику на плашку reply. */
   const jumpToMessage = useCallback((messageId: string) => {
@@ -141,7 +193,7 @@ export function ChatArea({
   const { senders: groupSenders, displayName: groupSenderName } = useGroupSenders(
     selectedChat?.id ?? null,
     !!isGroupChat,
-    messages,
+    visibleMessages,
     user?.id,
   );
   const groupMembersState = useGroupMembers(
@@ -150,6 +202,7 @@ export function ChatArea({
     user?.id,
   );
   const groupKeyB64 = isGroupChat ? (selectedChat?.msg_key_0 ?? null) : null;
+
   // Профиль, открытый ПО КЛИКУ на аватарку/ник отправителя в чате
   // (любой участник группы, не только собеседник DM). null = дефолт
   // панели: группа → GroupProfilePanel, DM → профиль selectedChat.id.
@@ -157,6 +210,92 @@ export function ChatArea({
   // Смена чата — сбрасываем открытый профиль участника (иначе панель
   // показывала бы профиль человека из предыдущего чата).
   useEffect(() => { setProfileViewUserId(null); }, [selectedChat?.id]);
+
+  // ─── Стабильные callbacks для memo(MessageBubble) ───
+  // Без useCallback каждая карточка получает новые ссылки на props и
+  // ререндерится при вводе текста/скролле/любом обновлении ChatArea.
+  const openSenderProfile = useCallback((senderId: string) => {
+    setProfileViewUserId(senderId);
+    setIsRightPanelOpen(true);
+  }, [setIsRightPanelOpen]);
+
+  const handleMessageEdit = useCallback((m: any) => {
+    setReplyingTo(null);
+    setEditingMessage(m);
+    setNewMessage(m.content);
+    textareaRef.current?.focus();
+  }, [setReplyingTo, setEditingMessage, setNewMessage]);
+
+  const openMessageContextMenu = useCallback((
+    e: React.MouseEvent,
+    msg: any,
+    isMine: boolean,
+    rect: DOMRect,
+  ) => {
+    e.preventDefault();
+    setContextMenu({ message: msg, isMine, anchorRect: rect });
+  }, []);
+
+  // Стабильные callbacks шапки: ChatHeader — memo, иначе он ререндерится
+  // на каждый ввод текста в поле сообщения.
+  const openChatProfile = useCallback(() => {
+    setProfileViewUserId(null);
+    setIsRightPanelOpen(true);
+  }, [setIsRightPanelOpen]);
+
+  const openBgPicker = useCallback(() => setBgPickerOpen(true), []);
+
+  const clearChat = useCallback(async () => {
+    if (!selectedChat || !user) return;
+    // Группа: удаляем только СВОИ сообщения (RLS и так не даст чужие) —
+    // фильтр receiver_id = groupId + sender_id = me.
+    // DM — прежний двунаправленный фильтр.
+    const q = selectedChat.type === 'group'
+      ? supabase.from("messages").delete()
+        .eq("receiver_id", selectedChat.id).eq("sender_id", user.id)
+      : supabase.from("messages").delete().or(
+        `and(sender_id.eq.${user.id},receiver_id.eq.${selectedChat.id}),and(sender_id.eq.${selectedChat.id},receiver_id.eq.${user.id})`
+      );
+    await q;
+    setMessages([]);
+    toast.success(selectedChat.type === 'group' ? "Ваши сообщения удалены" : "Чат очищен");
+  }, [selectedChat, user, setMessages]);
+
+  /** Аватар отправителя: один стабильный объект на sender_id, а не новый
+   *  литерал в каждом рендере (иначе memo у пузырей бесполезен).
+   *  Объект переиспользуется, пока не изменились поля профиля. */
+  const groupSenderAvatars = useMemo(() => {
+    const cache = groupSenderAvatarCacheRef.current;
+    const map = new Map<string, any>();
+    if (!isGroupChat) return map;
+    groupSenders.forEach((p, id) => {
+      const prev = cache.get(id);
+      if (
+        prev &&
+        prev.src === p.avatar_url &&
+        prev.path === p.avatar_storage_path &&
+        prev.nonce === p.avatar_nonce &&
+        prev.mime === p.avatar_mime &&
+        prev.color === p.avatar_color &&
+        prev.fallback === (p.display_name || p.username || "?").slice(0, 1).toUpperCase()
+      ) {
+        map.set(id, prev);
+        return;
+      }
+      const next = {
+        src: p.avatar_url,
+        path: p.avatar_storage_path,
+        nonce: p.avatar_nonce,
+        mime: p.avatar_mime,
+        color: p.avatar_color,
+        fallback: (p.display_name || p.username || "?").slice(0, 1).toUpperCase(),
+      };
+      cache.set(id, next);
+      map.set(id, next);
+    });
+    return map;
+  }, [groupSenders, isGroupChat]);
+
   // Профиль справа: у групп — БУДУЩИЙ GroupProfilePanel (см. ниже),
   // у DM — прежний ProfileViewPanel по userId собеседника.
   const { profile: viewedProfile } = useProfileDetails(
@@ -180,14 +319,14 @@ export function ChatArea({
     photoUrl: (selectedChat as any)?.wallpaper_photo_url || null,
   });
 
-  const setReplyingToSafe = (msg: any) => {
+  const setReplyingToSafe = useCallback((msg: any) => {
     if (msg) setEditingMessage(null);
     setReplyingTo(msg);
-  };
-  const setEditingMessageSafe = (msg: any) => {
+  }, [setEditingMessage, setReplyingTo]);
+  const setEditingMessageSafe = useCallback((msg: any) => {
     if (msg) setReplyingTo(null);
     setEditingMessage(msg);
-  };
+  }, [setEditingMessage, setReplyingTo]);
 
   // ─── BACK-NAV: внутренние слои ChatArea в едином back-стеке ───
   // Приоритеты: contextMenu (100) → bgPicker (90) → mediaPicker (80).
@@ -422,15 +561,15 @@ export function ChatArea({
       });
     };
 
-  const handleFileCancel = (msg: any) => {
+  const handleFileCancel = useCallback((msg: any) => {
     fileHandlesRef.current.get(msg?.id)?.cancel();
-  };
+  }, []);
 
-  const handleFileResume = (msg: any) => {
+  const handleFileResume = useCallback((msg: any) => {
     fileHandlesRef.current.get(msg?.id)?.resume();
-  };
+  }, []);
 
-  const handleFileOpen = async (msg: any) => {
+  const handleFileOpen = useCallback(async (msg: any) => {
     if (!user) return;
     const meta = parseFileMeta(msg?.content);
     if (!meta || !meta.path) return; // ещё льётся — открывать нечего
@@ -446,13 +585,114 @@ export function ChatArea({
       console.error("[FILE] open failed:", e);
       toast.error("Не удалось открыть файл");
     }
-  };
+  }, [user, selectedChat]);
 
+  // ─── Смена чата: сбрасываем окно истории ───
+  useLayoutEffect(() => {
+    setVisibleCount(INITIAL_VISIBLE_MESSAGES);
+    setShowSkeleton(false);
+    setRevealHistory(false);
+    historyWasReadyRef.current = false;
+    stickToBottomRef.current = true;
+    loadingOlderRef.current = false;
+    pendingPrependRef.current = null;
+  }, [selectedChat?.id]);
+
+  // Скелетон — только если чтение/расшифровка реально затянулись.
+  // При быстром открытии (память/диск) таймер отменяется раньше, и
+  // пользователь не видит подмены блобов на реальные сообщения.
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    if (!selectedChat || historyReady || hasMemorySnapshot) {
+      setShowSkeleton(false);
+      return;
     }
-  }, [messages, selectedChat]);
+    const timer = setTimeout(() => setShowSkeleton(true), SKELETON_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [selectedChat?.id, historyReady, hasMemorySnapshot]);
+
+  // Crossfade (140–180мс) только когда список реально ждали.
+  // RAM-хит и повторное переключение показываются мгновенно.
+  // useLayoutEffect: класс навешивается в том же коммите, что и сообщения,
+  // поэтому промежуточный «видимый без анимации» кадр не успевает вспыхнуть.
+  useLayoutEffect(() => {
+    if (!selectedChat) {
+      setRevealHistory(false);
+      historyWasReadyRef.current = false;
+      return;
+    }
+    if (!historyReady) {
+      setRevealHistory(false);
+      historyWasReadyRef.current = false;
+      return;
+    }
+    if (!historyWasReadyRef.current && !hasMemorySnapshot) {
+      setRevealHistory(true);
+    }
+    historyWasReadyRef.current = true;
+  }, [selectedChat?.id, historyReady, hasMemorySnapshot]);
+
+  // ─── Автоскролл к низу + сохранение позиции при вставке старых ───
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !selectedChat) return;
+
+    // Старые сообщения вставлены сверху: держим тот же визуальный якорь,
+    // компенсируя прирост scrollHeight (лента не прыгает).
+    if (pendingPrependRef.current != null) {
+      const distanceFromBottom = pendingPrependRef.current;
+      pendingPrependRef.current = null;
+      loadingOlderRef.current = false;
+      el.scrollTop = el.scrollHeight - distanceFromBottom;
+      return;
+    }
+
+    // Своё только что отправленное (pending) сообщение всегда показываем:
+    // даже если пользователь был выше, пузырь с часиками должен быть виден.
+    const lastMsg = messages[messages.length - 1] as Message | undefined;
+    if (stickToBottomRef.current || Boolean((lastMsg as any)?._pending)) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, visibleCount, selectedChat?.id, historyReady]);
+
+  // Медиа/шрифты меняют высоту уже после монтирования: пока пользователь
+  // у нижнего края — удерживаем ленту приклеенной к последнему сообщению.
+  useEffect(() => {
+    const el = scrollRef.current;
+    const content = contentRef.current;
+    if (!el || !content || !selectedChat || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (pendingPrependRef.current != null) return;
+      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(content);
+    return () => ro.disconnect();
+  }, [selectedChat?.id, historyReady]);
+
+  // ─── Ленивая подгрузка истории при скролле вверх ───
+  useEffect(() => {
+    if (!selectedChat || !historyReady || !hasOlderMessages) return;
+    const anchor = topAnchorRef.current;
+    const root = scrollRef.current;
+    if (!anchor || !root || typeof IntersectionObserver === "undefined") return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        const el = scrollRef.current;
+        if (!el || loadingOlderRef.current) return;
+        loadingOlderRef.current = true;
+        pendingPrependRef.current = el.scrollHeight - el.scrollTop;
+        setVisibleCount((count) =>
+          Math.min(messages.length, count + HISTORY_CHUNK),
+        );
+      },
+      { root, rootMargin: "300px 0px 0px 0px", threshold: 0 },
+    );
+    io.observe(anchor);
+    return () => io.disconnect();
+    // visibleCount: пересоздаём observer после каждого чанка, чтобы
+    // догрузить ещё, если якорь всё ещё в зоне видимости.
+  }, [selectedChat?.id, historyReady, hasOlderMessages, messages.length, visibleCount]);
 
   useEffect(() => {
     if (!selectedChat) return;
@@ -473,18 +713,28 @@ export function ChatArea({
     }
   }, [selectedChat?.id]);
 
-  // Загрузка сообщений при смене чата
+  // Загрузка сообщений при смене чата.
+  // Стартуем на следующем кадре: анимация выезда/появления успевает
+  // отрисоваться до парсинга/дешифровки истории и сети.
   useEffect(() => {
-    if (selectedChat && user) {
-      if (scrollRef.current) scrollRef.current.scrollTop = 0;
-      fetchMessages(selectedChat.id, user.id);
-    }
+    if (!selectedChat || !user) return;
+    stickToBottomRef.current = true;
+    let cancelled = false;
+    const raf = requestAnimationFrame(() => {
+      if (!cancelled) fetchMessages(selectedChat.id, user.id);
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
   }, [selectedChat?.id, user?.id]);
 
   return (
     <>
       <main className={cn(
-        "flex-1 flex flex-col relative z-10 transition-all duration-700 ease-in-out bg-black/[0.02] min-h-0 min-w-0 overflow-hidden",
+        // Только compositor-свойства: transform + opacity. Никаких height/
+        // top/left/margin и фильтров в transition — переход не дёргает layout.
+        "flex-1 flex flex-col relative z-10 transform-gpu will-change-transform transition-[transform,opacity] duration-300 ease-out bg-black/[0.02] min-h-0 min-w-0 overflow-hidden",
         isMobile && !selectedChat && (activeTab === 'chats' || activeTab === 'community' || activeTab === 'feed') ? "translate-x-full absolute inset-y-0 opacity-0 pointer-events-none" : "translate-x-0 opacity-100 relative"
       )}>
         <ChatHeader
@@ -495,32 +745,29 @@ export function ChatArea({
           isOnline={selectedChat ? onlineUsers.has(selectedChat.id) : false}
           lastSeenLabel={selectedChat?.last_seen ? formatRelativeTime(selectedChat.last_seen) : null}
           onBack={onBack}
-          onOpenProfile={() => { setProfileViewUserId(null); setIsRightPanelOpen(true); }}
-          onOpenBgPicker={() => setBgPickerOpen(true)}
-          onClearChat={async () => {
-            if (!selectedChat || !user) return;
-            // Группа: удаляем только СВОИ сообщения (RLS и так не даст
-            // чужие) — фильтр receiver_id = groupId + sender_id = me.
-            // DM — прежний двунаправленный фильтр.
-            const q = selectedChat.type === 'group'
-              ? supabase.from("messages").delete()
-                .eq("receiver_id", selectedChat.id).eq("sender_id", user.id)
-              : supabase.from("messages").delete().or(
-                `and(sender_id.eq.${user.id},receiver_id.eq.${selectedChat.id}),and(sender_id.eq.${selectedChat.id},receiver_id.eq.${user.id})`
-              );
-            await q;
-            setMessages([]);
-            toast.success(selectedChat.type === 'group' ? "Ваши сообщения удалены" : "Чат очищен");
-          }}
+          onOpenProfile={openChatProfile}
+          onOpenBgPicker={openBgPicker}
+          onClearChat={clearChat}
         />
 
-        <div data-chatarea className="flex-1 min-h-0 relative overflow-hidden">
+        <div
+          key={selectedChat?.id ?? "empty"}
+          data-chatarea
+          className="flex-1 min-h-0 relative overflow-hidden chat-view-enter"
+        >
           <ChatWallpaper preset={chatWallpaper.preset} accentColor={accentColor} photoUrl={chatWallpaper.photoUrl} />
           <div
             className={cn("relative z-[1] h-full px-3 md:px-12 py-3 md:py-8 overflow-y-auto overscroll-contain scrollbar-hide", contextMenu ? "chat-dimmed" : "")}
             ref={scrollRef}
+            onScroll={handleChatScroll}
           >
-            <div className="max-w-4xl mx-auto space-y-4 md:space-y-12">
+            <div
+              ref={contentRef}
+              className={cn(
+                "max-w-4xl mx-auto space-y-4 md:space-y-12",
+                selectedChat && revealHistory && "chat-history-reveal",
+              )}
+            >
               {!selectedChat && (
                 <div className="h-[60dvh] flex flex-col items-center justify-center text-center space-y-8 animate-in fade-in zoom-in duration-1000">
                   <div className="relative group">
@@ -540,59 +787,84 @@ export function ChatArea({
                 </div>
               )}
 
-              {selectedChat && messages.map((msg, i) => {
-                const isMe = msg.sender_id === user?.id;
-                const showAvatar = i === 0 || messages[i-1]?.sender_id !== msg.sender_id;
-                const rawId = msg?.id || (msg as any)?.temp_id;
-                const safeKey = (!rawId || String(rawId).trim() === "") ? `msg-fallback-${i}-${Date.now()}` : String(rawId);
-                const targetId = contextMenu?.message?.id || (contextMenu?.message as any)?.temp_id;
-                const currentId = msg?.id || (msg as any)?.temp_id;
-                const isTarget = Boolean(targetId) && String(currentId) === String(targetId);
-                const isDimmed = Boolean(contextMenu) && !isTarget;
-                // Группа: ник/ава отправителя слева (свои — справа без авы, isMe).
-                const gProfile = isGroupChat && !isMe ? groupSenders.get(msg.sender_id) : null;
+              {/* Первый кадр: лёгкий скелетон вместо истории. Список
+                  монтируется на следующем кадре (historyReady), когда
+                  GPU-анимация появления уже запущена. */}
+              {selectedChat && !historyReady && showSkeleton && (
+                <div className="py-4 space-y-4 md:space-y-8" aria-hidden="true">
+                  {Array.from({ length: 6 }).map((_, i) => (
+                    <div
+                      key={i}
+                      className={cn("flex", i % 2 === 0 ? "justify-start" : "justify-end")}
+                    >
+                      <div
+                        className={cn(
+                          "h-11 rounded-2xl bg-white/[0.04] animate-pulse",
+                          i % 2 === 0 ? "w-[62%] max-w-[420px]" : "w-[48%] max-w-[320px]",
+                        )}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
 
-                return (
-                  <MessageBubble
-                    key={safeKey}
-                    msg={msg}
-                    isMe={isMe}
-                    showAvatar={showAvatar}
-                    activeChat={selectedChat}
-                    user={user}
-                    onReply={setReplyingToSafe}
-                    onEdit={(m) => { setEditingMessageSafe(m); setNewMessage(m.content); textareaRef.current?.focus(); }}
-                    onMentionClick={onMentionClick}
-                    isDimmed={isDimmed}
-                    groupSenderName={gProfile ? groupSenderName(msg.sender_id) : null}
-                    groupSenderColor={gProfile?.avatar_color ?? (gProfile ? groupSenderColor(msg.sender_id) : null)}
-                    groupSenderAvatar={gProfile ? {
-                      src: gProfile.avatar_url,
-                      path: gProfile.avatar_storage_path,
-                      nonce: gProfile.avatar_nonce,
-                      mime: gProfile.avatar_mime,
-                      color: gProfile.avatar_color,
-                      fallback: (gProfile.display_name || gProfile.username || "?").slice(0, 1).toUpperCase(),
-                    } : null}
-                    groupKeyB64={groupKeyB64}
-                    onOpenSenderProfile={(senderId) => {
-                      setProfileViewUserId(senderId);
-                      setIsRightPanelOpen(true);
-                    }}
-                    onJumpToMessage={jumpToMessage}
-                    resolveSenderName={isGroupChat ? groupSenderName : undefined}
-                    isHighlighted={highlightedMessageId === String(currentId)}
-                    onContextMenu={(e, msg, isMine, rect) => {
-                      e.preventDefault();
-                      setContextMenu({ message: msg, isMine, anchorRect: rect });
-                    }}
-                    uploadState={uploadStates.get(currentId)}
-                    onFileOpen={handleFileOpen}
-                    onFileCancel={handleFileCancel}
-                    onFileResume={handleFileResume}
-                  />
-                );
-              })}
+              {selectedChat && historyReady && (
+                <>
+                  {/* Верхний якорь: IntersectionObserver догружает старые
+                      сообщения, когда пользователь докрутил до него. */}
+                  <div ref={topAnchorRef} className="h-px w-full" aria-hidden="true" />
+                  {hasOlderMessages && (
+                    <div className="flex items-center justify-center gap-2 py-2 text-[11px] text-muted-foreground" aria-hidden="true">
+                      <Loader className="w-3.5 h-3.5 animate-spin" />
+                      Загрузка истории…
+                    </div>
+                  )}
+                  {visibleMessages.map((msg, i) => {
+                    const isMe = msg.sender_id === user?.id;
+                    const showAvatar = i === 0 || visibleMessages[i - 1]?.sender_id !== msg.sender_id;
+                    const rawId = msg?.id || (msg as any)?.temp_id;
+                    const safeKey = (!rawId || String(rawId).trim() === "")
+                      ? `msg-fallback-${msg.created_at || i}-${msg.sender_id || ""}`
+                      : String(rawId);
+                    const targetId = contextMenu?.message?.id || (contextMenu?.message as any)?.temp_id;
+                    const currentId = msg?.id || (msg as any)?.temp_id;
+                    const isTarget = Boolean(targetId) && String(currentId) === String(targetId);
+                    const isDimmed = Boolean(contextMenu) && !isTarget;
+                    // Группа: ник/ава отправителя слева (свои — справа без авы, isMe).
+                    const gProfile = isGroupChat && !isMe ? groupSenders.get(msg.sender_id) : null;
+
+                    return (
+                      <div key={safeKey} className="chat-message-row">
+                        <MessageBubble
+                          msg={msg}
+                          isMe={isMe}
+                          showAvatar={showAvatar}
+                          activeChat={selectedChat}
+                          user={user}
+                          onReply={setReplyingToSafe}
+                          onEdit={handleMessageEdit}
+                          onMentionClick={onMentionClick}
+                          isDimmed={isDimmed}
+                          groupSenderName={gProfile ? groupSenderName(msg.sender_id) : null}
+                          groupSenderColor={gProfile?.avatar_color ?? (gProfile ? groupSenderColor(msg.sender_id) : null)}
+                          groupSenderAvatar={gProfile ? groupSenderAvatars.get(msg.sender_id) ?? null : null}
+                          groupKeyB64={groupKeyB64}
+                          onOpenSenderProfile={openSenderProfile}
+                          onJumpToMessage={jumpToMessage}
+                          resolveSenderName={isGroupChat ? groupSenderName : undefined}
+                          isHighlighted={highlightedMessageId === String(currentId)}
+                          animateIn={Boolean((msg as any)._pending)}
+                          onContextMenu={openMessageContextMenu}
+                          uploadState={uploadStates.get(currentId)}
+                          onFileOpen={handleFileOpen}
+                          onFileCancel={handleFileCancel}
+                          onFileResume={handleFileResume}
+                        />
+                      </div>
+                    );
+                  })}
+                </>
+              )}
             </div>
           </div>
         </div>

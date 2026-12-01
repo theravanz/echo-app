@@ -228,6 +228,41 @@
   .animate-message-in {
     animation: slide-up-fade 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
   }
+
+  /* Появление экрана чата: только GPU-свойства (transform + opacity),
+     без height/top/left/margin и тяжёлых фильтров. */
+  @keyframes chat-view-enter {
+    from { opacity: 0; transform: translate3d(0, 10px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  .chat-view-enter {
+    animation: chat-view-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    will-change: transform, opacity;
+  }
+
+  /* Плавное проявление уже готовой пачки сообщений: контейнер вставлен
+     одним коммитом (скролл зафиксирован до отрисовки), затем короткий
+     crossfade только по GPU-свойствам. */
+  @keyframes chat-history-reveal {
+    from { opacity: 0; transform: translate3d(0, 6px, 0); }
+    to { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  .chat-history-reveal {
+    animation: chat-history-reveal 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  /* Длинная история: layout/paint для строк вне экрана не выполняется.
+     auto в contain-intrinsic-size — браузер запоминает реальную высоту
+     после первого рендера, поэтому лента не «прыгает» при возврате. */
+  .chat-message-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 76px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .chat-view-enter { animation: none; }
+    .chat-history-reveal { animation: none; }
+  }
 }
 
 .scrollbar-hide::-webkit-scrollbar {

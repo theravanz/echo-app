@@ -311,7 +311,7 @@ function EmojiGrid({ onEmojiSelect }: { onEmojiSelect: (emoji: string) => void }
                 >
                   <img
                     src={`https://twemoji.maxcdn.com/v/latest/72x72/${toTwemojiCodepoint(emoji)}.png`}
-                    alt={emoji} className="w-6 h-6 object-contain" loading="lazy" draggable={false}
+                    alt={emoji} className="w-6 h-6 object-contain" loading="lazy" decoding="async" draggable={false}
                   />
                 </button>
               ))}
@@ -362,7 +362,7 @@ function StickerGrid({ onStickerSelect }: { onStickerSelect: (url: string) => vo
                 : "bg-white/5 text-white/40 hover:text-white/60 hover:bg-white/10 border border-transparent"
             }`}
           >
-            <img src={pack.icon} alt="" className="w-5 h-5 rounded" />
+            <img src={pack.icon} alt="" className="w-5 h-5 rounded" loading="lazy" decoding="async" />
             <span>{pack.name}</span>
           </button>
         ))}
@@ -459,7 +459,7 @@ function GifGrid({ onGifSelect }: { onGifSelect: (url: string) => void }) {
                 title={gif.title}
               >
                 <img src={gif.previewUrl} alt={gif.title || "GIF"}
-                  className="w-full h-full object-cover" loading="lazy" />
+                  className="w-full h-full object-cover" loading="lazy" decoding="async" />
               </motion.button>
             ))}
           </div>

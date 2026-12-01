@@ -25,6 +25,8 @@ export function SecureImage({
   fallback,
   className,
   alt,
+  loading = "lazy",
+  decoding = "async",
 }: {
   src?: string | null;
   bucket: string;
@@ -34,6 +36,8 @@ export function SecureImage({
   fallback?: React.ReactNode;
   className?: string;
   alt?: string;
+  loading?: "eager" | "lazy";
+  decoding?: "async" | "sync" | "auto";
 }) {
   // Зашифрованное медиа (path + nonce) резолвим в blob:
   const secure = useSecureMediaUrl(
@@ -55,7 +59,13 @@ export function SecureImage({
 
   if (effectiveSrc) {
     return (
-      <img src={effectiveSrc} className={className || "w-full h-full object-cover"} alt={alt || ""} />
+      <img
+        src={effectiveSrc}
+        className={className || "w-full h-full object-cover"}
+        alt={alt || ""}
+        loading={loading}
+        decoding={decoding}
+      />
     );
   }
   return <>{fallback}</>;

@@ -1,10 +1,11 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
 import { useE2EE } from "./use-e2ee";
 import { cacheGetBounded, cacheSetBounded } from "./chat-cache";
+import { messageMemoryCache } from "@/lib/message-memory-cache";
 import { generateTempId } from "./use-network-queue";
 import { parseCallLogJson } from "./call-log";
 import {
@@ -102,20 +103,46 @@ interface UseMessagesReturn {
     text: string,
   ) => Promise<void>;
   messagesCacheKey: string;
+  /** true, пока для активного чата ещё нет готового списка (память/диск). */
+  historyLoading: boolean;
 }
 
 export function useMessages(
   chats: Chat[] = [],
   connectionStatus: ConnectionStatus = "connected",
   pendingQueue: PendingMessage[] = [],
+  activeChatId: string | null = null,
 ): UseMessagesReturn {
   const { encryptMessage, decryptMessage } = useE2EE(chats); // ← Передаем chats!
-  const [messages, setMessages] = useState<Message[]>([]);
+  // Память — источник истины для первого кадра: если чат уже открывали,
+  // отдаём расшифрованный снимок синхронно, без чтения SQLCipher.
+  const [messages, setMessages] = useState<Message[]>(() =>
+    activeChatId ? messageMemoryCache.get(activeChatId) ?? [] : [],
+  );
+  const [historyLoading, setHistoryLoading] = useState<boolean>(() =>
+    Boolean(activeChatId) && !messageMemoryCache.has(activeChatId),
+  );
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [newMessage, setNewMessage] = useState("");
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
+  // Активный чат нужен внутри fetchMessages (колбэк стабилен), чтобы
+  // поздний ответ старого чата не перезаписал список нового.
+  const activeChatIdRef = useRef<string | null>(activeChatId);
+  // Смена чата: синхронно подставляем in-memory снимок (или пусто) ещё
+  // до коммита — первый кадр уже содержит готовые сообщения.
+  if (activeChatIdRef.current !== activeChatId) {
+    activeChatIdRef.current = activeChatId;
+    const cached = activeChatId ? messageMemoryCache.get(activeChatId) : undefined;
+    setMessages(cached ?? []);
+    setHistoryLoading(Boolean(activeChatId) && !cached);
+  }
+  // Любое обновление списка активного чата — в RAM-кэш (последние N).
+  useEffect(() => {
+    if (!activeChatId) return;
+    messageMemoryCache.set(activeChatId, messages);
+  }, [activeChatId, messages]);
   // Офлайн-детект по статусу: открытие чата без сети не ждёт таймауты.
   const connectionStatusRef = useRef<ConnectionStatus>(connectionStatus);
   connectionStatusRef.current = connectionStatus;
@@ -158,16 +185,24 @@ export function useMessages(
 
     const run = (async () => {
     const cacheKey = `echo_msgs_cache_${currentUserId}_${chatId}`;
+    // Поздний ответ старого чата не должен перезаписывать открытый сейчас.
+    // Если чат уже не активен — прогреваем его RAM-кэш, но UI не трогаем.
+    const publish = (next: Message[]) => {
+      if (activeChatIdRef.current === chatId) setMessages(next);
+      else messageMemoryCache.set(chatId, next);
+    };
 
     // 1. Load from cache immediately (SQLCipher через Rust-слой, см. chat-cache.ts;
     //    plaintext сообщений в localStorage запрещён — миграция legacy-ключей
     //    прозрачна внутри cacheGet: перенос в secure_store + удаление следа)
+    let hadCachedBatch = false;
     try {
       const cached = await cacheGetBounded(cacheKey);
       if (cached) {
         const parsed = JSON.parse(cached);
         if (parsed.messages && Array.isArray(parsed.messages)) {
-          setMessages(
+          hadCachedBatch = true;
+          publish(
             withPendingForChat(
               hydrateReplyTargetsFromList(parsed.messages),
               chatId,
@@ -179,6 +214,10 @@ export function useMessages(
     } catch (e) {
       console.warn("[CHAT-CACHE] failed to read messages cache:", e);
     }
+    // Диск отдал готовую расшифрованную пачку — снимаем ожидание/скелетон.
+    if (hadCachedBatch && activeChatIdRef.current === chatId) {
+      setHistoryLoading(false);
+    }
 
     // 2. Офлайн-детект ДО сети: нет связи — сообщения уже отрендерены
     //    из кэша выше, сеть не трогаем (иначе ждали бы таймауты).
@@ -188,7 +227,10 @@ export function useMessages(
       (typeof navigator !== "undefined" && !navigator.onLine) ||
       connectionStatusRef.current === "disconnected";
     if (offlineNow) {
-      setMessages((prev) => withPendingForChat(prev, chatId, currentUserId));
+      if (activeChatIdRef.current === chatId) {
+        setMessages((prev) => withPendingForChat(prev, chatId, currentUserId));
+        setHistoryLoading(false);
+      }
       console.warn("[CHAT-CACHE] offline (status), using cached messages — network skipped");
       return;
     }
@@ -318,7 +360,8 @@ export function useMessages(
 
       // Недосланные из очереди — поверх серверного списка (они ещё не в БД).
       const withPending = withPendingForChat(decryptedMessages, chatId, currentUserId);
-      setMessages(withPending);
+      publish(withPending);
+      if (activeChatIdRef.current === chatId) setHistoryLoading(false);
 
       // 3. Save to cache (SQLCipher — plaintext в localStorage запрещён).
       // Fire-and-forget: UI не ждёт Rust-слой.
@@ -342,6 +385,9 @@ export function useMessages(
       console.warn("[CHAT-CACHE] messages fetch failed, using cached:", err);
     } finally {
       clearTimeout(netTimeout);
+      // Ошибка/таймаут сети не должны оставлять чат в вечной загрузке:
+      // показываем то, что успели взять из памяти/диска (или пусто).
+      if (activeChatIdRef.current === chatId) setHistoryLoading(false);
     }
     })();
 
@@ -690,5 +736,6 @@ export function useMessages(
     handleEditMessage,
     handleSendVoice,
     messagesCacheKey: "",
+    historyLoading,
   };
 }
