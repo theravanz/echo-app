@@ -57,11 +57,14 @@ interface ChatInputProps {
   onToggleFullPicker: () => void;
   onSendVoice?: (blob: Blob, durationSec: number) => void;
   onSendFile?: (file: File) => void;
+  /** Имя автора reply в группе (в DM достаточно названия чата). */
+  resolveReplySenderName?: (senderId: string) => string;
 }
 
 export function ChatInput({
   newMessage, setNewMessage, replyingTo, setReplyingTo, editingMessage, setEditingMessage,
   onSend, selectedChat, user, isMobile, textareaRef, isFullPickerOpen, onToggleFullPicker, onSendVoice, onSendFile,
+  resolveReplySenderName,
 }: ChatInputProps) {
   const localTextareaRef = useRef<HTMLTextAreaElement>(null);
   const taRef = textareaRef || localTextareaRef;
@@ -521,7 +524,17 @@ export function ChatInput({
               </div>
               <div className="flex-1 min-w-0">
                 <div className="text-[10px] font-bold uppercase tracking-[0.15em] text-primary mb-0.5">
-                  {replyingTo ? `Ответ: ${replyingTo.sender_id === user?.id ? "Себе" : selectedChat?.display_name || selectedChat?.username}` : "Редактирование"}
+                  {replyingTo
+                    ? replyingTo.deleted
+                      ? "Ответ: Сообщение удалено"
+                      : `Ответ: ${
+                          replyingTo.sender_id === user?.id
+                            ? "Себе"
+                            : resolveReplySenderName?.(replyingTo.sender_id) ||
+                              selectedChat?.display_name ||
+                              selectedChat?.username
+                        }`
+                    : "Редактирование"}
                 </div>
                 <div className="text-[13px] text-zinc-400 truncate leading-snug">
                   {replyingTo ? messagePreview(replyingTo) : editingMessage?.content}

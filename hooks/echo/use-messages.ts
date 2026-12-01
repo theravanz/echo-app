@@ -18,6 +18,12 @@ import { MEDIA_VERSION_RAW } from "@/lib/crypto";
 import { putOutboxBlob } from "@/lib/outbox-media";
 import type { Message, PendingMessage, Chat, UserProfile, ConnectionStatus } from "./types";
 import { parseFileMeta } from "@/lib/files";
+import {
+  fetchReplyTargets,
+  makeDeletedReplyTarget,
+  replyTargetFromMessage,
+  type ReplyTarget,
+} from "./reply-targets";
 
 /** Сетевой запрос истории чата не должен висеть: жёсткий abort-таймаут. */
 const MESSAGES_NET_TIMEOUT_MS = 8000;
@@ -40,6 +46,30 @@ export function insertByCreatedAt(prev: Message[], msg: Message): Message[] {
 
 function sortByCreatedAt(list: Message[]): Message[] {
   return [...list].sort((a, b) => msgTs(a) - msgTs(b));
+}
+
+/**
+ * Старые кэши (до появления reply-join) содержат reply_to_id, но не
+ * reply_to. Если родитель есть в том же кэше — восстанавливаем плашку
+ * без сети (важно для офлайн-старта).
+ */
+function hydrateReplyTargetsFromList(list: Message[]): Message[] {
+  const byId = new Map(list.map((m) => [String(m.id), m]));
+  let changed = false;
+  const next = list.map((m) => {
+    if (!m.reply_to_id || m.reply_to) return m;
+    const parent = byId.get(String(m.reply_to_id));
+    if (!parent) return m;
+    changed = true;
+    return { ...m, reply_to: replyTargetFromMessage(parent) };
+  });
+  return changed ? next : list;
+}
+
+/** Снимок выбранного сообщения для мгновенной плашки до ответа сервера. */
+function replySnapshot(msg: Message | null): Message["reply_to"] {
+  if (!msg) return null;
+  return replyTargetFromMessage(msg);
 }
 
 interface UseMessagesReturn {
@@ -137,7 +167,13 @@ export function useMessages(
       if (cached) {
         const parsed = JSON.parse(cached);
         if (parsed.messages && Array.isArray(parsed.messages)) {
-          setMessages(withPendingForChat(parsed.messages, chatId, currentUserId));
+          setMessages(
+            withPendingForChat(
+              hydrateReplyTargetsFromList(parsed.messages),
+              chatId,
+              currentUserId,
+            ),
+          );
         }
       }
     } catch (e) {
@@ -224,52 +260,59 @@ export function useMessages(
       );
       const decryptedMessages = processed.filter(Boolean) as Message[];
 
-            // ─── Reply-таргеты: собираем id, дозапрашиваем, декриптим по типу ───
+      // ─── Reply-таргеты: собираем id, дозапрашиваем, декриптим по типу ───
+      // Родитель может быть уже в этой же истории (частый случай) — тогда
+      // берём его без повторного decrypt. Если строки на сервере нет —
+      // значит сообщение удалено, показываем заглушку, а не теряем плашку.
       const replyIds = [...new Set(
         (data || []).map((m: any) => m.reply_to_id).filter(Boolean)
       )] as string[];
 
       if (replyIds.length > 0) {
-        try {
-          const { data: replyRows } = await supabase
-            .from("messages")
-            .select("id, sender_id, receiver_id, content, nonce, type, created_at, call_status")
-            .in("id", replyIds);
+        const localById = new Map(
+          decryptedMessages.map((m) => [String(m.id), m]),
+        );
+        // Родителей, которые уже есть в этой истории, повторно не грузим.
+        const missingReplyIds = replyIds.filter(
+          (id) => !localById.has(String(id)),
+        );
 
-          if (replyRows) {
-            const replyMap = new Map<string, any>();
-            await Promise.all(replyRows.map(async (r: any) => {
-              let content: string;
-              if (r.type === "voice" || r.type === "file" || r.type === "call_log") {
-                // plaintext-мета — decrypt не вызываем
-                content = r.content || "";
-              } else {
-                const rIsGroup = chats.some((c) => c.id === r.receiver_id && c.type === 'group');
-                const otherId = r.sender_id === currentUserId ? r.receiver_id : r.sender_id;
-                try {
-                  content = await decryptMessage(
-                    r.content || "", r.nonce || "", otherId,
-                    rIsGroup ? r.receiver_id : undefined,
-                  );
-                } catch { content = "[E2EE Error]"; }
-              }
-              replyMap.set(r.id, {
-                id: r.id,
-                sender_id: r.sender_id,
-                type: r.type,
-                content,
-                call_status: r.call_status,
-              });
-            }));
-
-            for (const m of decryptedMessages as any[]) {
-              if (m.reply_to_id && replyMap.has(m.reply_to_id)) {
-                m.reply_to = replyMap.get(m.reply_to_id);
-              }
-            }
+        let replyMap = new Map<string, ReplyTarget>();
+        let loadedFromServer = missingReplyIds.length === 0;
+        if (missingReplyIds.length > 0) {
+          try {
+            replyMap = await fetchReplyTargets(
+              missingReplyIds,
+              currentUserId,
+              decryptMessage,
+              chats,
+            );
+            loadedFromServer = true;
+          } catch (e) {
+            console.warn("[REPLY] reply-join failed:", e);
           }
-        } catch (e) {
-          console.warn("[REPLY] reply-join failed:", e);
+        }
+
+        for (const m of decryptedMessages as any[]) {
+          if (!m.reply_to_id) continue;
+          // 1) Родитель в этой истории — берём уже расшифрованный снимок.
+          const localParent = localById.get(String(m.reply_to_id));
+          if (localParent) {
+            m.reply_to = replyTargetFromMessage(localParent);
+            continue;
+          }
+          // 2) Родитель вне текущей истории — из отдельного batch-запроса.
+          const fetched = replyMap.get(m.reply_to_id);
+          if (fetched) {
+            m.reply_to = fetched;
+            continue;
+          }
+          // 3) Строки на сервере нет — сообщение удалено. Заглушку ставим
+          // только при УСПЕШНОМ запросе: сетевой сбой не должен выдавать
+          // существующее сообщение за удалённое.
+          if (loadedFromServer) {
+            m.reply_to = makeDeletedReplyTarget(m.reply_to_id);
+          }
         }
       }
 
@@ -376,13 +419,7 @@ export function useMessages(
         status: "pending",
         created_at: new Date().toISOString(),
         reply_to_id: replyingTo?.id || null,
-        reply_to: replyingTo ? {
-          id: replyingTo.id,
-          sender_id: replyingTo.sender_id,
-          type: replyingTo.type,
-          content: replyingTo.content, // уже расшифрованный в памяти
-          call_status: replyingTo.call_status,
-        } : null,
+        reply_to: replySnapshot(replyingTo),
         _pendingContent: content,
         _pending: true,
       };
@@ -512,6 +549,7 @@ export function useMessages(
         status: "sending",
         created_at: createdAt,
         reply_to_id: replyToId,
+        reply_to: replySnapshot(replyingTo),
         _pending: true,
         _pendingContent: "",
       };

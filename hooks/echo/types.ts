@@ -122,6 +122,8 @@ export interface Message {
     content: string;
     call_status?: "incoming" | "outgoing" | "missed";
     call_duration?: number;
+    /** Исходное сообщение удалено — в плашке показываем заглушку. */
+    deleted?: boolean;
   } | null;
   is_edited?: boolean;
   read_at?: string;

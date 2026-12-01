@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { fetchProfiles, getCachedProfile } from "./profile-cache";
 import type { Message, GroupSenderProfile } from "./types";
 
@@ -50,7 +50,9 @@ export function useGroupSenders(
       Array.from(
         new Set(
           messages
-            .map((m) => m.sender_id)
+            // Отправитель сообщения + автор исходного сообщения в reply:
+            // иначе в группе плашка ответа не сможет показать имя.
+            .flatMap((m) => [m.sender_id, m.reply_to?.sender_id])
             .filter((id): id is string => Boolean(id) && id !== myId),
         ),
       ).sort(),
@@ -105,11 +107,11 @@ export function useGroupSenders(
     };
   }, [chatId, isGroup, senderIdsKey]);
 
-  const displayName = (senderId: string): string => {
+  const displayName = useCallback((senderId: string): string => {
     const p = senders.get(senderId) ?? getCachedProfile(senderId);
     if (!p) return "Участник";
     return p.display_name || (p.username ? `@${p.username}` : "Участник");
-  };
+  }, [senders]);
 
   return { senders, displayName };
 }

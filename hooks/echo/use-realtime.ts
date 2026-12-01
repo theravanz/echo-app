@@ -5,6 +5,7 @@ import { supabase } from "@/lib/supabase";
 import { useE2EE } from "./use-e2ee";
 import { parseCallLogJson } from "./call-log";
 import { parseVoiceMeta } from "@/lib/voice";
+import { fetchReplyTargets, makeDeletedReplyTarget } from "./reply-targets";
 import type { UserProfile, Chat, Message } from "./types";
 
 interface UseRealtimeProps {
@@ -13,6 +14,7 @@ interface UseRealtimeProps {
   selectedChatRef: React.MutableRefObject<Chat | null>;
   onNewMessage: (msg: Message) => void;
   onUpdateMessage: (msg: Message) => void;
+  onDeleteMessage: (messageId: string) => void;
   onFetchChats: () => void;
   onNotifyMessage: (senderId: string, content: string, currentChatId?: string) => void;
 }
@@ -27,6 +29,7 @@ export function useRealtime({
   selectedChatRef,
   onNewMessage,
   onUpdateMessage,
+  onDeleteMessage,
   onFetchChats,
   onNotifyMessage,
 }: UseRealtimeProps): UseRealtimeReturn {
@@ -93,6 +96,31 @@ export function useRealtime({
     document.addEventListener("visibilitychange", handleVisibilityChange);
     // ----------------------------
 
+    /**
+     * Публичная привязка reply: realtime-событие содержит только
+     * reply_to_id. Догружаем родителя и расшифровываем его тем же ключом,
+     * что и историю, чтобы плашка сразу появилась у всех участников.
+     */
+    const attachReplyTarget = async (nm: any): Promise<{ reply_to?: any }> => {
+      if (!nm?.reply_to_id) return {};
+      try {
+        const replyMap = await fetchReplyTargets(
+          [nm.reply_to_id],
+          user.id,
+          decryptRef.current,
+          chatsRef.current,
+        );
+        return {
+          reply_to:
+            replyMap.get(nm.reply_to_id) ??
+            makeDeletedReplyTarget(nm.reply_to_id),
+        };
+      } catch (e) {
+        console.warn("[REPLY] realtime reply-join failed:", e);
+        return {};
+      }
+    };
+
     const subscribeMsgChannel = () => {
       if (!isMountedRef.current) return;
 
@@ -131,12 +159,14 @@ export function useRealtime({
                   onNewMessage({
                     ...nm,
                     voice: parseVoiceMeta(nm.content),
+                    ...(await attachReplyTarget(nm)),
                   } as Message);
                 }
               } else {
                 onNewMessage({
                   ...nm,
                   voice: parseVoiceMeta(nm.content),
+                  ...(await attachReplyTarget(nm)),
                 } as Message);
               }
               return;
@@ -155,7 +185,10 @@ export function useRealtime({
                 : selectedChatRef.current && nm.sender_id === selectedChatRef.current.id;
               if (visible) {
                 markSeen(nm.id);
-                onNewMessage(logMsg as Message);
+                onNewMessage({
+                  ...logMsg,
+                  ...(await attachReplyTarget(nm)),
+                } as Message);
               }
               // Для уведомления отдаём пустую строку — лог не показываем в шторке
               onNotifyMessage(nm.sender_id, "", selectedChatRef.current?.id);
@@ -180,11 +213,27 @@ export function useRealtime({
               : selectedChatRef.current && nm.sender_id === selectedChatRef.current.id;
             if (visible) {
               markSeen(nm.id);
-              onNewMessage({ ...nm, content: decryptedContent } as Message);
+              onNewMessage({
+                ...nm,
+                content: decryptedContent,
+                ...(await attachReplyTarget(nm)),
+              } as Message);
             }
 
             onNotifyMessage(nm.sender_id, decryptedContent, selectedChatRef.current?.id);
           }
+        },
+      );
+
+      // Удаление родителя: ответы не ломаются, плашка становится
+      // заглушкой «Сообщение удалено» без перезахода в чат.
+      msgChannel.on(
+        "postgres_changes",
+        { event: "DELETE", schema: "public", table: "messages" },
+        (payload: any) => {
+          if (!isMountedRef.current) return;
+          const deletedId = payload?.old?.id;
+          if (deletedId) onDeleteMessage(String(deletedId));
         },
       );
 

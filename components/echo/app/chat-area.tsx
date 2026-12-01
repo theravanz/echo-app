@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { cn, formatRelativeTime } from "@/lib/utils";
 import { supabase } from "@/lib/supabase";
@@ -45,6 +45,7 @@ import { registerNavLayer } from "@/lib/back-nav";
 import { generateTempId } from "@/hooks/echo/use-network-queue";
 import { putOutboxBlob } from "@/lib/outbox-media";
 import { insertByCreatedAt } from "@/hooks/echo/use-messages";
+import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
 
 
 interface ChatAreaProps {
@@ -102,6 +103,35 @@ export function ChatArea({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** Переход к исходному сообщению по клику на плашку reply. */
+  const jumpToMessage = useCallback((messageId: string) => {
+    const container = scrollRef.current;
+    if (!container || !messageId) return;
+
+    const target = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-message-id]"),
+    ).find((el) => el.dataset.messageId === messageId);
+
+    if (!target) {
+      toast.info("Сообщение не найдено в загруженной истории");
+      return;
+    }
+
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedMessageId(messageId);
+
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedMessageId((current) => (current === messageId ? null : current));
+    }, 1800);
+  }, []);
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+  }, []);
 
   const accentColor = useContactAccentColor(selectedChat?.avatar_url || null, selectedChat?.avatar_color || null);
   const isGroupChat = selectedChat?.type === 'group';
@@ -226,6 +256,17 @@ export function ChatArea({
       const localId = generateTempId();
       const createdAt = new Date().toISOString();
       const mime = file.type || "application/octet-stream";
+      // Ответ на сообщение + файл: связь должна уйти в БД так же, как у
+      // текста/голоса. Для дропа в другой чат reply текущего чата не тащим.
+      const replyToId = inView ? (replyingTo?.id ?? null) : null;
+      const replyTo = replyToId && replyingTo ? {
+        id: replyingTo.id,
+        sender_id: replyingTo.sender_id,
+        type: replyingTo.type,
+        content: replyingTo.content,
+        call_status: replyingTo.call_status,
+        call_duration: replyingTo.call_duration,
+      } : null;
 
       if (inView) {
         // Placeholder-мета: name/size/mime известны → баббл с часиками сразу,
@@ -242,10 +283,13 @@ export function ChatArea({
           }),
           created_at: createdAt,
           status: "sending",
+          reply_to_id: replyToId,
+          reply_to: replyTo,
           _pending: true,
           _pendingContent: "",
         } as Message;
         setMessages(prev => insertByCreatedAt(prev, optimistic));
+        if (replyToId) setReplyingTo(null);
       }
 
       // ГРУППА: файлы шифруем симметрично через msg_key_0 (AES-GCM, Web Crypto) —
@@ -302,6 +346,7 @@ export function ChatArea({
           type: "file",
           content: JSON.stringify(meta),
           status: "sent",
+          reply_to_id: replyToId,
         }).select().single();
         if (error) throw error;
 
@@ -355,6 +400,8 @@ export function ChatArea({
             content: JSON.stringify(realMeta),
             status: "pending",
             created_at: createdAt,
+            reply_to_id: replyToId,
+            reply_to: replyTo,
             _pending: true,
             _pendingContent: "",
             media: {
@@ -532,6 +579,9 @@ export function ChatArea({
                       setProfileViewUserId(senderId);
                       setIsRightPanelOpen(true);
                     }}
+                    onJumpToMessage={jumpToMessage}
+                    resolveSenderName={isGroupChat ? groupSenderName : undefined}
+                    isHighlighted={highlightedMessageId === String(currentId)}
                     onContextMenu={(e, msg, isMine, rect) => {
                       e.preventDefault();
                       setContextMenu({ message: msg, isMine, anchorRect: rect });
@@ -558,6 +608,7 @@ export function ChatArea({
             onSend={() => handleSendMessage(selectedChat, user!, newMessage, "text", undefined, enqueuePending)}
             onSendVoice={(blob, sec) => handleSendVoice(selectedChat, user!, blob, sec, enqueuePending)}
             onSendFile={onSendFile}
+            resolveReplySenderName={isGroupChat ? groupSenderName : undefined}
             selectedChat={selectedChat}
             user={user}
             isMobile={isMobile}
@@ -758,15 +809,22 @@ export function ChatArea({
           textareaRef.current?.focus();
         }}
         onDelete={async (msg, scope) => {
+          const removeAndMarkReplies = () => {
+            setMessages(prev => prev
+              .filter(m => String(m.id) !== String(msg.id))
+              .map(m => String(m.reply_to_id) === String(msg.id)
+                ? { ...m, reply_to: makeDeletedReplyTarget(msg.id) }
+                : m));
+          };
           try {
             if (scope === "me") {
-              setMessages(prev => prev.filter(m => m.id !== msg.id));
+              removeAndMarkReplies();
               toast.success("Удалено у вас");
             } else {
             // Сначала снести медиа из Storage, потом строку
               await deleteMessageMedia(msg);
               await supabase.from("messages").delete().eq("id", msg.id);
-              setMessages(prev => prev.filter(m => m.id !== msg.id));
+              removeAndMarkReplies();
               toast.success("Удалено у всех");
             }
           } catch (err) {

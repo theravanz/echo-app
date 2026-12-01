@@ -55,6 +55,12 @@ interface MessageBubbleProps {
   groupKeyB64?: string | null;
   /** Клик по аватарке/нику отправителя → открыть его профиль. */
   onOpenSenderProfile?: (senderId: string) => void;
+  /** Клик по плашке reply → прокрутить к исходному сообщению. */
+  onJumpToMessage?: (messageId: string) => void;
+  /** Имя автора reply в группе (в DM достаточно названия чата). */
+  resolveSenderName?: (senderId: string) => string;
+  /** Подсветка после перехода к сообщению по reply-плашке. */
+  isHighlighted?: boolean;
 }
 
 // --- Helpers ---
@@ -525,13 +531,82 @@ function GroupSenderNameButton({
   );
 }
 
+// --- Reply Quote ---
+// Плашка строится ТОЛЬКО по данным сервера (msg.reply_to), а не по
+// локальному состоянию. Если родитель удалён — показываем заглушку.
+function ReplyQuote({
+  reply,
+  isMe,
+  user,
+  activeChat,
+  resolveSenderName,
+  onJumpToMessage,
+}: {
+  reply: any;
+  isMe: boolean;
+  user: any;
+  activeChat: any;
+  resolveSenderName?: (senderId: string) => string;
+  onJumpToMessage?: (messageId: string) => void;
+}) {
+  const deleted = Boolean(reply?.deleted);
+  const senderName = deleted
+    ? "Сообщение удалено"
+    : reply?.sender_id === user?.id
+      ? "Вы"
+      : resolveSenderName?.(reply?.sender_id) ||
+        activeChat?.display_name ||
+        activeChat?.username ||
+        "Сообщение";
+  const preview = deleted ? "" : messagePreview(reply);
+  const canJump = !deleted && Boolean(reply?.id) && Boolean(onJumpToMessage);
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        if (canJump) onJumpToMessage?.(reply.id);
+      }}
+      disabled={!canJump}
+      className={cn(
+        "mb-2.5 w-full text-left p-2.5 rounded-xl border-l-2 text-xs backdrop-blur-sm transition-colors",
+        isMe
+          ? "bg-black/20 border-primary-foreground/50"
+          : "bg-black/30 border-primary",
+        canJump ? "cursor-pointer hover:bg-black/40" : "cursor-default",
+        deleted && "opacity-80",
+      )}
+    >
+      <div
+        className={cn(
+          "font-semibold mb-0.5 truncate",
+          isMe ? "text-primary-foreground/80" : "text-primary",
+        )}
+      >
+        {senderName}
+      </div>
+      {!deleted && (
+        <div
+          className={cn(
+            "truncate",
+            isMe ? "text-primary-foreground/60" : "text-zinc-400",
+          )}
+        >
+          {preview || "Сообщение"}
+        </div>
+      )}
+    </button>
+  );
+}
+
 // --- Main Component ---
 
 export const MessageBubble = memo(({
   msg, isMe, showAvatar, activeChat, user, onReply, onEdit, onContextMenu, onMentionClick, isDimmed,
   uploadState, onFileOpen, onFileCancel, onFileResume,
   groupSenderName, groupSenderColor, groupSenderAvatar, groupKeyB64,
-  onOpenSenderProfile,
+  onOpenSenderProfile, onJumpToMessage, resolveSenderName, isHighlighted,
 }: MessageBubbleProps) => {
   const bubbleRef = useRef<HTMLDivElement>(null);
   const isJumbo = isJumboEmoji(msg.content, msg.type);
@@ -539,6 +614,9 @@ export const MessageBubble = memo(({
   // Группа: чужие сообщения — слева с авой/ником отправителя.
   const showGroupSender = !isMe && Boolean(groupSenderName);
   const time = new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const rootHighlight = isHighlighted
+    ? "rounded-2xl ring-2 ring-primary/60 ring-offset-2 ring-offset-background"
+    : "";
   const touchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const ac = activeChat as any;
   const otherPartyId: string | undefined = ac?.other_user_id ?? ac?.peer_id ?? ac?.user_id ?? ac?.participant_id;
@@ -591,12 +669,15 @@ export const MessageBubble = memo(({
   // 1. ДЛЯ CALL_LOG
   if (msg.type === "call_log") {
     return (
-      <div className={cn(
+      <div
+        data-message-id={String(msg.id)}
+        className={cn(
         "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
         "transition-all duration-300 ease-out relative select-none",
         isMe ? "flex-row-reverse" : "flex-row",
         // ЧИСТЫЙ БЛЮР ДЛЯ СОСЕДЕЙ, Z-50 ДЛЯ ЦЕЛЕВОГО. НИКАКИХ RING И SCALE.
-        isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50"
+        isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
+        rootHighlight,
       )}
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
@@ -623,11 +704,13 @@ export const MessageBubble = memo(({
     const fileKeyUserId = keyUserFor(msg, meta?.to, user?.id);
     return (
       <div ref={bubbleRef} onContextMenu={handleContextMenu}
+        data-message-id={String(msg.id)}
         onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd} onTouchMove={handleTouchMove}
         className={cn(
           "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300 relative select-none [-webkit-touch-callout:none]",
           isMe ? "flex-row-reverse" : "flex-row",
-          isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50"
+          isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
+          rootHighlight,
         )}>
         {showGroupSender && (
           <GroupSenderAvatarButton
@@ -644,6 +727,18 @@ export const MessageBubble = memo(({
               onClick={() => onOpenSenderProfile?.(msg.sender_id)}
               className="mb-1"
             />
+          )}
+          {msg.reply_to && (
+            <div className="w-full max-w-[280px]">
+              <ReplyQuote
+                reply={msg.reply_to}
+                isMe={isMe}
+                user={user}
+                activeChat={activeChat}
+                resolveSenderName={resolveSenderName}
+                onJumpToMessage={onJumpToMessage}
+              />
+            </div>
           )}
           {isAudio && meta && !uploadState ? (
             <AudioFileBubble meta={meta} isMe={isMe} keyUserId={fileKeyUserId} groupKeyB64={groupKeyB64} />
@@ -666,10 +761,13 @@ export const MessageBubble = memo(({
 
     if (!keyUserId) {
       return (
-        <div className={cn(
+        <div
+          data-message-id={String(msg.id)}
+          className={cn(
           "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
           isMe ? "flex-row-reverse" : "flex-row",
-          isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50"
+          isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
+          rootHighlight,
         )}>
           {showGroupSender && (
             <GroupSenderAvatarButton
@@ -687,6 +785,18 @@ export const MessageBubble = memo(({
                 className="mb-1"
               />
             )}
+            {msg.reply_to && (
+              <div className="w-full max-w-[280px]">
+                <ReplyQuote
+                  reply={msg.reply_to}
+                  isMe={isMe}
+                  user={user}
+                  activeChat={activeChat}
+                  resolveSenderName={resolveSenderName}
+                  onJumpToMessage={onJumpToMessage}
+                />
+              </div>
+            )}
             <div className={cn("flex items-center gap-3 rounded-2xl px-4 py-3 min-w-[210px] bg-zinc-800/80 border border-white/5 text-zinc-400 text-[13px]")}>
               <TbAlertCircle className="w-4 h-4 text-red-400" />
               Голосовое не удалось расшифровать
@@ -700,11 +810,13 @@ export const MessageBubble = memo(({
       <div
         ref={bubbleRef}
         onContextMenu={handleContextMenu}
+        data-message-id={String(msg.id)}
         className={cn(
           "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
           "transition-all duration-300 ease-out relative select-none [-webkit-touch-callout:none]",
           isMe ? "flex-row-reverse" : "flex-row",
-          isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50"
+          isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
+          rootHighlight,
         )}
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
@@ -726,6 +838,18 @@ export const MessageBubble = memo(({
               className="mb-1"
             />
           )}
+          {msg.reply_to && (
+            <div className="w-full max-w-[280px]">
+              <ReplyQuote
+                reply={msg.reply_to}
+                isMe={isMe}
+                user={user}
+                activeChat={activeChat}
+                resolveSenderName={resolveSenderName}
+                onJumpToMessage={onJumpToMessage}
+              />
+            </div>
+          )}
           <VoiceBubble
             msg={msg}
             isMe={isMe}
@@ -742,12 +866,15 @@ export const MessageBubble = memo(({
   // 2. ДЛЯ ОБЫЧНЫХ СООБЩЕНИЙ
   // Группа: чужие — слева с авой отправителя; свои — справа без авы.
   return (
-    <div className={cn(
+    <div
+      data-message-id={String(msg.id)}
+      className={cn(
       "flex items-end gap-2 group animate-in fade-in slide-in-from-bottom-3 duration-300",
       "transition-all duration-300 ease-out relative",
       isMe ? "flex-row-reverse" : "flex-row",
       // ЧИСТЫЙ БЛЮР ДЛЯ СОСЕДЕЙ, Z-50 ДЛЯ ЦЕЛЕВОГО. НИКАКИХ RING И SCALE.
-      isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50"
+      isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
+      rootHighlight,
     )}>
       {showGroupSender && (
         <GroupSenderAvatarButton
@@ -776,14 +903,14 @@ export const MessageBubble = memo(({
             />
           )}
           {msg.reply_to && (
-            <div className={cn("mb-2.5 p-2.5 rounded-xl border-l-2 text-xs backdrop-blur-sm", isMe ? "bg-black/20 border-primary-foreground/50" : "bg-black/30 border-primary")}>
-              <div className={cn("font-semibold mb-0.5 truncate", isMe ? "text-primary-foreground/80" : "text-primary")}>
-                {msg.reply_to.sender_id === user?.id ? "Вы" : (activeChat.display_name || activeChat.username)}
-              </div>
-              <div className={cn("truncate", isMe ? "text-primary-foreground/60" : "text-zinc-400")}>
-                {messagePreview(msg.reply_to)}
-              </div>
-            </div>
+            <ReplyQuote
+              reply={msg.reply_to}
+              isMe={isMe}
+              user={user}
+              activeChat={activeChat}
+              resolveSenderName={resolveSenderName}
+              onJumpToMessage={onJumpToMessage}
+            />
           )}
 
           {!isOnlyMention && (

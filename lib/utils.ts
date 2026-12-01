@@ -26,6 +26,7 @@ export const formatRelativeTime = (date: string | Date) => {
  *  voice/file/call_log несут plaintext-мету в content — не текст. */
 export const messagePreview = (msg: any): string => {
   if (!msg) return "";
+  if (msg.deleted) return "Сообщение удалено";
   if (msg.type === "voice") return "🎙 Голосовое сообщение";
   if (msg.type === "file") {
     let meta = msg.file;

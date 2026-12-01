@@ -16,6 +16,7 @@ import { useChatList } from "@/hooks/echo/use-chat-list";
 import { useMessages } from "@/hooks/echo/use-messages";
 import { useNetworkQueue } from "@/hooks/echo/use-network-queue";
 import { useRealtime } from "@/hooks/echo/use-realtime";
+import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
 import { useConnection } from "@/hooks/echo/use-connection";
 import { useProfiles } from "@/hooks/echo/use-profiles";
 import { fetchProfileByUsername, primeProfileCache, rememberProfile } from "@/hooks/echo/profile-cache";
@@ -972,6 +973,11 @@ useRealtime({
   selectedChatRef,
   onNewMessage: (msg) => setMessages(prev => prev.some(m => m.id === msg.id) ? prev : [...prev, msg]),
   onUpdateMessage: (msg) => setMessages(prev => prev.map(m => m.id === msg.id ? msg : m)),
+  onDeleteMessage: (messageId) => setMessages(prev => prev
+    .filter(m => String(m.id) !== messageId)
+    .map(m => String(m.reply_to_id) === messageId
+      ? { ...m, reply_to: makeDeletedReplyTarget(messageId) }
+      : m)),
   onFetchChats: () => { if (user) fetchChats(user.id); },
   onNotifyMessage: (senderId, content, currentChatId) => notifyNewMessage(senderId, content, currentChatId),
 });
