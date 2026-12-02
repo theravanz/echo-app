@@ -15,6 +15,8 @@ import { ChatBackgroundPicker } from "@/components/echo/app/chat-background-pick
 import { ProfileViewPanel } from "@/components/echo/app/profile-view-panel";
 import { GroupProfilePanel } from "@/components/echo/app/group-profile";
 import { MessageBubble, type UploadUiState } from "@/components/echo/app/message-bubble";
+import { ChatDatePill } from "@/components/echo/app/chat-date-pill";
+import { getChatDateInfo } from "@/lib/chat-date";
 import {
   encryptAndUploadFile,
   isPermanentMediaError,
@@ -59,6 +61,10 @@ const INITIAL_VISIBLE_MESSAGES = 30;
 const HISTORY_CHUNK = 30;
 /** Насколько близко к низу считаем, что пользователь «прилип» к последнему сообщению. */
 const BOTTOM_STICK_THRESHOLD = 120;
+/** Плавающая дата гаснет через это время после остановки прокрутки. */
+const STICKY_DATE_IDLE_MS = 1300;
+/** При входе в чат дата видна дольше, чтобы пользователь успел сориентироваться. */
+const STICKY_DATE_ENTER_MS = 1500;
 /** Скелетон показываем только если расшифровка реально затянулась. */
 const SKELETON_DELAY_MS = 220;
 /** Окно вокруг закрепа при «далёком» переходе: 15 до + 15 после. */
@@ -185,6 +191,11 @@ export function ChatArea({
   const pinTrackingRafRef = useRef<number | null>(null);
   /** Пока идёт прыжок к закрепу, скролл-трекинг не должен сбивать индекс. */
   const pinTrackingSuppressedUntilRef = useRef(0);
+  // ─── Плавающий разделитель даты при скролле ───
+  const [isDateIndicatorActive, setIsDateIndicatorActive] = useState(false);
+  const [stickyDate, setStickyDate] = useState<{ key: string; label: string } | null>(null);
+  const scrollIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stickyDateRafRef = useRef<number | null>(null);
   // Anti-flicker: НЕ показываем фейковые пузыри сразу. Если расшифровка
   // из памяти/диска быстрая, пользователь вообще не увидит скелетон.
   const [showSkeleton, setShowSkeleton] = useState(false);
@@ -221,6 +232,22 @@ export function ChatArea({
     () => messages.slice(windowRange.start, windowRange.end + 1),
     [messages, windowRange.start, windowRange.end],
   );
+  /**
+   * Дата каждого видимого сообщения по id. Плавающая плашка берёт дату
+   * самого верхнего сообщения, реально пересекающего верх экрана.
+   */
+  const dateInfoByIdRef = useRef(new Map<string, { key: string; label: string }>());
+  const dateInfoById = useMemo(() => {
+    const now = new Date();
+    const map = new Map<string, { key: string; label: string }>();
+    for (const msg of visibleMessages) {
+      const id = String(msg.id ?? (msg as any).temp_id ?? "");
+      if (!id) continue;
+      map.set(id, getChatDateInfo(msg.created_at, now));
+    }
+    return map;
+  }, [visibleMessages]);
+  dateInfoByIdRef.current = dateInfoById;
   windowStartLiveRef.current = windowRange.start;
   chatIdLiveRef.current = selectedChat?.id ?? null;
   userIdLiveRef.current = user?.id ?? null;
@@ -282,11 +309,67 @@ export function ChatArea({
     setActivePinIndex((current) => (current === nextIndex ? current : nextIndex));
   }, []);
 
+  const scheduleDateHide = useCallback((delay: number) => {
+    if (scrollIdleTimerRef.current) clearTimeout(scrollIdleTimerRef.current);
+    scrollIdleTimerRef.current = setTimeout(() => {
+      scrollIdleTimerRef.current = null;
+      setIsDateIndicatorActive(false);
+    }, delay);
+  }, []);
+
+  /**
+   * Динамическая плашка показывает дату самого верхнего сообщения,
+   * которое реально пересекает верхнюю границу области ленты.
+   */
+  const updateDateIndicator = useCallback(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+
+    const containerTop = container.getBoundingClientRect().top;
+    const rows = container.querySelectorAll<HTMLElement>("[data-message-id]");
+    let topRow: HTMLElement | null = null;
+
+    for (const row of Array.from(rows)) {
+      if (row.getBoundingClientRect().bottom > containerTop + 1) {
+        topRow = row;
+        break;
+      }
+    }
+
+    const id = topRow?.dataset.messageId ?? "";
+    let info = id ? dateInfoByIdRef.current.get(id) : undefined;
+
+    // Страховка для редких строк без id в карте (например, pending).
+    if (!info?.label && id) {
+      const fallback = messagesLiveRef.current.find(
+        (msg) => String(msg.id) === id || String((msg as any).temp_id ?? "") === id,
+      );
+      if (fallback) info = getChatDateInfo(fallback.created_at);
+    }
+
+    setStickyDate((current) => {
+      if (!info?.label) return current === null ? current : null;
+      if (current?.key === info.key && current.label === info.label) return current;
+      return { key: info.key, label: info.label };
+    });
+  }, []);
+
   const handleChatScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     stickToBottomRef.current =
       el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_STICK_THRESHOLD;
+
+    // Плавающая дата видна во время прокрутки и гаснет после остановки,
+    // чтобы не заслонять переписку в покое.
+    setIsDateIndicatorActive(true);
+    scheduleDateHide(STICKY_DATE_IDLE_MS);
+    if (stickyDateRafRef.current == null) {
+      stickyDateRafRef.current = requestAnimationFrame(() => {
+        stickyDateRafRef.current = null;
+        updateDateIndicator();
+      });
+    }
 
     if (Date.now() < pinTrackingSuppressedUntilRef.current) return;
     if (pinTrackingRafRef.current != null) return;
@@ -295,12 +378,36 @@ export function ChatArea({
       if (Date.now() < pinTrackingSuppressedUntilRef.current) return;
       syncActivePinToScroll();
     });
-  }, [syncActivePinToScroll]);
+  }, [scheduleDateHide, syncActivePinToScroll, updateDateIndicator]);
+
+  // При входе в чат показываем дату верхнего видимого сообщения на 1.5с.
+  useEffect(() => {
+    if (!selectedChat || !historyReady) return;
+    const raf = requestAnimationFrame(() => {
+      updateDateIndicator();
+      setIsDateIndicatorActive(true);
+      scheduleDateHide(STICKY_DATE_ENTER_MS);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    selectedChat?.id,
+    historyReady,
+    scheduleDateHide,
+    updateDateIndicator,
+  ]);
 
   useEffect(() => () => {
     if (pinTrackingRafRef.current != null) {
       cancelAnimationFrame(pinTrackingRafRef.current);
       pinTrackingRafRef.current = null;
+    }
+    if (stickyDateRafRef.current != null) {
+      cancelAnimationFrame(stickyDateRafRef.current);
+      stickyDateRafRef.current = null;
+    }
+    if (scrollIdleTimerRef.current) {
+      clearTimeout(scrollIdleTimerRef.current);
+      scrollIdleTimerRef.current = null;
     }
   }, []);
 
@@ -1019,6 +1126,16 @@ export function ChatArea({
     setRenderWindow(null);
     setPinnedListOpen(false);
     setActivePinIndex(0);
+    setIsDateIndicatorActive(false);
+    setStickyDate(null);
+    if (scrollIdleTimerRef.current) {
+      clearTimeout(scrollIdleTimerRef.current);
+      scrollIdleTimerRef.current = null;
+    }
+    if (stickyDateRafRef.current != null) {
+      cancelAnimationFrame(stickyDateRafRef.current);
+      stickyDateRafRef.current = null;
+    }
   }, [selectedChat?.id]);
 
   // Скелетон — только если чтение/расшифровка реально затянулись.
@@ -1409,6 +1526,23 @@ export function ChatArea({
               )}
             </div>
           </div>
+
+          {/* Единая динамическая плашка даты поверх ленты. Лежит вне
+              скролл-контейнера, поэтому top-2 — это 8px от низа Header
+              (или от плашки закреплённых сообщений, если она открыта).
+              pointer-events-none: не мешает кликам по сообщениям и закрепам. */}
+          {selectedChat && stickyDate && (
+            <div
+              aria-hidden="true"
+              className={cn(
+                "pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center",
+                "transition-opacity duration-300 ease-out",
+                isDateIndicatorActive ? "opacity-100" : "opacity-0",
+              )}
+            >
+              <ChatDatePill label={stickyDate.label} />
+            </div>
+          )}
         </div>
 
         {selectedChat && (
