@@ -610,7 +610,7 @@ export const MessageBubble = memo(({
   msg, isMe, showAvatar, activeChat, user, onReply, onEdit, onContextMenu, onMentionClick, isDimmed,
   uploadState, onFileOpen, onFileCancel, onFileResume,
   groupSenderName, groupSenderColor, groupSenderAvatar, groupKeyB64,
-  onOpenSenderProfile, onJumpToMessage, resolveSenderName, isHighlighted,
+  onOpenSenderProfile, onJumpToMessage, resolveSenderName,
   animateIn = false,
 }: MessageBubbleProps) => {
   const bubbleRef = useRef<HTMLDivElement>(null);
@@ -619,9 +619,9 @@ export const MessageBubble = memo(({
   // Группа: чужие сообщения — слева с авой/ником отправителя.
   const showGroupSender = !isMe && Boolean(groupSenderName);
   const time = new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const rootHighlight = isHighlighted
-    ? "rounded-2xl ring-2 ring-primary/60 ring-offset-2 ring-offset-background"
-    : "";
+  // Навигация к закрепу подсвечивает ВСЮ строку (.chat-message-row в
+  // ChatArea), поэтому рамку вокруг самого пузыря не рисуем.
+  const rootHighlight = "";
   const touchTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const ac = activeChat as any;
   const otherPartyId: string | undefined = ac?.other_user_id ?? ac?.peer_id ?? ac?.user_id ?? ac?.participant_id;

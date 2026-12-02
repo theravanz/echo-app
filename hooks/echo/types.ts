@@ -127,6 +127,10 @@ export interface Message {
   } | null;
   is_edited?: boolean;
   read_at?: string;
+  /** Закреплённое сообщение: время закрепа (null/undefined — не закреплено). */
+  pinned_at?: string | null;
+  /** Кто закрепил сообщение. */
+  pinned_by?: string | null;
   _pendingContent?: string;
   _pending?: boolean;
 }

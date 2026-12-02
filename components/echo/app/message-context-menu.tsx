@@ -8,6 +8,7 @@ import {
   TbArrowBackUp as Reply,
   TbCopy as Copy,
   TbPin as Pin,
+  TbPinnedOff as Unpin,
   TbTrash as Trash2,
   TbEdit as Edit,
   TbClockX as CancelSend,
@@ -207,8 +208,8 @@ export function MessageContextMenu({
             />
           )}
           <MenuItem
-            icon={Pin}
-            label="Закрепить"
+            icon={target.message?.pinned_at ? Unpin : Pin}
+            label={target.message?.pinned_at ? "Открепить" : "Закрепить"}
             onClick={() => {
               onPin(target.message);
               onClose();

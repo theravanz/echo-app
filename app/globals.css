@@ -259,6 +259,38 @@
     contain-intrinsic-size: auto 76px;
   }
 
+  /* Навигация к закрепу: мягкая подсветка ВСЕЙ строки (не только пузыря),
+     от края до края контейнера ленты. 150ms появление → 800ms удержание
+     → 500ms затухание (итого 1450ms). Цвет задаётся --chat-highlight. */
+  @keyframes chat-message-highlight {
+    0% {
+      background-color: transparent;
+    }
+    10.34% {
+      background-color: rgba(139, 122, 236, 0.15);
+      background-color: color-mix(in srgb, var(--chat-highlight, #8b7aec) 15%, transparent);
+    }
+    65.52% {
+      background-color: rgba(139, 122, 236, 0.15);
+      background-color: color-mix(in srgb, var(--chat-highlight, #8b7aec) 15%, transparent);
+    }
+    100% {
+      background-color: transparent;
+    }
+  }
+  .chat-message-highlight {
+    animation: chat-message-highlight 1450ms cubic-bezier(0.4, 0, 0.2, 1) both;
+    border-radius: 18px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .chat-message-highlight {
+      animation: none;
+      background-color: rgba(139, 122, 236, 0.15);
+      background-color: color-mix(in srgb, var(--chat-highlight, #8b7aec) 15%, transparent);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .chat-view-enter { animation: none; }
     .chat-history-reveal { animation: none; }

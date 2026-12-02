@@ -139,7 +139,7 @@ function EchoAppContent() {
     }
   }, [selectedChat, setSelectedChat]);
 
-  const { messages, setMessages, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, handleSendMessage, handleSendVoice, historyLoading } = useMessages(chats, connectionStatus, pendingQueue, selectedChat?.id ?? null);
+  const { messages, setMessages, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, loadMessageWindow, handleSendMessage, handleSendVoice, historyLoading } = useMessages(chats, connectionStatus, pendingQueue, selectedChat?.id ?? null);
   const { searchOpen, setSearchOpen, searchQuery, searchResults, isSearching, isSearchFocused, setIsSearchFocused, recentSearches, searchRef, searchTimeoutRef, handleSearch, handleStartChat, clearSearch, setCurrentUserId } = useProfiles();
 
   // ─── ОФЛАЙН-ОЧЕРЕДЬ: досылка + swap temp-id → real-id ───
@@ -1127,6 +1127,7 @@ useEffect(() => {
           newMessage={newMessage}
           setNewMessage={setNewMessage}
           fetchMessages={fetchMessages}
+          loadMessageWindow={loadMessageWindow}
           handleSendMessage={handleSendMessage}
           handleSendVoice={handleSendVoice}
           enqueuePending={enqueuePending}

@@ -47,6 +47,9 @@ import { putOutboxBlob } from "@/lib/outbox-media";
 import { insertByCreatedAt } from "@/hooks/echo/use-messages";
 import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
 import { messageMemoryCache } from "@/lib/message-memory-cache";
+import { usePinnedMessages } from "@/hooks/echo/use-pinned-messages";
+import { PinnedMessagesBar } from "@/components/echo/app/pinned-messages-bar";
+import { PinnedMessagesModal } from "@/components/echo/app/pinned-messages-modal";
 
 // ─── История сообщений: окно рендера ───
 // Открываем чат с последними 30 сообщениями. Остальное подгружается
@@ -58,6 +61,19 @@ const HISTORY_CHUNK = 30;
 const BOTTOM_STICK_THRESHOLD = 120;
 /** Скелетон показываем только если расшифровка реально затянулась. */
 const SKELETON_DELAY_MS = 220;
+/** Окно вокруг закрепа при «далёком» переходе: 15 до + 15 после. */
+const JUMP_WINDOW_BEFORE = 15;
+const JUMP_WINDOW_AFTER = 15;
+/** Имитация короткого перелёта: стартуем за ~3 пузыря от цели. */
+const JUMP_ANCHOR_OFFSET = 3;
+/** Пока идёт прыжок, scroll-трекинг закрепа не переключает активный сегмент. */
+const PIN_TRACK_SUPPRESS_MS = 1200;
+/** Длительность smooth-докрутки к цели (в пределах 220–280мс). */
+const JUMP_SMOOTH_MS = 260;
+/** Если точечное окно из БД не пришло быстро — используем RAM-историю. */
+const JUMP_WINDOW_TIMEOUT_MS = 2000;
+/** Полная длительность подсветки строки (см. chat-message-highlight). */
+const HIGHLIGHT_MS = 1550;
 
 interface ChatAreaProps {
   user: UserProfile | null;
@@ -82,6 +98,13 @@ interface ChatAreaProps {
   newMessage: string;
   setNewMessage: React.Dispatch<React.SetStateAction<string>>;
   fetchMessages: (chatId: string, userId: string) => void;
+  loadMessageWindow: (
+    chatId: string,
+    userId: string,
+    targetMessageId: string,
+    before?: number,
+    after?: number,
+  ) => Promise<Message[]>;
   handleSendMessage: (
     chat: Chat,
     user: UserProfile,
@@ -106,7 +129,7 @@ interface ChatAreaProps {
 
 export function ChatArea({
   user, selectedChat, isMobile, activeMode, activeTab, onlineUsers, chats, onBack, onCall, onMentionClick,
-  messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, handleSendMessage, handleSendVoice, isRightPanelOpen, setIsRightPanelOpen, onOpenChat,
+  messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, loadMessageWindow, handleSendMessage, handleSendVoice, isRightPanelOpen, setIsRightPanelOpen, onOpenChat,
   onChatUpdated, onChatRemoved,
   enqueuePending, onCancelPending,
 }: ChatAreaProps) {
@@ -118,9 +141,50 @@ export function ChatArea({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Актуальные значения для стабильного jumpToMessage (без ререндера пузырей). */
+  const messagesLiveRef = useRef<Message[]>(messages);
+  messagesLiveRef.current = messages;
+  const windowStartLiveRef = useRef(0);
+  const chatIdLiveRef = useRef<string | null>(null);
+  const userIdLiveRef = useRef<string | null>(null);
+  const loadMessageWindowRef = useRef(loadMessageWindow);
+  loadMessageWindowRef.current = loadMessageWindow;
 
   // ─── Окно истории: последние N сообщений + ленивая подгрузка старых ───
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  /**
+   * После прыжка к далёкому закрепу рендерим не «хвост», а окно
+   * [start..end] массива messages. Дальше границы независимо
+   * расширяются: вверх — старые, вниз — более новые к концу чата.
+   */
+  const [renderWindow, setRenderWindow] = useState<{
+    chatId: string;
+    start: number;
+    end: number;
+  } | null>(null);
+  const renderWindowRef = useRef<{
+    chatId: string;
+    start: number;
+    end: number;
+  } | null>(null);
+  renderWindowRef.current = renderWindow;
+  const [jumpNonce, setJumpNonce] = useState(0);
+  const pendingJumpRef = useRef<{
+    targetId: string;
+    direction: "older" | "newer";
+  } | null>(null);
+  const bottomAnchorRef = useRef<HTMLDivElement>(null);
+  const loadingNewerRef = useRef(false);
+  /** Пока идёт «перелёт» к закрепу, автоскролл к низу не должен вмешиваться. */
+  const suppressAutoScrollRef = useRef(false);
+  const [pinnedListOpen, setPinnedListOpen] = useState(false);
+  const [activePinIndex, setActivePinIndex] = useState(0);
+  /** Закрепы в порядке «снизу вверх» — для трекинга по скроллу. */
+  const pinsLiveRef = useRef<Message[]>([]);
+  /** rAF-троттлинг пересчёта активного закрепа при скролле. */
+  const pinTrackingRafRef = useRef<number | null>(null);
+  /** Пока идёт прыжок к закрепу, скролл-трекинг не должен сбивать индекс. */
+  const pinTrackingSuppressedUntilRef = useRef(0);
   // Anti-flicker: НЕ показываем фейковые пузыри сразу. Если расшифровка
   // из памяти/диска быстрая, пользователь вообще не увидит скелетон.
   const [showSkeleton, setShowSkeleton] = useState(false);
@@ -142,44 +206,278 @@ export function ChatArea({
   );
   const historyReady = Boolean(selectedChat) && !historyLoading;
 
+  const windowRange = useMemo(() => {
+    if (messages.length === 0) return { start: 0, end: -1 };
+    if (renderWindow && renderWindow.chatId === selectedChat?.id) {
+      const start = Math.max(0, Math.min(renderWindow.start, messages.length - 1));
+      const end = Math.max(start, Math.min(renderWindow.end, messages.length - 1));
+      return { start, end };
+    }
+    const start = Math.max(0, messages.length - visibleCount);
+    return { start, end: messages.length - 1 };
+  }, [messages.length, selectedChat?.id, visibleCount, renderWindow]);
+
   const visibleMessages = useMemo(
-    () =>
-      messages.length > visibleCount
-        ? messages.slice(messages.length - visibleCount)
-        : messages,
-    [messages, visibleCount],
+    () => messages.slice(windowRange.start, windowRange.end + 1),
+    [messages, windowRange.start, windowRange.end],
   );
-  const hasOlderMessages = visibleMessages.length < messages.length;
+  windowStartLiveRef.current = windowRange.start;
+  chatIdLiveRef.current = selectedChat?.id ?? null;
+  userIdLiveRef.current = user?.id ?? null;
+  const hasOlderMessages = windowRange.start > 0;
+  const hasNewerMessages =
+    Boolean(renderWindow && renderWindow.chatId === selectedChat?.id) &&
+    windowRange.end < messages.length - 1;
+
+  /**
+   * Нативный трекинг закрепов: активным становится закреп, ближайший
+   * к центру видимой области ленты. Позиции сравниваем по индексам
+   * сообщений в массиве (индекс видимой строки берём из DOM).
+   */
+  const syncActivePinToScroll = useCallback(() => {
+    const container = scrollRef.current;
+    const list = messagesLiveRef.current;
+    const pinList = pinsLiveRef.current;
+    if (!container || pinList.length === 0 || list.length === 0) return;
+
+    const indexById = new Map<string, number>();
+    for (let i = 0; i < list.length; i += 1) {
+      indexById.set(String(list[i].id), i);
+    }
+
+    const rect = container.getBoundingClientRect();
+    const centerY = rect.top + container.clientHeight / 2;
+
+    // Индекс сообщения, находящегося в центре видимой области.
+    let centerIndex: number | null = null;
+    let bestCenterDistance = Infinity;
+    const rows = container.querySelectorAll<HTMLElement>("[data-message-id]");
+    rows.forEach((el) => {
+      const rowRect = el.getBoundingClientRect();
+      const distance = Math.abs(rowRect.top + rowRect.height / 2 - centerY);
+      if (distance >= bestCenterDistance) return;
+      const id = el.dataset.messageId;
+      const index = id != null ? indexById.get(id) : undefined;
+      if (index == null) return;
+      bestCenterDistance = distance;
+      centerIndex = index;
+    });
+    if (centerIndex == null) return;
+
+    const center = centerIndex as number;
+    let nextIndex = 0;
+    let bestDistance = Infinity;
+    pinList.forEach((pin, i) => {
+      const index = indexById.get(String(pin.id));
+      if (index == null) return;
+      const distance = Math.abs(index - center);
+      // При равенстве предпочитаем закреп ниже по ленте (меньший индекс
+      // в списке «снизу вверх»).
+      if (distance < bestDistance || (distance === bestDistance && i < nextIndex)) {
+        bestDistance = distance;
+        nextIndex = i;
+      }
+    });
+
+    setActivePinIndex((current) => (current === nextIndex ? current : nextIndex));
+  }, []);
 
   const handleChatScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     stickToBottomRef.current =
       el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_STICK_THRESHOLD;
+
+    if (Date.now() < pinTrackingSuppressedUntilRef.current) return;
+    if (pinTrackingRafRef.current != null) return;
+    pinTrackingRafRef.current = requestAnimationFrame(() => {
+      pinTrackingRafRef.current = null;
+      if (Date.now() < pinTrackingSuppressedUntilRef.current) return;
+      syncActivePinToScroll();
+    });
+  }, [syncActivePinToScroll]);
+
+  useEffect(() => () => {
+    if (pinTrackingRafRef.current != null) {
+      cancelAnimationFrame(pinTrackingRafRef.current);
+      pinTrackingRafRef.current = null;
+    }
   }, []);
 
-  /** Переход к исходному сообщению по клику на плашку reply. */
-  const jumpToMessage = useCallback((messageId: string) => {
+  // Ручной скролл (колесо/тач/клавиши) снимает «паузу» трекинга сразу,
+  // не дожидаясь таймера прыжка: активный закреп снова следует за лентой.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const release = () => {
+      pinTrackingSuppressedUntilRef.current = 0;
+    };
+    el.addEventListener("wheel", release, { passive: true });
+    el.addEventListener("touchmove", release, { passive: true });
+    el.addEventListener("keydown", release);
+    return () => {
+      el.removeEventListener("wheel", release);
+      el.removeEventListener("touchmove", release);
+      el.removeEventListener("keydown", release);
+    };
+  }, [selectedChat?.id, historyReady]);
+
+  /** Мягкая подсветка строки; повторный клик перезапускает анимацию. */
+  const flashMessageHighlight = useCallback((messageId: string) => {
+    setHighlightedMessageId(null);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    requestAnimationFrame(() => {
+      setHighlightedMessageId(messageId);
+      highlightTimerRef.current = setTimeout(() => {
+        setHighlightedMessageId((current) => (current === messageId ? null : current));
+      }, HIGHLIGHT_MS);
+    });
+  }, []);
+
+  /**
+   * Умный переход к сообщению:
+   *  A) сообщение уже в DOM — smooth-scroll + full-width подсветка;
+   *  B) далеко в истории — подгружаем окно ±15 из БД, подменяем окно
+   *     рендера, ставим старт за ~3 пузыря и докручиваем к цели.
+   */
+  const jumpToMessage = useCallback(async (messageId: string) => {
     const container = scrollRef.current;
     if (!container || !messageId) return;
 
-    const target = Array.from(
-      container.querySelectorAll<HTMLElement>("[data-message-id]"),
-    ).find((el) => el.dataset.messageId === messageId);
+    // Пока летим к закрепу, scroll-трекинг не должен сбивать индекс,
+    // который выставил клик по плашке (иначе повторные клики зациклятся).
+    pinTrackingSuppressedUntilRef.current = Date.now() + PIN_TRACK_SUPPRESS_MS;
 
-    if (!target) {
+    const findByDomId = (id: string) => Array.from(
+      container.querySelectorAll<HTMLElement>("[data-message-id]"),
+    ).find((el) => el.dataset.messageId === id);
+
+    const targetInDom = findByDomId(messageId);
+    if (targetInDom) {
+      stickToBottomRef.current = false;
+      suppressAutoScrollRef.current = true;
+      window.setTimeout(() => {
+        suppressAutoScrollRef.current = false;
+      }, JUMP_SMOOTH_MS + 120);
+      targetInDom.scrollIntoView({ behavior: "smooth", block: "center" });
+      window.setTimeout(() => flashMessageHighlight(messageId), JUMP_SMOOTH_MS);
+      return;
+    }
+
+    const chatId = chatIdLiveRef.current;
+    const uid = userIdLiveRef.current;
+    if (!chatId || !uid) {
       toast.info("Сообщение не найдено в загруженной истории");
       return;
     }
 
-    target.scrollIntoView({ behavior: "smooth", block: "center" });
-    setHighlightedMessageId(messageId);
+    let pool = messagesLiveRef.current;
+    let targetIndex = pool.findIndex((m) => String(m.id) === String(messageId));
 
-    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = setTimeout(() => {
-      setHighlightedMessageId((current) => (current === messageId ? null : current));
-    }, 1800);
-  }, []);
+    // Сценарий Б: целевого сообщения нет в DOM. Тянем из БД и расшифровываем
+    // компактное окно ±15 — промежуточную историю целиком не грузим.
+    // Если сеть не ответила быстро, используем уже расшифрованную RAM-историю.
+    const canUseNetwork =
+      typeof navigator === "undefined" || navigator.onLine !== false;
+    if (canUseNetwork) {
+      try {
+        const chunk = await Promise.race([
+          loadMessageWindowRef.current(
+            chatId,
+            uid,
+            messageId,
+            JUMP_WINDOW_BEFORE,
+            JUMP_WINDOW_AFTER,
+          ),
+          new Promise<Message[] | null>((resolve) => {
+            window.setTimeout(() => resolve(null), JUMP_WINDOW_TIMEOUT_MS);
+          }),
+        ]);
+        if (chunk && chunk.length > 0) {
+          const merged = new Map<string, Message>();
+          for (const m of pool) merged.set(String(m.id), m);
+          for (const m of chunk) merged.set(String(m.id), m);
+          pool = Array.from(merged.values()).sort(
+            (a, b) => Date.parse(a.created_at || "") - Date.parse(b.created_at || ""),
+          );
+          setMessages((prev) => {
+            const next = new Map<string, Message>();
+            for (const m of prev) next.set(String(m.id), m);
+            for (const m of chunk) next.set(String(m.id), m);
+            return Array.from(next.values()).sort(
+              (a, b) => Date.parse(a.created_at || "") - Date.parse(b.created_at || ""),
+            );
+          });
+          targetIndex = pool.findIndex((m) => String(m.id) === String(messageId));
+        }
+      } catch (err) {
+        console.warn("[PIN-JUMP] window load failed:", err);
+      }
+    }
+
+    if (targetIndex < 0) {
+      toast.info("Сообщение не найдено в истории");
+      return;
+    }
+
+    // Направление определяем по текущему DOM до подмены окна.
+    const firstDomEl = container.querySelector<HTMLElement>("[data-message-id]");
+    const firstDomId = firstDomEl?.dataset.messageId ?? null;
+    const firstDomIndex = firstDomId
+      ? pool.findIndex((m) => String(m.id) === String(firstDomId))
+      : windowStartLiveRef.current;
+    const direction: "older" | "newer" =
+      targetIndex < (firstDomIndex >= 0 ? firstDomIndex : windowStartLiveRef.current)
+        ? "older"
+        : "newer";
+
+    const start = Math.max(0, targetIndex - JUMP_WINDOW_BEFORE);
+    const end = Math.min(pool.length - 1, targetIndex + JUMP_WINDOW_AFTER);
+
+    stickToBottomRef.current = false;
+    suppressAutoScrollRef.current = true;
+    window.setTimeout(() => {
+      suppressAutoScrollRef.current = false;
+    }, JUMP_SMOOTH_MS + 120);
+    pendingJumpRef.current = { targetId: messageId, direction };
+    setRenderWindow({ chatId, start, end });
+    setJumpNonce((n) => n + 1);
+  }, [flashMessageHighlight, setMessages]);
+
+  /** Докрутка после подмены окна: старт за 3 пузыря → smooth к цели. */
+  useLayoutEffect(() => {
+    if (jumpNonce === 0) return;
+    const pending = pendingJumpRef.current;
+    const container = scrollRef.current;
+    if (!pending || !container) return;
+    pendingJumpRef.current = null;
+
+    const rows = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-message-id]"),
+    );
+    const target = rows.find((el) => el.dataset.messageId === pending.targetId);
+    if (!target) return;
+
+    const targetIndex = rows.indexOf(target);
+    const anchorOffset = pending.direction === "older"
+      ? JUMP_ANCHOR_OFFSET
+      : -JUMP_ANCHOR_OFFSET;
+    const anchor = rows[Math.max(0, Math.min(rows.length - 1, targetIndex + anchorOffset))];
+
+    // Мгновенно встаём рядом с целью (имитация короткого перелёта)...
+    (anchor ?? target).scrollIntoView({ behavior: "auto", block: "center" });
+
+    // ...и сразу плавно докручиваем ровно к целевому сообщению.
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        window.setTimeout(
+          () => flashMessageHighlight(pending.targetId),
+          JUMP_SMOOTH_MS,
+        );
+      });
+    });
+  }, [jumpNonce, flashMessageHighlight]);
 
   useEffect(() => () => {
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
@@ -202,6 +500,115 @@ export function ChatArea({
     user?.id,
   );
   const groupKeyB64 = isGroupChat ? (selectedChat?.msg_key_0 ?? null) : null;
+
+  // ─── Закреплённые сообщения ───
+  const {
+    pins,
+    pinMessage,
+    unpinMessage,
+    refresh: refreshPins,
+  } = usePinnedMessages({
+    chatId: selectedChat?.id ?? null,
+    chats,
+    currentUserId: user?.id ?? null,
+    messages,
+  });
+
+  // Закрепы отсортированы «снизу вверх»: index 0 — самый нижний в ленте.
+  // Держим актуальный список для scroll-трекинга без ререндеров.
+  pinsLiveRef.current = pins;
+
+  // Индекс активного сегмента не должен вылетать за пределы списка.
+  useEffect(() => {
+    setActivePinIndex((index) => (pins.length === 0 ? 0 : index % pins.length));
+  }, [pins.length]);
+
+  // Набор закрепов загрузился/изменился (в т.ч. из realtime) — активный
+  // сегмент выставляем по текущей области ленты. При открытии чата
+  // пользователь внизу → показывается самый нижний закреп.
+  useEffect(() => {
+    if (pins.length === 0) return;
+    const raf = requestAnimationFrame(() => syncActivePinToScroll());
+    return () => cancelAnimationFrame(raf);
+  }, [pins, syncActivePinToScroll]);
+
+  // Realtime/локальные UPDATE сообщений приносят pinned_at в messages.
+  // Перечитываем список только когда реально изменился набор закрепов.
+  const pinnedSignature = useMemo(
+    () => messages
+      .filter((m) => Boolean(m.pinned_at))
+      .map((m) => `${m.id}:${m.pinned_at}`)
+      .sort()
+      .join("|"),
+    [messages],
+  );
+  const pinnedSignatureRef = useRef(pinnedSignature);
+  useEffect(() => {
+    if (pinnedSignatureRef.current === pinnedSignature) return;
+    pinnedSignatureRef.current = pinnedSignature;
+    void refreshPins();
+  }, [pinnedSignature, refreshPins]);
+
+  const handlePinToggle = useCallback(async (msg: Message) => {
+    if (!msg?.id || String(msg.id).startsWith("local_")) {
+      toast.info("Дождитесь отправки сообщения");
+      return;
+    }
+
+    const alreadyPinned = pins.find((p) => String(p.id) === String(msg.id));
+    if (alreadyPinned) {
+      const ok = await unpinMessage(alreadyPinned);
+      if (!ok) {
+        toast.error("Не удалось открепить сообщение");
+        return;
+      }
+      setMessages((prev) => prev.map((m) => (
+        String(m.id) === String(msg.id)
+          ? { ...m, pinned_at: null, pinned_by: null }
+          : m
+      )));
+      toast.success("Сообщение откреплено");
+      requestAnimationFrame(() => {
+        pinTrackingSuppressedUntilRef.current = 0;
+        syncActivePinToScroll();
+      });
+      return;
+    }
+
+    const ok = await pinMessage(msg);
+    if (!ok) {
+      toast.error("Не удалось закрепить сообщение");
+      return;
+    }
+    const pinnedAt = new Date().toISOString();
+    setMessages((prev) => prev.map((m) => (
+      String(m.id) === String(msg.id)
+        ? { ...m, pinned_at: pinnedAt, pinned_by: user?.id ?? null }
+        : m
+    )));
+    toast.success("Сообщение закреплено");
+    // Новый закреп уже в списке: пересчитываем активный после рендера.
+    requestAnimationFrame(() => {
+      pinTrackingSuppressedUntilRef.current = 0;
+      syncActivePinToScroll();
+    });
+  }, [pins, pinMessage, unpinMessage, setMessages, syncActivePinToScroll, user?.id]);
+
+  /** Клик по плашке: переход к текущему + циклический переход к следующему. */
+  const handlePinnedBarActivate = useCallback(() => {
+    if (pins.length === 0) return;
+    const index = ((activePinIndex % pins.length) + pins.length) % pins.length;
+    const pin = pins[index];
+    if (pin) void jumpToMessage(String(pin.id));
+    setActivePinIndex((current) => (current + 1) % pins.length);
+  }, [activePinIndex, jumpToMessage, pins]);
+
+  const handlePinnedSelect = useCallback((msg: Message) => {
+    setPinnedListOpen(false);
+    const index = pins.findIndex((p) => String(p.id) === String(msg.id));
+    if (index >= 0) setActivePinIndex(index);
+    void jumpToMessage(String(msg.id));
+  }, [jumpToMessage, pins]);
 
   // Профиль, открытый ПО КЛИКУ на аватарку/ник отправителя в чате
   // (любой участник группы, не только собеседник DM). null = дефолт
@@ -360,6 +767,16 @@ export function ChatArea({
       close: () => setIsMediaPickerOpen(false),
     });
   }, [isMediaPickerOpen]);
+
+  useEffect(() => {
+    if (!pinnedListOpen) return;
+    return registerNavLayer({
+      id: "chat-pinned-list",
+      priority: 95,
+      isOpen: () => true,
+      close: () => setPinnedListOpen(false),
+    });
+  }, [pinnedListOpen]);
 
 
   const drag = useFileDragDrop({
@@ -595,7 +1012,13 @@ export function ChatArea({
     historyWasReadyRef.current = false;
     stickToBottomRef.current = true;
     loadingOlderRef.current = false;
+    loadingNewerRef.current = false;
     pendingPrependRef.current = null;
+    pendingJumpRef.current = null;
+    suppressAutoScrollRef.current = false;
+    setRenderWindow(null);
+    setPinnedListOpen(false);
+    setActivePinIndex(0);
   }, [selectedChat?.id]);
 
   // Скелетон — только если чтение/расшифровка реально затянулись.
@@ -646,13 +1069,15 @@ export function ChatArea({
       return;
     }
 
+    if (suppressAutoScrollRef.current) return;
+
     // Своё только что отправленное (pending) сообщение всегда показываем:
     // даже если пользователь был выше, пузырь с часиками должен быть виден.
     const lastMsg = messages[messages.length - 1] as Message | undefined;
     if (stickToBottomRef.current || Boolean((lastMsg as any)?._pending)) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, visibleCount, selectedChat?.id, historyReady]);
+  }, [messages, visibleCount, renderWindow, selectedChat?.id, historyReady]);
 
   // Медиа/шрифты меняют высоту уже после монтирования: пока пользователь
   // у нижнего края — удерживаем ленту приклеенной к последнему сообщению.
@@ -680,6 +1105,22 @@ export function ChatArea({
         if (!entries.some((entry) => entry.isIntersecting)) return;
         const el = scrollRef.current;
         if (!el || loadingOlderRef.current) return;
+
+        const windowState = renderWindowRef.current;
+        if (windowState && windowState.chatId === selectedChat.id) {
+          // Окно уже упирается в начало истории — новых строк не будет,
+          // иначе observer зациклился бы на пересоздании окна.
+          const nextStart = Math.max(0, windowState.start - HISTORY_CHUNK);
+          if (nextStart === windowState.start) {
+            loadingOlderRef.current = false;
+            return;
+          }
+          loadingOlderRef.current = true;
+          pendingPrependRef.current = el.scrollHeight - el.scrollTop;
+          setRenderWindow({ ...windowState, start: nextStart });
+          return;
+        }
+
         loadingOlderRef.current = true;
         pendingPrependRef.current = el.scrollHeight - el.scrollTop;
         setVisibleCount((count) =>
@@ -690,9 +1131,75 @@ export function ChatArea({
     );
     io.observe(anchor);
     return () => io.disconnect();
-    // visibleCount: пересоздаём observer после каждого чанка, чтобы
-    // догрузить ещё, если якорь всё ещё в зоне видимости.
-  }, [selectedChat?.id, historyReady, hasOlderMessages, messages.length, visibleCount]);
+    // visibleCount/renderWindow: пересоздаём observer после каждого чанка,
+    // чтобы догрузить ещё, если якорь всё ещё в зоне видимости.
+  }, [
+    selectedChat?.id,
+    historyReady,
+    hasOlderMessages,
+    messages.length,
+    visibleCount,
+    renderWindow,
+  ]);
+
+  // ─── Подгрузка ВНИЗ после прыжка в середину истории ───
+  // Окно остаётся ограниченным, поэтому к концу чата идём короткими
+  // чанками из уже загруженного массива. Новые сообщения внизу видны.
+  useEffect(() => {
+    if (!selectedChat || !historyReady || !hasNewerMessages || !renderWindow) return;
+    const anchor = bottomAnchorRef.current;
+    const root = scrollRef.current;
+    if (!anchor || !root || typeof IntersectionObserver === "undefined") return;
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        if (loadingNewerRef.current) return;
+
+        const windowState = renderWindowRef.current;
+        if (!windowState || windowState.chatId !== selectedChat.id) return;
+
+        const nextEnd = Math.min(messages.length - 1, windowState.end + HISTORY_CHUNK);
+        if (nextEnd === windowState.end) {
+          loadingNewerRef.current = false;
+          return;
+        }
+
+        loadingNewerRef.current = true;
+        // Догрузка вниз не должна «прыгать» в конец нового чанка:
+        // пользователь продолжает скроллить сам, шаг за шагом.
+        suppressAutoScrollRef.current = true;
+        window.setTimeout(() => {
+          suppressAutoScrollRef.current = false;
+        }, 120);
+        setRenderWindow({ ...windowState, end: nextEnd });
+      },
+      { root, rootMargin: "0px 0px 300px 0px", threshold: 0 },
+    );
+    io.observe(anchor);
+    return () => io.disconnect();
+  }, [
+    selectedChat?.id,
+    historyReady,
+    hasNewerMessages,
+    messages.length,
+    renderWindow,
+  ]);
+
+  useEffect(() => {
+    loadingNewerRef.current = false;
+  }, [renderWindow?.end, selectedChat?.id]);
+
+  // Если пользователь у нижнего края и пришло новое сообщение — продлеваем
+  // окно до конца, чтобы лента не «замирала» в середине истории.
+  useEffect(() => {
+    if (!renderWindowRef.current || !stickToBottomRef.current) return;
+    setRenderWindow((prev) => {
+      if (!prev) return prev;
+      const end = messages.length - 1;
+      return prev.end < end ? { ...prev, end } : prev;
+    });
+  }, [messages.length]);
 
   useEffect(() => {
     if (!selectedChat) return;
@@ -749,6 +1256,20 @@ export function ChatArea({
           onOpenBgPicker={openBgPicker}
           onClearChat={clearChat}
         />
+
+        <AnimatePresence initial={false}>
+          {selectedChat && pins.length > 0 && (
+            <PinnedMessagesBar
+              key="pinned-bar"
+              pins={pins}
+              activeIndex={activePinIndex}
+              accentColor={accentColor}
+              onActivate={handlePinnedBarActivate}
+              onOpenList={() => setPinnedListOpen(true)}
+              resolveSenderName={isGroupChat ? groupSenderName : undefined}
+            />
+          )}
+        </AnimatePresence>
 
         <div
           key={selectedChat?.id ?? "empty"}
@@ -833,8 +1354,19 @@ export function ChatArea({
                     // Группа: ник/ава отправителя слева (свои — справа без авы, isMe).
                     const gProfile = isGroupChat && !isMe ? groupSenders.get(msg.sender_id) : null;
 
+                    const isHighlighted = highlightedMessageId === String(currentId);
+
                     return (
-                      <div key={safeKey} className="chat-message-row">
+                      <div
+                        key={safeKey}
+                        className={cn(
+                          "chat-message-row transition-colors",
+                          // Подсветка тянется до краёв контейнера ленты,
+                          // а padding сохраняет позицию пузырей.
+                          isHighlighted && "chat-message-highlight -mx-3 px-3 md:-mx-12 md:px-12",
+                        )}
+                        style={{ "--chat-highlight": accentColor } as React.CSSProperties}
+                      >
                         <MessageBubble
                           msg={msg}
                           isMe={isMe}
@@ -863,6 +1395,16 @@ export function ChatArea({
                       </div>
                     );
                   })}
+                  {hasNewerMessages && (
+                    <div
+                      ref={bottomAnchorRef}
+                      className="flex items-center justify-center gap-2 py-2 text-[11px] text-muted-foreground/70"
+                      aria-hidden="true"
+                    >
+                      <Loader className="w-3 h-3 animate-spin opacity-60" />
+                      Ниже — более новые сообщения
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -1066,6 +1608,18 @@ export function ChatArea({
         />
       )}
 
+      {selectedChat && (
+        <PinnedMessagesModal
+          open={pinnedListOpen}
+          pins={pins}
+          accentColor={accentColor}
+          onClose={() => setPinnedListOpen(false)}
+          onSelect={handlePinnedSelect}
+          onUnpin={(msg) => { void handlePinToggle(msg); }}
+          resolveSenderName={isGroupChat ? groupSenderName : undefined}
+        />
+      )}
+
       <MessageContextMenu
         target={contextMenu}
         onClose={() => setContextMenu(null)}
@@ -1074,7 +1628,7 @@ export function ChatArea({
           navigator.clipboard.writeText(msg.content || "");
           toast.success("Скопировано");
         }}
-        onPin={(msg) => toast.info("Закрепление сообщений скоро")}
+        onPin={(msg) => { void handlePinToggle(msg as Message); }}
         onEdit={(msg) => {
           setEditingMessageSafe(msg);
           setNewMessage(msg.content);

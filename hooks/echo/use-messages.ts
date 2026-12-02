@@ -25,6 +25,7 @@ import {
   replyTargetFromMessage,
   type ReplyTarget,
 } from "./reply-targets";
+import { decodeMessageRows } from "./message-decode";
 
 /** Сетевой запрос истории чата не должен висеть: жёсткий abort-таймаут. */
 const MESSAGES_NET_TIMEOUT_MS = 8000;
@@ -83,6 +84,18 @@ interface UseMessagesReturn {
   newMessage: string;
   setNewMessage: React.Dispatch<React.SetStateAction<string>>;
   fetchMessages: (chatId: string, currentUserId: string) => Promise<void>;
+  /**
+   * Точечная загрузка/расшифровка окна вокруг сообщения (по умолчанию
+   * 15 до + 15 после). Нужна для перехода к закрепу, которого ещё нет
+   * в текущем окне ленты: всю промежуточную историю не тягаем.
+   */
+  loadMessageWindow: (
+    chatId: string,
+    currentUserId: string,
+    targetMessageId: string,
+    before?: number,
+    after?: number,
+  ) => Promise<Message[]>;
   handleSendMessage: (
     selectedChat: Chat,
     user: UserProfile,
@@ -398,6 +411,117 @@ export function useMessages(
       }
     });
   }, [decryptMessage, withPendingForChat, chats]);
+
+  /**
+   * Загружает и расшифровывает компактное окно вокруг целевого сообщения.
+   * Используется навигацией к закрепу, который находится далеко в истории:
+   * не тянем всю промежуточную ленту, а получаем ±N сообщений из БД.
+   */
+  const loadMessageWindow = useCallback(async (
+    chatId: string,
+    currentUserId: string,
+    targetMessageId: string,
+    before = 15,
+    after = 15,
+  ): Promise<Message[]> => {
+    const isGroupChat = chats.some((c) => c.id === chatId && c.type === 'group');
+    const applyChatFilter = (query: any) => (
+      isGroupChat
+        ? query.eq("receiver_id", chatId)
+        : query.or(
+          `and(sender_id.eq.${currentUserId},receiver_id.eq.${chatId}),and(sender_id.eq.${chatId},receiver_id.eq.${currentUserId})`,
+        )
+    );
+
+    const { data: targetRows, error: targetError } = await applyChatFilter(
+      supabase.from("messages").select("*"),
+    ).eq("id", targetMessageId).limit(1);
+    if (targetError) throw targetError;
+    const target = targetRows?.[0];
+    if (!target) return [];
+
+    const beforeLimit = Math.max(0, Math.floor(before));
+    const afterLimit = Math.max(0, Math.floor(after));
+    const [beforeResult, afterResult] = await Promise.all([
+      beforeLimit > 0
+        ? applyChatFilter(supabase.from("messages").select("*"))
+          .lt("created_at", target.created_at)
+          .order("created_at", { ascending: false })
+          .limit(beforeLimit)
+        : Promise.resolve({ data: [], error: null } as any),
+      afterLimit > 0
+        ? applyChatFilter(supabase.from("messages").select("*"))
+          .gt("created_at", target.created_at)
+          .order("created_at", { ascending: true })
+          .limit(afterLimit)
+        : Promise.resolve({ data: [], error: null } as any),
+    ]);
+    if (beforeResult?.error) throw beforeResult.error;
+    if (afterResult?.error) throw afterResult.error;
+
+    // before пришёл в обратном порядке (DESC) — разворачиваем к хронологии.
+    const rows = [
+      ...((beforeResult?.data || []).slice().reverse()),
+      target,
+      ...(afterResult?.data || []),
+    ];
+    const uniqueRows: any[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const id = String((row as any)?.id ?? "");
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniqueRows.push(row);
+    }
+
+    const decoded = await decodeMessageRows(uniqueRows, {
+      currentUserId,
+      chatId,
+      isGroupChat,
+      decryptMessage,
+    });
+
+    // Плашки ответов внутри окна: родитель может быть вне выборки —
+    // дозапрашиваем только недостающие id, как в fetchMessages.
+    const replyIds = [...new Set(
+      decoded.map((m) => m.reply_to_id).filter(Boolean),
+    )] as string[];
+    if (replyIds.length > 0) {
+      const localById = new Map(decoded.map((m) => [String(m.id), m]));
+      const missingReplyIds = replyIds.filter((id) => !localById.has(String(id)));
+      let replyMap = new Map<string, ReplyTarget>();
+      let loadedFromServer = missingReplyIds.length === 0;
+      if (missingReplyIds.length > 0) {
+        try {
+          replyMap = await fetchReplyTargets(
+            missingReplyIds,
+            currentUserId,
+            decryptMessage,
+            chats,
+          );
+          loadedFromServer = true;
+        } catch (e) {
+          console.warn("[PIN-JUMP] reply-join failed:", e);
+        }
+      }
+      for (const m of decoded as any[]) {
+        if (!m.reply_to_id) continue;
+        const localParent = localById.get(String(m.reply_to_id));
+        if (localParent) {
+          m.reply_to = replyTargetFromMessage(localParent);
+          continue;
+        }
+        const fetched = replyMap.get(m.reply_to_id);
+        if (fetched) {
+          m.reply_to = fetched;
+        } else if (loadedFromServer) {
+          m.reply_to = makeDeletedReplyTarget(m.reply_to_id);
+        }
+      }
+    }
+
+    return sortByCreatedAt(decoded);
+  }, [chats, decryptMessage]);
 
   const handleEditMessage = useCallback(
     async (selectedChat: Chat, text: string) => {
@@ -732,6 +856,7 @@ export function useMessages(
     newMessage,
     setNewMessage,
     fetchMessages,
+    loadMessageWindow,
     handleSendMessage,
     handleEditMessage,
     handleSendVoice,
