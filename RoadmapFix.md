@@ -1,191 +1,5 @@
 # 🗺️ ECHO MESSENGER: MIGRATION ROADMAP
 
-## ФАЗА 0: ЭКСТРЕННАЯ ЛИКВИДАЦИЯ УТЕЧЕК КЛЮЧЕЙ
-**Цель:** Приватный ключ НИКОГДА не покидает память Rust-процесса.
-**Срок:** 3–5 дней
-**Риск:** Высокий (ломается вся существующая крипто-логика на фронте)
-
-### Шаги:
-
-1.  **Удалить команды-утечки из `lib.rs`:**
-    - `vault_save_private_key`
-    - `vault_load_private_key`
-    - `crypto::generate_keys_from_mnemonic` (в текущем виде)
-
-2.  **Переписать `crypto.rs`:**
-    - Создать `KeyStore` struct, который хранит приватный ключ в `Zeroizing<[u8; 32]>` внутри Rust.
-    - Реализовать правильное вычисление публичного ключа через `x25519-dalek` (с clamping по RFC 7748). Устранить расхождение с tweetnacl-js.
-    - Новые команды:
-        - `crypto_derive_keys(mnemonic) → { public_key }` (приватный остаётся в KeyStore)
-        - `crypto_encrypt(recipient_pubkey, plaintext) → { ciphertext, nonce }`
-        - `crypto_decrypt(sender_pubkey, ciphertext, nonce) → plaintext`
-        - `crypto_sign(message) → signature`
-        - `crypto_verify(sender_pubkey, message, signature) → bool`
-    - **НИ ОДНА команда не возвращает приватный ключ или seed.**
-
-3.  **Переписать `vault.rs`:**
-    - Убрать `vault_save/load_private_key`.
-    - Vault теперь шифрует/расшифровывает **только данные БД** (токены, настройки).
-    - Ключ Vault деривируется из user credentials (пароль или seed hash), а не device-only. Добавить `vault_derive_key(user_secret)`.
-    - При logout: `zeroize()` ключа в памяти + удаление файла `.echo_key.bin`.
-
-4.  **Полная переделка `use-e2ee.ts`:**
-    - Удалить `privateKeyRef`, `nacl.box`, `decodeBase64(privateKey)`.
-    - Удалить `tweetnacl` и `tweetnacl-util` из `package.json`.
-    - Хук становится тонким proxy:
-        ```
-        encryptMessage(text, recipientId) → invoke('crypto_encrypt', { ... })
-        decryptMessage(ciphertext, nonce, senderId) → invoke('crypto_decrypt', { ... })
-        ```
-    - Фронтенд работает ТОЛЬКО с публичными ключами и шифротекстом.
-
-5.  **Обновить `storage.rs`:**
-    - Убрать двойное шифрование seed.
-    - Таблица `accounts`: убрать колонку `encrypted_seed`. Seed больше не хранится в БД вообще. Он деривируется из mnemonic при каждом запуске или хранится только в KeyStore в памяти.
-    - Если нужно восстановление по seed — mnemonic шифруется Vault-ключом (один слой), но **никогда не передаётся на фронтенд**.
-
-### Критерии завершения Фазы 0:
-- [ ] `grep -r "private_key" src-tauri/src/` не находит ни одного возврата приватного ключа в IPC-командах
-- [ ] `grep -r "tweetnacl" app/ hooks/ lib/` возвращает пустой результат
-- [ ] `grep -r "privateKeyRef" hooks/` возвращает пустой результат
-- [ ] Unit-тесты в Rust: derive → encrypt → decrypt roundtrip проходит корректно
-- [ ] Ручный тест: авторизация → отправка сообщения → получение → расшифровка работают через новый IPC
-- [ ] DevTools → Memory → поиск по приватному ключу возвращает 0 результатов
-
----
-
-## ФАЗА 1: SQLCIPHER + ВЕРСИОНИРОВАННЫЕ МИГРАЦИИ
-**Цель:** Весь файл БД зашифрован. Метаданные не видны. Миграции надёжны.
-**Срок:** 2–3 дня
-**Зависимость:** Фаза 0 (Vault должен быть исправлен первым)
-**Риск:** Средний (миграция данных, возможная потеря при ошибке)
-
-### Шаги:
-
-1.  **Заменить `rusqlite` на `rusqlite` с feature `bundled-sqlcipher`:**
-    - В `Cargo.toml`: `rusqlite = { version = "...", features = ["bundled-sqlcipher"] }`
-    - В `storage.rs`: `Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | ...)` + `PRAGMA key = '...'`
-    - Ключ БД деривируется из Vault-ключа (не хранится отдельно).
-
-2.  **Внедрить `refinery` для миграций:**
-    - Создать `src-tauri/migrations/V001__initial_schema.sql`, `V002__add_messages_index.sql`, etc.
-    - Удалить runtime ALTER TABLE логику из `StorageManager::new()`.
-    - Миграции запускаются один раз при старте, до инициализации Vault.
-    - Версия схемы хранится в таблице `refinery_schema_history`.
-
-3.  **Разделить чувствительные и публичные данные:**
-    - Таблица `auth_progress` → разделить на `secure_store` (ключи, токены, зашифровано) и `app_settings` (темы, обои, открытый текст внутри зашифрованной БД).
-    - Убрать использование `auth_progress` как универсального key-value.
-
-4.  **Заменить `Mutex<Connection>` на connection pool:**
-    - Внедрить `deadpool-sqlite` или `r2d2_sqlite`.
-    - Pool size: 3–4 соединения (чтение/запись/фоновая синхронизация).
-
-5.  **Миграция существующих данных:**
-    - Написать one-time скрипт: открыть старую SQLite → прочитать все данные через старый Vault → создать новую SQLCipher БД → записать данные через новый Vault.
-    - После успешной миграции: удалить старый `echo.db`.
-    - Обработать ошибку миграции: не удалять старую БД, показать пользователю экран восстановления.
-
-### Критерии завершения Фазы 1:
-- [ ] `sqlite3 echo.db .dump` требует пароль и не показывает метаданные
-- [ ] `refinery migrate` выполняется без ошибок на чистой установке
-- [ ] `refinery migrate` идемпотентен (повторный запуск не ломает схему)
-- [ ] Connection pool работает без deadlock при параллельных запросах
-- [ ] Все существующие данные мигрированы и читаются корректно
-
----
-
-## ФАЗА 2: АБСТРАКЦИИ НАД ТРАНСПОРТОМ / PUSH / AUTH
-**Цель:** Supabase/FCM становятся подключаемыми адаптерами, а не хардкодом. Подготовка к mesh.
-**Срок:** 4–6 дней
-**Зависимость:** Фаза 1
-**Риск:** Средний (рефакторинг интерфейсов, регрессия онлайн-функционала)
-
-### Шаги:
-
-1.  **Вынести конфигурацию из кода:**
-    - Создать `config.toml` / `config.json` в `app_data_dir`.
-    - Supabase URL/key, FCM project ID — загружаются из конфига при старте.
-    - Удалить hardcoded значения из `lib.rs`.
-    - Конфиг опционален: если отсутствует → offline-only режим.
-
-2.  **Создать trait'ы в Rust:**
-    ```
-    trait AuthProvider: authenticate(), refresh_token(), logout()
-    trait MessageTransport: send(), receive(), subscribe()
-    trait PushTransport: register_device(), wake_up(), poll()
-    trait KeyExchange: initiate_pairing(), complete_pairing()
-    ```
-    - Каждая trait имеет async методы.
-    - Реализации: `SupabaseAuth`, `FcmPush`, `LocalPollingPush`, `SupabaseRealtimeTransport`.
-    - Будущие реализации: `MeshTransport`, `LoRaTransport`, `DataMuleTransport`.
-
-3.  **Рефакторинг `notification.rs`:**
-    - `NotificationManager` принимает `Box<dyn PushTransport>` вместо Supabase credentials.
-    - FCM-реализация инкапсулирована в `FcmPushTransport`.
-    - Добавлена `LocalPollingPushTransport` (foreground service stub).
-
-4.  **Рефакторинг `qr_auth.rs`:**
-    - `KeyExchange` trait с двумя реализациями: `SupabaseKeyExchange` (текущая) и `LocalSocketKeyExchange` (заглушка для будущего).
-    - QR-код содержит только публичный ключ + metadata, не credentials.
-
-5.  **Рефакторинг `lib.rs`:**
-    - Dependency injection через builder pattern.
-    - Выбор реализации транспорта зависит от конфига и доступности сети.
-    - Регистрация команд через модульные плагины (`crypto_plugin`, `storage_plugin`, `transport_plugin`).
-
-### Критерии завершения Фазы 2:
-- [ ] Приложение запускается без Supabase credentials (offline-only mode)
-- [ ] `grep -r "supabase" src-tauri/src/` находит только адаптер, не бизнес-логику
-- [ ] `grep -r "hardcoded\|AZAFBfQ2" src-tauri/` возвращает пустой результат
-- [ ] Можно добавить новую реализацию `PushTransport` без изменения `NotificationManager`
-- [ ] Онлайн-функционал (auth, realtime, push) работает как раньше через адаптеры
-
----
-
-## ФАЗА 3: ДЕКОМПОЗИЦИЯ ФРОНТЕНД-МОНОЛИТА
-**Цель:** `page.tsx` перестаёт быть god-component. Код тестируем и поддерживаем.
-**Срок:** 5–7 дней
-**Зависимость:** Фаза 0 (новый crypto API), Фаза 2 (новые хуки)
-**Риск:** Низкий (чисто фронтенд, не ломает бэкенд)
-
-### Шаги:
-
-1.  **Выделить страницы/экраны:**
-    - `ChatListView` — список чатов
-    - `ChatView` — переписка
-    - `UserProfileView` — просмотр профиля
-    - `SettingsView` — настройки
-    - `AuthView` — авторизация (уже частично есть)
-
-2.  **Выделить state management:**
-    - Zustand / Jotai store для чатов, сообщений, контактов.
-    - Убрать useState/useEffect из page.tsx.
-    - Store подписывается на Tauri events, а не поллит Supabase напрямую.
-
-3.  **Разбить хуки по ответственности:**
-    - `use-e2ee.ts` → уже переписан в Фазе 0
-    - `use-messages.ts` → разделить на `use-send-message`, `use-receive-message`, `use-message-store`
-    - `use-realtime.ts` → заменить на `use-transport-subscription` (абстракция из Фазы 2)
-    - `use-profiles.ts` → разделить на `use-my-profile`, `use-contact-profile`
-
-4.  **Компонентная декомпозиция:**
-    - `message-bubble.tsx`, `chat-sidebar.tsx`, `profile-edit-panel.tsx` — уже существуют, но зависят от page.tsx state.
-    - Перевести на props + store subscriptions.
-    - Вынести бизнес-логику из компонентов в hooks/stores.
-
-5.  **Типизация:**
-    - Генерация TS-типов из Rust через `specta` или `ts-rs`.
-    - Удалить ручные типы в `hooks/echo/types.ts`.
-    - Строгая типизация всех IPC-вызовов.
-
-### Критерии завершения Фазы 3:
-- [ ] `page.tsx` < 200 строк (только роутинг и layout)
-- [ ] Каждый компонент/hook < 300 строк
-- [ ] Нет прямых вызовов `supabase` в компонентах (только через stores/adapters)
-- [ ] TS-типы генерируются автоматически из Rust
-- [ ] ESLint/TSC проходят без ошибок
-
 ---
 
 ## ФАЗА 4: ИНТЕГРАЦИЯ P2P-ТРАНСПОРТА (MESH PREP)
@@ -204,6 +18,611 @@
 - Foreground Service (Android) / Background Fetch (iOS)
 - Data Mule protocol
 - Ionospheric HF link (долгосрочно)
+
+---
+
+## ФАЗА 5: ПУБЛИЧНЫЕ КАНАЛЫ (BROADCAST CHANNELS, 100M+)
+**Цель:** Публичные каналы с публикацией без перебора подписчиков, историей по keyset, непрочитанным как разница курсоров и полной изоляцией от E2E-криптографии.
+**Срок:** 3–4 недели
+**Зависимость:** Фаза 3 (декомпозиция фронтенда), стабильная схема `messages`
+**Риск:** Высокий (новая инфраструктура: Rust-сервис, Redis, WebSocket; публичный контент)
+
+> ⚠️ **`messages` не трогаем.** Каналы живут в отдельных таблицах. Любой общий хук, встретивший тип `channel`, делает ранний выход и не вызывает encrypt/decrypt.
+
+### Архитектурные решения и ограничения безопасности
+
+1.  **Полная изоляция от E2E-пайплайна:**
+    - `messages` остаётся таблицей DM/групп; посты каналов в неё не пишутся.
+    - У постов каналов **нет поля `nonce`**: контент и медиа публичны по определению.
+    - В `hooks/echo/use-messages.ts`, `hooks/echo/use-realtime.ts`, `hooks/echo/use-chat-list.ts`, `hooks/echo/message-decode.ts` — ранний выход по `kind === 'channel_post'` до любой криптографии.
+    - `hooks/echo/use-e2ee.ts` не знает о каналах; `components/echo/app/secure-image.tsx` расшифровывает только при наличии `nonce`.
+
+2.  **Pull-модель (Fan-out on Read):**
+    - Публикация не перебирает подписчиков: `UPDATE channels.last_post_seq` + `INSERT channel_posts` + `INSERT channel_outbox` в одной транзакции.
+    - Онлайн-доставка — **один** publish в Redis `channel:{id}`; WebSocket рассылает только хинт `{"channel_id","seq_id"}`.
+    - Непрочитанное = `last_post_seq - last_read_seq`; таблицы `(post_id, user_id)` не существует.
+    - История — строго keyset: `WHERE channel_id = $1 AND seq_id < $2 ORDER BY seq_id DESC LIMIT $3`. `OFFSET` запрещён.
+    - Пропуски WebSocket добираются через `seq_id > last_seq` (gap-fill).
+
+3.  **Безопасный рендеринг:**
+    - Для каналов **запрещён `dangerouslySetInnerHTML`**. Только plain text или санитизированный Markdown (`react-markdown` + `rehype-sanitize`), ссылки с `rel="noopener noreferrer nofollow"`.
+    - Публичный контент не должен исполнять HTML/JS: XSS-тест обязателен.
+
+4.  **Forward из канала в E2E-чат — только на клиенте:**
+    - Открытый пост заново шифруется ключом целевого чата (DM — X25519/SalsaBox через Rust; группа — AES-GCM с `msg_key_0`).
+    - Медиа пересылки скачивается из публичного bucket'а, шифруется заново и загружается в приватный bucket с новым `nonce`.
+    - В `messages` попадает обычная E2E-строка; исходный пост канала не меняется.
+
+5.  **Счётчики без горячих строк:**
+    - `views_count`, `forwards_count`, `reactions_count`, `subscribers_count` инкрементятся в Redis (`HINCRBY`/`INCR`).
+    - Батч-сброс в Postgres раз в 30–60 секунд, без `UPDATE` на каждое событие.
+
+6.  **Новая инфраструктура:**
+    - Отдельный сервис `services/channel-service` (Axum + SQLx + Redis), Tauri-команды для этого не используются.
+    - Supabase JWT проверяется через JWKS; запись — только через сервис/RPC.
+    - Feature flag `CHANNELS_V2_ENABLED`; rollback — выключение флага, `messages` не затронут.
+
+---
+
+### Финальная схема БД (`supabase/migrations/0023_channels_scale.sql`)
+
+> Сначала — интроспекция реальной `public.channels`: её DDL в репозитории отсутствует. Миграция **аддитивная**, существующие политики не удаляются вслепую.
+
+```sql
+-- ════════════════════════════════════════════════════════════════════
+-- 0023_channels_scale.sql
+-- Публичные каналы. messages и E2E-пайплайн не затрагиваются.
+-- ════════════════════════════════════════════════════════════════════
+
+-- 1. Аддитивное расширение существующей public.channels
+alter table public.channels
+  add column if not exists description   text,
+  add column if not exists avatar_path   text,
+  add column if not exists avatar_mime   text,
+  add column if not exists is_public     boolean not null default true,
+  add column if not exists allow_in_feed boolean not null default false,
+  add column if not exists last_post_seq bigint  not null default 0,
+  add column if not exists posts_count   bigint  not null default 0,
+  add column if not exists updated_at    timestamptz not null default now();
+
+create unique index if not exists channels_username_lower_key
+  on public.channels (lower(username));
+
+-- 2. Посты: seq_id монотонен внутри канала
+create table if not exists public.channel_posts (
+  channel_id      uuid   not null references public.channels(id) on delete cascade,
+  seq_id          bigint not null check (seq_id > 0),
+  id              uuid   not null default gen_random_uuid(),
+  author_id       uuid   references auth.users(id) on delete set null,
+  content         text   not null default '',
+  content_format  text   not null default 'plain'
+                    check (content_format in ('plain','markdown')),
+  media           jsonb,           -- [{bucket,path,mime,width,height,duration}]
+  link_preview    jsonb,
+  in_feed         boolean not null default false,  -- денормализация channels.allow_in_feed
+  is_edited       boolean not null default false,
+  edited_at       timestamptz,
+  deleted_at      timestamptz,
+  views_count     bigint not null default 0,
+  forwards_count  bigint not null default 0,
+  reactions_count bigint not null default 0,
+  comments_count  bigint not null default 0,
+  created_at      timestamptz not null default now(),
+  primary key (channel_id, seq_id),
+  unique (id)
+);
+
+-- История канала: единственный индекс для keyset-пагинации
+create index if not exists channel_posts_history_idx
+  on public.channel_posts (channel_id, seq_id desc)
+  where deleted_at is null;
+
+-- Лента рекомендаций: in_feed денормализован, чтобы partial index не ссылался на channels
+create index if not exists channel_posts_feed_idx
+  on public.channel_posts (created_at desc, id)
+  where in_feed and deleted_at is null;
+
+create index if not exists channel_posts_author_idx
+  on public.channel_posts (author_id, created_at desc);
+
+-- 3. Подписки: hash-партиционирование по user_id (основной доступ — «мои каналы»)
+create table if not exists public.channel_subscriptions (
+  user_id       uuid   not null references auth.users(id) on delete cascade,
+  channel_id    uuid   not null references public.channels(id) on delete cascade,
+  last_read_seq bigint not null default 0,
+  muted         boolean not null default false,
+  subscribed_at timestamptz not null default now(),
+  primary key (user_id, channel_id)
+) partition by hash (user_id);
+
+do $$
+begin
+  for i in 0..15 loop
+    execute format(
+      'create table if not exists public.channel_subscriptions_p%s
+         partition of public.channel_subscriptions
+         for values with (modulus 16, remainder %s)',
+      i, i
+    );
+  end loop;
+end $$;
+
+-- Для админских/аналитических запросов по каналу; в публикации НЕ используется
+create index if not exists channel_subscriptions_channel_idx
+  on public.channel_subscriptions (channel_id);
+
+-- 4. Админы канала
+create table if not exists public.channel_admins (
+  channel_id uuid not null references public.channels(id) on delete cascade,
+  user_id    uuid not null references auth.users(id) on delete cascade,
+  role       text not null default 'editor'
+               check (role in ('owner','admin','editor')),
+  created_at timestamptz not null default now(),
+  primary key (channel_id, user_id)
+);
+
+-- 5. Транзакционный outbox для realtime
+create table if not exists public.channel_outbox (
+  id           bigint generated always as identity primary key,
+  channel_id   uuid   not null,
+  seq_id       bigint not null,
+  payload      jsonb  not null,
+  created_at   timestamptz not null default now(),
+  published_at timestamptz,
+  attempts     integer not null default 0,
+  last_error   text
+);
+
+create index if not exists channel_outbox_pending_idx
+  on public.channel_outbox (id)
+  where published_at is null;
+
+-- 6. Лог взаимодействий для рекомендаций: range-партиционирование по месяцам
+create table if not exists public.channel_post_events (
+  id         bigint generated always as identity,
+  post_id    uuid   not null,
+  channel_id uuid   not null,
+  seq_id     bigint not null,
+  user_id    uuid,
+  event_type text   not null
+               check (event_type in ('view','reaction','forward','share','click')),
+  metadata   jsonb,
+  created_at timestamptz not null default now(),
+  primary key (id, created_at)
+) partition by range (created_at);
+
+-- Пример партиции; дальше — pg_partman или cron-задача
+create table if not exists public.channel_post_events_2026_12
+  partition of public.channel_post_events
+  for values from ('2026-12-01') to ('2027-01-01');
+```
+
+#### RLS и права
+
+```sql
+alter table public.channels             enable row level security;
+alter table public.channel_posts        enable row level security;
+alter table public.channel_subscriptions enable row level security;
+alter table public.channel_admins       enable row level security;
+
+-- Публичное чтение только публичных каналов
+create policy channels_public_read on public.channels
+  for select using (is_public);
+
+create policy channel_posts_public_read on public.channel_posts
+  for select using (
+    deleted_at is null
+    and exists (
+      select 1 from public.channels c
+      where c.id = channel_id and c.is_public
+    )
+  );
+
+-- Свои подписки и свои админские записи
+create policy channel_subscriptions_self_read on public.channel_subscriptions
+  for select using (user_id = (select auth.uid()));
+
+create policy channel_admins_self_read on public.channel_admins
+  for select using (user_id = (select auth.uid()));
+
+-- Запись — только через SECURITY DEFINER RPC / service_role.
+-- Перед применением проверить, не пишет ли клиент в channels напрямую.
+revoke insert, update, delete on public.channels              from anon, authenticated;
+revoke insert, update, delete on public.channel_posts         from anon, authenticated;
+revoke insert, update, delete on public.channel_subscriptions from anon, authenticated;
+revoke insert, update, delete on public.channel_admins        from anon, authenticated;
+```
+
+#### Атомарная публикация `channel_publish`
+
+```sql
+create or replace function public.channel_publish(
+  p_channel uuid,
+  p_actor   uuid,
+  p_content text,
+  p_media   jsonb default null,
+  p_format  text  default 'plain'
+) returns public.channel_posts
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_seq  bigint;
+  v_feed boolean;
+  v_post public.channel_posts;
+begin
+  if p_actor is null then
+    raise exception 'unauthenticated';
+  end if;
+
+  if not exists (
+    select 1 from public.channel_admins
+    where channel_id = p_channel and user_id = p_actor
+  ) then
+    raise exception 'not_channel_admin';
+  end if;
+
+  update public.channels
+     set last_post_seq = last_post_seq + 1,
+         posts_count   = posts_count + 1,
+         updated_at    = now()
+   where id = p_channel and is_public
+   returning last_post_seq, allow_in_feed into v_seq, v_feed;
+
+  if v_seq is null then
+    raise exception 'channel_not_found';
+  end if;
+
+  insert into public.channel_posts (
+    channel_id, seq_id, author_id, content, content_format, media, in_feed
+  ) values (
+    p_channel, v_seq, p_actor, p_content, p_format, p_media, v_feed
+  ) returning * into v_post;
+
+  -- Хинт, а не полный пост: клиент сам добирает контент по HTTP
+  insert into public.channel_outbox (channel_id, seq_id, payload)
+  values (
+    p_channel,
+    v_seq,
+    jsonb_build_object('channel_id', p_channel, 'seq_id', v_seq)
+  );
+
+  return v_post;
+end;
+$$;
+
+revoke all on function public.channel_publish(uuid, uuid, text, jsonb, text)
+  from public, anon, authenticated;
+grant execute on function public.channel_publish(uuid, uuid, text, jsonb, text)
+  to service_role;
+```
+
+#### Отметка прочтения
+
+```sql
+create or replace function public.channel_mark_read(
+  p_channel uuid,
+  p_user    uuid,
+  p_seq     bigint
+) returns bigint
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_last bigint;
+begin
+  update public.channel_subscriptions
+     set last_read_seq = greatest(last_read_seq, p_seq)
+   where channel_id = p_channel and user_id = p_user
+   returning last_read_seq into v_last;
+
+  return v_last;
+end;
+$$;
+
+revoke all on function public.channel_mark_read(uuid, uuid, bigint)
+  from public, anon, authenticated;
+grant execute on function public.channel_mark_read(uuid, uuid, bigint)
+  to service_role;
+```
+
+#### Обязательные запросы
+
+```sql
+-- Первая страница: cursor = channels.last_post_seq + 1
+select *
+from public.channel_posts
+where channel_id = $1 and seq_id < $2 and deleted_at is null
+order by seq_id desc
+limit $3;
+
+-- Gap-fill после обрыва WebSocket
+select *
+from public.channel_posts
+where channel_id = $1 and seq_id > $2 and deleted_at is null
+order by seq_id asc
+limit $3;
+
+-- Непрочитанное: два числа, без сканирования постов
+select greatest(c.last_post_seq - s.last_read_seq, 0) as unread
+from public.channel_subscriptions s
+join public.channels c on c.id = s.channel_id
+where s.user_id = $1 and s.channel_id = $2;
+```
+
+#### Backfill существующих каналов
+
+```sql
+-- Владелец существующего канала становится админом
+insert into public.channel_admins (channel_id, user_id, role)
+select id, owner_id, 'owner'
+from public.channels
+where owner_id is not null
+on conflict do nothing;
+```
+
+---
+
+### Rust-сервис `services/channel-service`
+
+**Стек:** Axum + Tokio + SQLx (Postgres) + Redis + `jsonwebtoken` + `reqwest` (JWKS) + `tower-http` + `tracing`.
+
+```
+services/channel-service/
+  Cargo.toml
+  Dockerfile
+  src/main.rs
+  src/config.rs          # env: DATABASE_URL, REDIS_URL, SUPABASE_URL, PORT
+  src/auth.rs            # Supabase JWT → AuthUser { sub }
+  src/db.rs              # PgPool, таймауты, read-only pool
+  src/error.rs           # единый JSON-формат ошибок
+  src/routes/channels.rs
+  src/routes/posts.rs
+  src/routes/feed.rs
+  src/routes/subscriptions.rs
+  src/routes/ws.rs
+  src/outbox.rs          # воркер публикации хинтов
+  src/counters.rs        # Redis-буфер + батч-флаш
+  src/ws/hub.rs          # DashMap<channel_id, Vec<Sender>>
+  src/ws/redis_bridge.rs # subscribe только на активные каналы узла
+```
+
+#### HTTP API
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| `POST` | `/v1/channels` | создать канал + owner в `channel_admins` |
+| `PATCH` | `/v1/channels/{id}` | метаданные, `allow_in_feed` |
+| `POST` | `/v1/channels/{id}/posts` | публикация через `channel_publish` |
+| `DELETE` | `/v1/channels/{id}/posts/{seq}` | soft delete (`deleted_at`) |
+| `GET` | `/v1/channels/{id}` | метаданные + `last_post_seq` |
+| `GET` | `/v1/channels/{id}/posts?before_seq=&after_seq=&limit=` | история / gap-fill |
+| `POST` | `/v1/channels/{id}/subscribe` | подписка (идемпотентно) |
+| `DELETE` | `/v1/channels/{id}/subscribe` | отписка |
+| `POST` | `/v1/channels/{id}/read` | `{seq}` → `channel_mark_read` |
+| `GET` | `/v1/me/channels?cursor=&limit=` | мои подписки + unread |
+| `GET` | `/v1/feed?cursor=&limit=` | лента `in_feed` |
+| `POST` | `/v1/posts/{id}/events` | view / forward / reaction / share |
+| `GET` | `/v1/ws` | WebSocket (JWT в заголовке или первом кадре) |
+
+#### Авторизация
+
+- `Authorization: Bearer <supabase access token>`.
+- JWKS: `${SUPABASE_URL}/auth/v1/.well-known/jwks.json`, кэш ключей 1 час.
+- Проверка `iss`, `aud = authenticated`, `exp`; `sub` → `p_actor`/`user_id`.
+- Истёкший или чужой токен → `401`; недостаточно прав → `403`.
+- Запись в БД — только через `service_role`-соединение; `channel_publish` проверяет админа по `p_actor`.
+
+#### Outbox-воркер
+
+- Батч 500: `SELECT ... WHERE published_at IS NULL ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED`.
+- На каждый пост — **один** `PUBLISH channel:{id} {"channel_id","seq_id"}`.
+- После успешного publish: `published_at = now()`; при ошибке — `attempts += 1`, `last_error`, backoff.
+- At-least-once: клиент дедуплицирует по `(channel_id, seq_id)`, пропуски добирает по HTTP.
+- Несколько реплик воркера безопасны благодаря `SKIP LOCKED`.
+
+#### WebSocket `/v1/ws`
+
+```json
+// клиент → сервер
+{"op":"sub","channel_id":"<uuid>"}
+{"op":"unsub","channel_id":"<uuid>"}
+
+// сервер → клиент
+{"op":"hint","channel_id":"<uuid>","seq_id":123}
+```
+
+- Узел подписывается в Redis на `channel:{id}` **только при первом локальном соединении** и отписывается при последнем.
+- Хинт — минимум данных; контент клиент тянет по HTTP. Это критично для канала с миллионами онлайн.
+- `last_seq` на клиенте: если `seq_id > last_seq + 1` → gap-fill через `after_seq`.
+- Backpressure: bounded `mpsc` на соединение; медленный клиент отключается, остальные не страдают.
+- Heartbeat ping/pong 30 секунд; reconnect с экспоненциальным backoff.
+- Лимит подписок на соединение (например, 200 каналов).
+
+#### Счётчики
+
+- `HINCRBY cnt:post:{channel_id}:{seq} views 1`, `... forwards 1`, `... reactions 1`.
+- `INCR cnt:channel:{id}:subscribers` при реальной вставке подписки (`ON CONFLICT DO NOTHING RETURNING`).
+- Уникальные просмотры — `PFADD uv:post:{id} {user_id}` (HyperLogLog), сброс кардинальности при флаше.
+- Каждые 30–60 секунд: pipeline `HGETALL`/`GETDEL` → один `UPDATE` на пост/канал.
+- `channel_post_events` пишется батчами (multi-row insert) раз в 5 секунд, не на каждый клик.
+
+#### Эксплуатация
+
+- `/healthz` (liveness), `/readyz` (Postgres + Redis), `/metrics` (Prometheus).
+- Docker-образ, горизонтальное масштабирование; Redis Pub/Sub обязателен.
+- Отдельный read-only пул для истории/ленты; запись — отдельный пул.
+- Логи структурированные, `trace_id`; алерты: outbox lag, WS disconnect rate, counter flush errors, publish p95.
+
+---
+
+### План изменений в Next.js
+
+1.  **Типы (`hooks/echo/types.ts`):**
+    - `Chat.kind: 'direct' | 'group' | 'channel'`.
+    - `ChannelPost` — без `nonce`; `media` — публичные объекты.
+    - `Channel` — `id`, `username`, `name`, `avatar_url`, `subscribers_count`, `last_post_seq`, `allow_in_feed`.
+
+2.  **Новые хуки:**
+    - `hooks/echo/use-channels.ts` — список подписок, unread с сервера.
+    - `hooks/echo/use-channel-posts.ts` — keyset (`before_seq`), optimistic insert, дедуп по `seq_id`, gap-fill (`after_seq`).
+    - `hooks/echo/use-channel-realtime.ts` — одно WS-соединение на приложение, sub/unsub, reconnect, добор пропусков.
+    - `lib/channel-api.ts` — fetch-обёртка с JWT и единой обработкой ошибок.
+
+3.  **Ранний выход в общих путях:**
+    - `message-decode.ts`: `if (row.kind === 'channel_post') return row;` — без decrypt.
+    - `use-messages.ts`, `use-realtime.ts`, `use-chat-list.ts`: каналы не попадают в E2E-выборки.
+    - `use-secure-media.ts` / `secure-image.tsx`: расшифровка только при `nonce`; иначе публичный URL или signed URL.
+
+4.  **Рендер:**
+    - `components/echo/app/channel-post.tsx`: plain text или `react-markdown` + `rehype-sanitize`.
+    - **Никакого `dangerouslySetInnerHTML`** в канальном пути.
+    - Медиа: bucket `channel-media` публичный, пути immutable, `nonce` отсутствует.
+    - Ссылки: `target="_blank"`, `rel="noopener noreferrer nofollow"`.
+
+5.  **Экран канала:**
+    - `channel-view.tsx`: шапка (название, подписчики, mute), лента, композер только для админов.
+    - `channel-composer.tsx`: текст, медиа, предпросмотр; лимиты.
+    - `channel-create-modal.tsx`: username, описание, аватар, `allow_in_feed`.
+    - Заменить текущий `ChannelPickerSheet` в `profile-edit-panel.tsx` на полноценный экран.
+
+6.  **Пересылка (`lib/forward.ts`):**
+    - Взять plaintext-пост канала.
+    - DM: `invoke('crypto_encrypt', { recipientPubKey, plaintext })` → `ciphertext + nonce`.
+    - Группа: `encryptGroupMessage(...)` с `msg_key_0` (AES-GCM).
+    - Медиа: скачать публичный объект → зашифровать ключом целевого чата → загрузить в приватный bucket → получить `nonce`.
+    - `INSERT` в `messages` с корректным `nonce`; `POST /v1/posts/{id}/events {type:"forward"}`.
+    - Исходный пост канала не изменяется.
+
+7.  **Флаги и совместимость:**
+    - `NEXT_PUBLIC_CHANNELS_V2` на клиенте, `CHANNELS_V2_ENABLED` на сервисе.
+    - Старые экраны `channels` (поиск по username, профиль) продолжают работать через публичное чтение.
+
+---
+
+### Пошаговый чек-лист (Этапы 0–6)
+
+#### Этап 0 — Интроспекция и фиксация текущей схемы (1–2 дня)
+
+- [ ] Снять `pg_dump --schema-only` для `public.channels`, её индексов, RLS-политик и триггеров.
+- [ ] Найти все места чтения/записи `channels` в `app/`, `components/`, `hooks/`, `lib/`.
+- [ ] Проверить, не пишет ли клиент в `channels` напрямую; если да — запланировать перевод на сервис.
+- [ ] Зафиксировать baseline-миграцию, не удаляя незнакомые политики.
+- [ ] Выполнить backfill `channel_admins` из `channels.owner_id`.
+
+**Критерии готовности:**
+- [ ] DDL `channels` и RLS зафиксированы в репозитории, schema drift устранён.
+- [ ] Список всех записей в `channels` известен; ни один существующий экран не сломан.
+- [ ] `allow_in_feed`, `last_post_seq`, `posts_count` добавлены через `IF NOT EXISTS`, без downtime.
+- [ ] `EXPLAIN` старых запросов не изменился (нет новых seq scan).
+
+#### Этап 1 — DDL, RPC, keyset, unread (2–3 дня)
+
+- [ ] Создать `channel_posts`, `channel_subscriptions`, `channel_admins`, `channel_outbox`, `channel_post_events`.
+- [ ] Создать индексы `(channel_id, seq_id desc)` и `(created_at desc) where in_feed`.
+- [ ] Создать 16 hash-партиций подписок и месячные range-партиции событий.
+- [ ] Реализовать `channel_publish` и `channel_mark_read`.
+- [ ] Реализовать keyset-чтение и gap-fill запросы.
+- [ ] Настроить RLS и отозвать прямые права записи.
+
+**Критерии готовности:**
+- [ ] `channel_posts` имеет PK `(channel_id, seq_id)`; `author_id` nullable с `ON DELETE SET NULL`.
+- [ ] `in_feed` денормализован, partial index не ссылается на `channels`.
+- [ ] Публикация не читает `channel_subscriptions` (проверка по `EXPLAIN (ANALYZE)`).
+- [ ] История использует index scan, `OFFSET` отсутствует (grep по коду пуст).
+- [ ] Unread корректен при >100 непрочитанных постах.
+- [ ] `channel_mark_read` монотонен: повторный вызов с меньшим `seq` не уменьшает курсор.
+- [ ] Аноним читает только `is_public`; запись напрямую запрещена.
+
+#### Этап 2 — Rust HTTP + outbox (3–5 дней)
+
+- [ ] Поднять `services/channel-service` с конфигом из env.
+- [ ] Реализовать JWT-проверку через Supabase JWKS.
+- [ ] Реализовать publish/read/subscribe/read/feed endpoints.
+- [ ] Реализовать outbox-воркер с `SKIP LOCKED` и Redis publish.
+- [ ] Добавить rate limit на публикацию и подписки.
+- [ ] Добавить интеграционные тесты (testcontainers: Postgres + Redis).
+
+**Критерии готовности:**
+- [ ] `/healthz` и `/readyz` возвращают 200.
+- [ ] Истёкший/чужой JWT → `401`; публикация не-админом → `403`.
+- [ ] Publish возвращает `seq_id`, в outbox появляется ровно одна строка.
+- [ ] Outbox-воркер публикует хинт и помечает `published_at`.
+- [ ] Падение Redis не теряет пост: outbox повторяет доставку.
+- [ ] p95 publish < 50 мс при 1M строк подписок в таблице.
+
+#### Этап 3 — WebSocket-хинты и gap-fill (3–4 дня)
+
+- [ ] Реализовать `/v1/ws`: JWT, sub/unsub, heartbeat.
+- [ ] Реализовать hub и Redis-мост с подпиской только на активные каналы узла.
+- [ ] Реализовать клиентский reconnect и `after_seq`-добор.
+- [ ] Добавить bounded queue и отключение медленных клиентов.
+
+**Критерии готовности:**
+- [ ] Хинт содержит только `channel_id` и `seq_id`, без контента.
+- [ ] Обрыв соединения не теряет посты: после reconnect история полная.
+- [ ] Медленный клиент не блокирует остальных.
+- [ ] 10k соединений на инстанс, память стабильна.
+- [ ] Узел не подписан на каналы, которые никто локально не смотрит.
+
+#### Этап 4 — Next.js: каналы и plaintext (4–6 дней)
+
+- [ ] Добавить `use-channels`, `use-channel-posts`, `use-channel-realtime`, `lib/channel-api.ts`.
+- [ ] Добавить ранний выход для `channel_post` во все общие хуки.
+- [ ] Реализовать `channel-view`, `channel-post`, `channel-composer`.
+- [ ] Реализовать `channel-create-modal` с `allow_in_feed`.
+- [ ] Подключить каналы к списку чатов и навигации.
+
+**Критерии готовности:**
+- [ ] Канал отображается в списке, unread совпадает с серверным.
+- [ ] `grep -r "dangerouslySetInnerHTML" components/echo/app/channel-*` пуст.
+- [ ] XSS-тест: `<img onerror>` и `<script>` не выполняются.
+- [ ] Spy на `crypto_encrypt`/`crypto_decrypt` = 0 вызовов для каналов.
+- [ ] Медиа без `nonce` грузится публично; приватное — по signed URL.
+- [ ] Создание канала, публикация и подписка работают end-to-end.
+
+#### Этап 5 — Forward из канала в E2E-чат (2–3 дня)
+
+- [ ] Реализовать `lib/forward.ts` для DM и групп.
+- [ ] Реализовать перешифрование и перезагрузку медиа.
+- [ ] Добавить кнопку «Переслать» и выбор целевого чата.
+- [ ] Инкрементить `forwards_count` через `/v1/posts/{id}/events`.
+
+**Критерии готовности:**
+- [ ] Пересылка в DM: `messages.nonce` заполнен, контент отличается от plaintext.
+- [ ] Пересылка в группу: AES-GCM с `msg_key_0`, участник расшифровывает.
+- [ ] Медиа пересылки лежит в приватном bucket с новым `nonce`.
+- [ ] Исходный пост канала не изменился.
+- [ ] Пользователь без ключа целевого чата не может прочитать пересланное.
+
+#### Этап 6 — Счётчики, события, лента, нагрузка (4–6 дней)
+
+- [ ] Перевести views/forwards/reactions/subscribers на Redis.
+- [ ] Реализовать батч-флаш в Postgres.
+- [ ] Реализовать запись `channel_post_events` батчами и месячные партиции.
+- [ ] Реализовать `/v1/feed` по `in_feed` и `created_at desc`.
+- [ ] Добавить метрики и алерты.
+- [ ] Провести нагрузочное тестирование (k6 + pgbench).
+
+**Критерии готовности:**
+- [ ] Нет `UPDATE` счётчика на каждое событие (проверка по логам SQL).
+- [ ] Батч-флаш раз в 30–60 секунд, ошибки ретраятся.
+- [ ] `channel_post_events` партиционируется по месяцам, старые партиции архивируются.
+- [ ] Лента `allow_in_feed` отдаётся p95 < 150 мс.
+- [ ] 1 пост при 1M подписок: latency публикации не зависит от числа подписок.
+- [ ] Keyset-чтение при 10k rps: p95 < 100 мс.
+- [ ] Нет lock waits > 50 мс на горячем канале.
+- [ ] Алерты: outbox lag, WS disconnect rate, counter flush errors.
+
+#### Общие критерии завершения Фазы 5
+
+- [ ] Фича закрыта флагом `CHANNELS_V2_ENABLED`; есть постепенный rollout.
+- [ ] Схема `messages` не изменена ни одной миграцией.
+- [ ] Rollback: выключение флага не влияет на DM/группы.
+- [ ] Документация (`README`, `PROJECT_STRUCTURE.md`, `CHANGELOG.md`) обновлена.
+- [ ] E2E-тесты DM и групп проходят без изменений.
 
 ---
 

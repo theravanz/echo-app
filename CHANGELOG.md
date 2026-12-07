@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Добавлено — Публичные каналы (Фаза 5, этапы 0–1)
+
+- **Фундамент масштабируемых публичных каналов** (`supabase/migrations/0023_channels_baseline.sql`, `0024_channels_scale.sql`, `supabase/CHANNELS.md`):
+  - зафиксирован baseline существующей `public.channels` (DDL, индексы, RLS и политики), аддитивно добавлены `description`, `avatar_path`, `avatar_mime`, `is_public`, `allow_in_feed`, `last_post_seq`, `posts_count`, `updated_at` и регистронезависимая уникальность `username`;
+  - созданы `channel_posts` с PK `(channel_id, seq_id)`, `channel_subscriptions` с 16 hash-партициями по `user_id`, `channel_admins`, транзакционный `channel_outbox` и `channel_post_events` с месячными range-партициями;
+  - публикация атомарна через `channel_publish` (seq + post + outbox hint, без перебора подписчиков); непрочитанное считается как `last_post_seq - last_read_seq`, история и gap-fill — строго keyset без `OFFSET`;
+  - RLS и гранты закрывают запись клиентам, `channel_outbox`, `channel_post_events` и identity-последовательности недоступны `anon`/`authenticated`; таблица `messages` и E2E-пайплайн не затронуты.
+
 ### Added — Audio
 
 - **Global compact audio mini-player** (`components/echo/app/audio-player-provider.tsx`, `audio-mini-player.tsx`, `lib/audio-tracks.ts`, `chat-area.tsx`, `chat-sidebar.tsx`, `message-bubble.tsx`, `audio-file-bubble.tsx`):
@@ -47,6 +55,10 @@
 
 ### Исправлено
 
+- **Миграция `0022`: backfill аудио-активностей профиля** (`supabase/migrations/0022_profile_activity_audio.sql`):
+  - `supabase db push` падал на `UPDATE public.profiles` с `column "audio_path" does not exist`: в удалённой `user_tracks` нет `audio_path`, аудио хранится в `file_url` (а `audio_nonce` добавлен миграцией `0008`);
+  - миграция теперь определяет доступную колонку пути (`audio_path` → `storage_path` → `path` → `file_url`), копирует только строки с `audio_nonce` и остаётся идемпотентной; при отсутствии подходящей колонки backfill пропускается с `NOTICE`;
+  - глобальный мини-плеер и профиль «Сейчас играет» продолжают работать с зашифрованными треками и legacy `activity_file_url` без падения миграции.
 - **Ответы (Reply): публичное сохранение и синхронизация** (миграция `0020_message_replies.sql`, `hooks/echo/reply-targets.ts`, `use-messages.ts`, `use-realtime.ts`, `app/app/page.tsx`, `message-bubble.tsx`, `chat-area.tsx`, `chat-input.tsx`, `use-group-senders.ts`, `types.ts`, `lib/utils.ts`):
   - `messages.reply_to_id` теперь описан миграцией (идемпотентно: колонка + индекс). Старый FK по `reply_to_id` снимается: иначе удаление родителя либо каскадно удаляло ответ, либо обнуляло ссылку, либо вообще блокировало удаление. Связь остаётся «висячей» намеренно — по ней клиент понимает, что исходное сообщение удалено, и показывает заглушку «Сообщение удалено».
   - причина, почему плашка пропадала после перезахода: reply-join запрашивал несуществующие в схеме колонки `call_status`/`call_duration` и падал целиком. Теперь родитель грузится через `select("*")`, а статус лога звонка при необходимости парсится из `content`.
