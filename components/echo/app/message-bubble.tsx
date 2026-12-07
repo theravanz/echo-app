@@ -3,7 +3,9 @@
 import React, { memo, useRef, useState, useEffect } from "react";
 import { cn } from "@/lib/utils";
 import { motion } from "framer-motion";
-import { loadVoiceUrl, parseVoiceMeta } from "@/lib/voice";
+import { parseVoiceMeta } from "@/lib/voice";
+import { audioTrackId, buildAudioTrack, type AudioTrack } from "@/lib/audio-tracks";
+import { useAudioPlayer } from "./audio-player-provider";
 import { LinkPreview } from "./link-preview";
 import { SecureAvatar } from "./secure-avatar";
 import { CallLogMessage } from "./CallLogMessage";
@@ -19,7 +21,7 @@ import {
   TbPencil as TbPencil,
 } from "react-icons/tb";
 import { TbX as X, TbDownload, TbPhoto, TbVideo, TbMusic, TbFile, TbFileText, TbFileZip, TbRefresh } from "react-icons/tb";
-import { parseFileMeta, keyUserFor, type UploadStatus } from "@/lib/files";
+import { parseFileMeta, type UploadStatus } from "@/lib/files";
 import { AudioFileBubble } from "./audio-file-bubble";
 import { messagePreview } from "@/lib/utils";
 import { fetchProfileByUsername, getCachedProfileByUsername } from "@/hooks/echo/profile-cache";
@@ -65,6 +67,8 @@ interface MessageBubbleProps {
    *  всей загруженной истории — иначе при открытии чата запускаются
    *  десятки одновременных анимаций и первый кадр фризит. */
   animateIn?: boolean;
+  /** Непрерывная очередь аудио/голосовых после сообщения (автопереход). */
+  getAudioQueue?: (messageId: string) => AudioTrack[];
 }
 
 // --- Helpers ---
@@ -307,56 +311,67 @@ function FileBubble({ msg, isMe, upload, onOpen, onCancel, onResume, onContextMe
   );
 }
 
-function VoiceBubble({ msg, isMe, recipientId, groupKeyB64, pending, onContextMenu, innerRef }: {
+function VoiceBubble({ msg, isMe, currentUserId, chatId, senderName, groupKeyB64, pending, onContextMenu, innerRef, getAudioQueue }: {
   msg: any;
   isMe: boolean;
-  recipientId: string;
+  currentUserId?: string | null;
+  chatId: string;
+  /** Имя отправителя — заголовок мини-плеера. */
+  senderName?: string | null;
   /** Групповой ключ (msg_key_0) — для v=3 голосовых. */
   groupKeyB64?: string | null;
   /** Сообщение ещё не улетело (pending/queue) — играть нечего. */
   pending?: boolean;
   onContextMenu?: (e: React.MouseEvent) => void;
   innerRef?: React.RefObject<HTMLDivElement | null>;
+  /** Непрерывная очередь голосовых/аудио после этого сообщения. */
+  getAudioQueue?: (messageId: string) => AudioTrack[];
 }) {
-  const audioRef = useRef<HTMLAudioElement>(null);
   const waveRef = useRef<HTMLDivElement>(null);
-  const [playing, setPlaying] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState(0); // 0..1
-  const [url, setUrl] = useState<string | null>(null);
-  const [dur, setDur] = useState(0);
+  const {
+    current,
+    isPlaying,
+    isLoading,
+    currentTime,
+    duration: playerDuration,
+    play,
+    toggle: togglePlayback,
+    seek: seekPlayback,
+  } = useAudioPlayer();
+
   const meta = (msg as any).voice ?? parseVoiceMeta(msg?.content);
   const metaDur = meta?.duration || (msg as any).media_duration || 0;
-  const total = dur || metaDur;
+  const trackId = audioTrackId(chatId, String(msg.id));
+  const active = current?.id === trackId;
+  const playing = active && isPlaying;
+  const loading = active && isLoading;
+  const total = active ? (playerDuration || metaDur) : metaDur;
+  const progress = active && total > 0
+    ? Math.min(1, Math.max(0, currentTime / total))
+    : 0;
 
-  async function toggle() {
-    const el = audioRef.current;
-    if (!el) return;
+  function toggle() {
     if (pending) return; // ещё в очереди — файла в Storage нет
-    if (playing) { el.pause(); setPlaying(false); return; }
-    if (!url) {
-      if (!meta) return;
-      setLoading(true);
-      const u = await loadVoiceUrl(meta, recipientId, groupKeyB64);
-      setLoading(false);
-      if (!u) return;
-      setUrl(u);
-      requestAnimationFrame(() => {
-        el.play().then(() => setPlaying(true)).catch(() => {});
-      });
+    if (active) {
+      togglePlayback();
       return;
     }
-    el.play().then(() => setPlaying(true)).catch(() => {});
+    const track = buildAudioTrack(msg, chatId, {
+      currentUserId,
+      groupKeyB64,
+      senderName,
+    });
+    if (!track) return;
+    play(track, getAudioQueue?.(String(msg.id)) ?? []);
   }
 
   function seek(e: React.PointerEvent<HTMLDivElement>) {
-    const el = audioRef.current;
     const wave = waveRef.current;
-    if (!el || !wave || !total) return;
+    if (!wave || !active || !total) return;
     const rect = wave.getBoundingClientRect();
+    if (!rect.width) return;
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    el.currentTime = ratio * total;
-    setProgress(ratio);
+    seekPlayback(ratio * total);
   }
 
   return (
@@ -372,21 +387,6 @@ function VoiceBubble({ msg, isMe, recipientId, groupKeyB64, pending, onContextMe
           : "bg-zinc-800/90 border border-white/10 text-white backdrop-blur-md"
       )}
     >
-      <audio
-        ref={audioRef}
-        src={url ?? undefined}
-        onLoadedMetadata={(e) => {
-          const d = e.currentTarget.duration;
-          if (Number.isFinite(d) && d > 0) setDur(d);
-        }}
-        onTimeUpdate={(e) => {
-          const t = total || e.currentTarget.duration || 1;
-          setProgress(e.currentTarget.currentTime / t);
-        }}
-        onEnded={() => { setPlaying(false); setProgress(0); }}
-        hidden
-      />
-
       <button
         onClick={toggle}
         disabled={pending}
@@ -411,7 +411,7 @@ function VoiceBubble({ msg, isMe, recipientId, groupKeyB64, pending, onContextMe
         ) : playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
       </button>
 
-      {/* Волна: бары резиновые (flex-1), клик/тап — seek */}
+      {/* Волна: бары резиновые (flex-1), клик/тап — seek. */}
       <div
         ref={waveRef}
         onPointerDown={seek}
@@ -420,14 +420,14 @@ function VoiceBubble({ msg, isMe, recipientId, groupKeyB64, pending, onContextMe
         {Array.from({ length: 28 }).map((_, i) => {
           const barProgress = i / 28;
           const h = 6 + ((i * 7) % 14);
-          const active = barProgress <= progress;
+          const activeBar = barProgress <= progress;
           return (
             <motion.div
               key={i}
               className="flex-1 min-w-[2px] rounded-full"
               style={{
                 height: h,
-                background: active
+                background: activeBar
                   ? (isMe ? "var(--primary-foreground)" : "var(--primary)")
                   : (isMe ? "color-mix(in oklch, var(--primary-foreground) 30%, transparent)" : "rgba(255,255,255,0.4)"),
                 transformOrigin: "center",
@@ -612,6 +612,7 @@ export const MessageBubble = memo(({
   groupSenderName, groupSenderColor, groupSenderAvatar, groupKeyB64,
   onOpenSenderProfile, onJumpToMessage, resolveSenderName,
   animateIn = false,
+  getAudioQueue,
 }: MessageBubbleProps) => {
   const bubbleRef = useRef<HTMLDivElement>(null);
   const isJumbo = isJumboEmoji(msg.content, msg.type);
@@ -705,9 +706,6 @@ export const MessageBubble = memo(({
     // показываем обычный FileBubble: играть нечего.
     const filePending = Boolean(msg?._pending) || isPendingStatus(msg?.status);
     const isAudio = Boolean(meta?.mime?.startsWith("audio/") && meta?.path && !filePending);
-    // Ключ = вторая сторона DH (как в handleFileOpen у chat-area):
-    // свои → meta.to, входящие → sender_id. Групповое (v=3) — groupKeyB64.
-    const fileKeyUserId = keyUserFor(msg, meta?.to, user?.id);
     return (
       <div ref={bubbleRef} onContextMenu={handleContextMenu}
         data-message-id={String(msg.id)}
@@ -748,7 +746,16 @@ export const MessageBubble = memo(({
             </div>
           )}
           {isAudio && meta && !uploadState ? (
-            <AudioFileBubble meta={meta} isMe={isMe} keyUserId={fileKeyUserId} groupKeyB64={groupKeyB64} />
+            <AudioFileBubble
+              msg={msg}
+              meta={meta}
+              isMe={isMe}
+              groupKeyB64={groupKeyB64}
+              chatId={String(activeChat?.id ?? "")}
+              senderName={isMe ? "Вы" : (groupSenderName || activeChat?.display_name || activeChat?.username)}
+              currentUserId={user?.id}
+              getAudioQueue={getAudioQueue}
+            />
           ) : (
             <FileBubble msg={msg} isMe={isMe} upload={uploadState}
               onOpen={() => onFileOpen?.(msg)} onCancel={() => onFileCancel?.(msg)} onResume={() => onFileResume?.(msg)} />
@@ -862,9 +869,12 @@ export const MessageBubble = memo(({
           <VoiceBubble
             msg={msg}
             isMe={isMe}
-            recipientId={keyUserId}
+            currentUserId={user?.id}
+            chatId={String(activeChat?.id ?? "")}
+            senderName={isMe ? "Вы" : (groupSenderName || ac?.display_name || ac?.username)}
             groupKeyB64={groupKeyB64}
             pending={Boolean(msg?._pending) || isPendingStatus(msg?.status)}
+            getAudioQueue={getAudioQueue}
           />
           {isMe && <DeliveryStatus status={msg.status} time={time} className="text-muted-foreground" />}
         </div>

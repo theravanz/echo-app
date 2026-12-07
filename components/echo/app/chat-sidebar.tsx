@@ -34,6 +34,7 @@ import { registerNavLayer } from "@/lib/back-nav";
 import { useKeyboardVisible } from "@/hooks/echo/use-keyboard-visible";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { SecureAvatar } from "./secure-avatar";
+import { AudioMiniPlayer } from "./audio-mini-player";
 
 interface ChatSidebarProps {
   activeTab: AppTab;
@@ -248,6 +249,10 @@ export function ChatSidebar({
           </DropdownMenu>
         </div>
       </div>
+
+      {/* Глобальный мини-плеер на экране списка чатов. В открытом чате его
+          показывает ChatArea под своей шапкой — здесь не дублируем. */}
+      {!selectedChat && <AudioMiniPlayer />}
 
       {/* Локальный тост */}
       <AnimatePresence>

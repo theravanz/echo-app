@@ -74,6 +74,8 @@ export interface EditableProfile {
   activity_file_url?: string | null;
   activity_cover_path?: string | null;
   activity_cover_nonce?: string | null;
+  activity_audio_path?: string | null;
+  activity_audio_nonce?: string | null;
   activity_gradient?: string | null;
   share_listening_activity: boolean;
   channel_id?: string | null;
@@ -1569,6 +1571,8 @@ function ProfileEditor({
     set("activity_cover_path", track.cover_path);
     set("activity_cover_nonce", track.cover_nonce);
     set("activity_file_url", track.file_url);
+    set("activity_audio_path", track.audio_path);
+    set("activity_audio_nonce", track.audio_nonce ?? null);
     set("activity_gradient", track.gradient);
     set("share_listening_activity", true);
   }
@@ -1581,6 +1585,8 @@ function ProfileEditor({
     set("activity_cover_path", null);
     set("activity_cover_nonce", null);
     set("activity_file_url", null);
+    set("activity_audio_path", null);
+    set("activity_audio_nonce", null);
     set("activity_gradient", null);
     set("share_listening_activity", false);
   }
@@ -1630,32 +1636,48 @@ function ProfileEditor({
         avatar_url = null;
       }
 
-      const { error } = await supabase
+      const profilePatch = {
+        username: draft.username,
+        display_name: draft.display_name,
+        bio: draft.bio,
+        background: draft.background,
+        status_emoji: draft.status_emoji,
+        birth_date: draft.birth_date,
+        birth_date_hide_year: draft.birth_date_hide_year,
+        activity_type: draft.share_listening_activity ? draft.activity_type : null,
+        activity_title: draft.share_listening_activity ? draft.activity_title : null,
+        activity_subtitle: draft.share_listening_activity ? draft.activity_subtitle : null,
+        activity_cover_url: draft.share_listening_activity ? draft.activity_cover_url : null,
+        activity_cover_path: draft.share_listening_activity ? draft.activity_cover_path : null,
+        activity_cover_nonce: draft.share_listening_activity ? draft.activity_cover_nonce : null,
+        activity_file_url: draft.share_listening_activity ? draft.activity_file_url : null,
+        activity_audio_path: draft.share_listening_activity ? draft.activity_audio_path : null,
+        activity_audio_nonce: draft.share_listening_activity ? draft.activity_audio_nonce : null,
+        activity_gradient: draft.share_listening_activity ? draft.activity_gradient : null,
+        share_listening_activity: draft.share_listening_activity,
+        channel_id: draft.channel_id ?? null,
+        avatar_url,
+        avatar_storage_path,
+        avatar_nonce,
+        avatar_mime,
+      };
+
+      let { error } = await supabase
         .from("profiles")
-        .update({
-          username: draft.username,
-          display_name: draft.display_name,
-          bio: draft.bio,
-          background: draft.background,
-          status_emoji: draft.status_emoji,
-          birth_date: draft.birth_date,
-          birth_date_hide_year: draft.birth_date_hide_year,
-          activity_type: draft.share_listening_activity ? draft.activity_type : null,
-          activity_title: draft.share_listening_activity ? draft.activity_title : null,
-          activity_subtitle: draft.share_listening_activity ? draft.activity_subtitle : null,
-          activity_cover_url: draft.share_listening_activity ? draft.activity_cover_url : null,
-          activity_cover_path: draft.share_listening_activity ? draft.activity_cover_path : null,
-          activity_cover_nonce: draft.share_listening_activity ? draft.activity_cover_nonce : null,
-          activity_file_url: draft.share_listening_activity ? draft.activity_file_url : null,
-          activity_gradient: draft.share_listening_activity ? draft.activity_gradient : null,
-          share_listening_activity: draft.share_listening_activity,
-          channel_id: draft.channel_id ?? null,
-          avatar_url,
-          avatar_storage_path,
-          avatar_nonce,
-          avatar_mime,
-        })
+        .update(profilePatch)
         .eq("id", draft.id);
+
+      // Совместимость с БД до миграции 0022: трек всё равно играет по
+      // user_tracks, а сохранение профиля не должно падать целиком.
+      if (error && /activity_audio_(path|nonce)/i.test(error.message || "")) {
+        const { activity_audio_path, activity_audio_nonce, ...legacyPatch } = profilePatch;
+        void activity_audio_path;
+        void activity_audio_nonce;
+        ({ error } = await supabase
+          .from("profiles")
+          .update(legacyPatch)
+          .eq("id", draft.id));
+      }
 
       if (error) throw error;
 

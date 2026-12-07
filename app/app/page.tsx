@@ -32,6 +32,7 @@ import { CallOverlay, type OutgoingCallRequest, type CallLogData, deriveRoomId }
 import { serializeCallLog } from "@/hooks/echo/call-log";
 import { ChatArea } from "@/components/echo/app/chat-area";
 import { AppNavRail } from "@/components/echo/app/app-nav-rail";
+import { AudioPlayerProvider } from "@/components/echo/app/audio-player-provider";
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
@@ -1132,7 +1133,10 @@ useEffect(() => {
           handleSendVoice={handleSendVoice}
           enqueuePending={enqueuePending}
           onCancelPending={cancelPending}
-          onOpenChat={(id) => setSelectedChat(chats.find(c => c.id === id)!)}
+          onOpenChat={(id) => {
+            const chat = chats.find((c) => c.id === id);
+            if (chat) setSelectedChat(chat);
+          }}
           onChatUpdated={(chatId, patch) => {
             setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, ...patch } : c)));
             setSelectedChat((prev) => (prev && prev.id === chatId ? { ...prev, ...patch } : prev));
@@ -1263,7 +1267,9 @@ export default function EchoApp() {
         <div className="w-12 h-12 border-4 border-primary/20 border-t-primary rounded-full animate-spin" />
       </div>
     }>
-      <EchoAppContent />
+      <AudioPlayerProvider>
+        <EchoAppContent />
+      </AudioPlayerProvider>
     </Suspense>
   );
 }

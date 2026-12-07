@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added — Audio
+
+- **Global compact audio mini-player** (`components/echo/app/audio-player-provider.tsx`, `audio-mini-player.tsx`, `lib/audio-tracks.ts`, `chat-area.tsx`, `chat-sidebar.tsx`, `message-bubble.tsx`, `audio-file-bubble.tsx`):
+  - one application-level `<audio>` element keeps voice notes and audio files playing while the user leaves or switches chats;
+  - the capsule sits under the current header (6px below the pinned-messages bar when it is open), with play/pause, title/sender, elapsed/total time, `1× → 1.5× → 2×` speed, close/reset and a draggable 2px seek bar;
+  - consecutive voice/audio messages auto-advance as a queue; text, stickers and non-audio files break the queue;
+  - centre click reopens the originating chat and highlights the message through the existing pinned-style jump;
+  - voice and audio-file bubbles now read their waveform, progress and play state from the same global context.
+- **Profile “now playing” track is connected to the global player** (`profile-view-panel.tsx`, `profile-edit-panel.tsx`, `use-profile-details.ts`, migration `0022_profile_activity_audio.sql`):
+  - clicking the track card starts playback in the mini-player, the same track toggles Play/Pause, and another track or voice note is stopped first;
+  - the equalizer bars animate with GPU `scaleY` only while this track is playing and freeze on pause; a play/pause overlay appears on the cover on hover or pause;
+  - a 2px progress line at the bottom of the card follows the global player;
+  - playback survives closing the profile and switching chats; clicking the mini-player centre returns to the profile or highlights its track when the panel is already open;
+  - new encrypted tracks store `activity_audio_path` + `activity_audio_nonce`; legacy activities fall back to `activity_file_url` or a matching `user_tracks` row, and missing audio shows the “Аудиофайл трека недоступен” toast without breaking the player.
+
 ### Безопасность
 
 - **Приватность приглашений в группы — проверка на сервере** (миграция `0018_group_invites_privacy.sql`):

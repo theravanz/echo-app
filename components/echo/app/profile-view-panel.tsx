@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import { toast } from "sonner";
 import {
   TbChevronLeft as ChevronLeft,
   TbDotsVertical as MoreVertical,
@@ -16,6 +17,7 @@ import {
   TbQrcode as QrCode,
   TbPhoto as ImageIcon,
   TbPlayerPlay as Play,
+  TbPlayerPause as Pause,
   TbX as X,
   TbFlag as Flag,
   TbBan as Ban,
@@ -28,8 +30,13 @@ import {
   TbUserMinus,
 } from "react-icons/tb";
 import { cn, safeChar } from "@/lib/utils";
+import {
+  buildProfileAudioTrack,
+  PROFILE_TRACK_HIGHLIGHT_EVENT,
+} from "@/lib/audio-tracks";
 import { SecureImage } from "./secure-image";
 import { SecureAvatar } from "./secure-avatar";
+import { useAudioPlayer } from "./audio-player-provider";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -85,6 +92,10 @@ export interface ViewedProfile {
   activity_cover_url?: string | null;
   activity_cover_path?: string | null;
   activity_cover_nonce?: string | null;
+  /** Зашифрованный аудиофайл трека (новые записи). */
+  activity_audio_path?: string | null;
+  activity_audio_nonce?: string | null;
+  activity_file_url?: string | null;
   channel_name: string | null;
   channel_username: string | null;
   channel_subscribers: number | null;
@@ -163,9 +174,12 @@ export function ProfileViewPanel({
   isContact,
   contactBusy,
   onToggleContact,
+  chatId,
 }: {
   profile: ViewedProfile;
   onClose: () => void;
+  /** Чат, из которого открыт профиль: нужен для возврата из мини-плеера. */
+  chatId?: string | null;
   onMuteToggle?: () => void;
   onBlock?: () => void;
   onReport?: () => void;
@@ -183,6 +197,58 @@ export function ProfileViewPanel({
   const hasStories = (profile.stories?.length ?? 0) > 0;
   const hasActivity = !!profile.activity_title;
   const age = profile.birth_date && !profile.birth_date_hide_year ? calculateAge(profile.birth_date) : null;
+
+  // ─── «Сейчас играет»: трек профиля живёт в глобальном мини-плеере ───
+  const {
+    current,
+    isPlaying,
+    isLoading,
+    currentTime,
+    duration,
+    play,
+    toggle,
+  } = useAudioPlayer();
+  const profileTrack = useMemo(
+    () => buildProfileAudioTrack(profile, chatId),
+    [profile, chatId],
+  );
+  const isCurrentTrack = Boolean(profileTrack && current?.id === profileTrack.id);
+  const isTrackPlaying = isCurrentTrack && isPlaying;
+  const isTrackLoading = isCurrentTrack && isLoading;
+  const trackTotal = isCurrentTrack && duration > 0
+    ? duration
+    : profileTrack?.duration || 0;
+  const trackProgress = isCurrentTrack && trackTotal > 0
+    ? Math.min(1, Math.max(0, currentTime / trackTotal))
+    : 0;
+  const [trackHighlighted, setTrackHighlighted] = useState(false);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    const onHighlight = (event: Event) => {
+      const detail = (event as CustomEvent<{ profileUserId?: string }>).detail;
+      if (detail?.profileUserId !== profile.id) return;
+      setTrackHighlighted(true);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => setTrackHighlighted(false), 1400);
+    };
+    window.addEventListener(PROFILE_TRACK_HIGHLIGHT_EVENT, onHighlight as EventListener);
+    return () => {
+      window.removeEventListener(PROFILE_TRACK_HIGHLIGHT_EVENT, onHighlight as EventListener);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    };
+  }, [profile.id]);
+
+  const handleTrackClick = () => {
+    if (profile.activity_type !== "music") return;
+    if (!profileTrack) {
+      toast.error("Аудиофайл трека недоступен");
+      return;
+    }
+    // Тот же трек — Play/Pause; другой трек/голосовое — стоп и запуск.
+    if (isCurrentTrack) toggle();
+    else play(profileTrack);
+  };
 
   return (
     <div className="flex flex-col h-full bg-background text-foreground overflow-hidden">
@@ -402,29 +468,112 @@ export function ProfileViewPanel({
           ))}
         </div>
 
-        {/* Activity */}
+        {/* Activity / «Сейчас играет»: плашка связана с глобальным плеером. */}
         {hasActivity && (
-          <div className="mx-5 mt-5 rounded-[20px] p-3.5 flex items-center gap-3 bg-gradient-to-br from-[#4a3d1a] to-[#2e2510]">
-            <div className="w-[42px] h-[42px] rounded-xl bg-black/20 flex items-center justify-center shrink-0 overflow-hidden">
-              <SecureImage src={profile.activity_cover_url} bucket="tracks" path={profile.activity_cover_path} nonce={profile.activity_cover_nonce} mime="image/webp" className="w-full h-full object-cover" fallback={<Music className="w-[18px] h-[18px] text-amber-200" />} />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="text-sm font-bold text-amber-100 truncate">{profile.activity_title}</div>
-              {profile.activity_subtitle && (
-                <div className="text-[11px] text-amber-300/60 truncate">{profile.activity_subtitle}</div>
-              )}
-            </div>
-            {profile.activity_type === "music" && (
-              <div className="flex items-end gap-[2px] h-4 shrink-0">
-                {[0, 1, 2].map((i) => (
-                  <span
-                    key={i}
-                    className="w-[3px] h-full bg-amber-200 rounded-sm origin-bottom animate-pulse"
-                    style={{ animationDelay: `${i * 150}ms` }}
-                  />
-                ))}
-              </div>
+          <div
+            className={cn(
+              "group relative mx-5 mt-5 overflow-hidden rounded-[20px] bg-gradient-to-br from-[#4a3d1a] to-[#2e2510]",
+              "transition-shadow duration-300",
+              trackHighlighted && "ring-2 ring-amber-200/80 shadow-lg shadow-amber-500/20",
             )}
+          >
+            <button
+              type="button"
+              onClick={handleTrackClick}
+              aria-disabled={profile.activity_type !== "music"}
+              aria-label={
+                profile.activity_type === "music"
+                  ? isTrackPlaying
+                    ? "Пауза"
+                    : "Воспроизвести трек из профиля"
+                  : undefined
+              }
+              className={cn(
+                "relative flex w-full items-center gap-3 p-3.5 pb-[15px] text-left",
+                profile.activity_type === "music" ? "cursor-pointer" : "cursor-default",
+              )}
+            >
+              <span className="relative grid h-[42px] w-[42px] shrink-0 place-items-center overflow-hidden rounded-xl bg-black/20">
+                <SecureImage
+                  src={profile.activity_cover_url}
+                  bucket="tracks"
+                  path={profile.activity_cover_path}
+                  nonce={profile.activity_cover_nonce}
+                  mime="image/webp"
+                  className="h-full w-full object-cover"
+                  fallback={<Music className="w-[18px] h-[18px] text-amber-200" />}
+                />
+                {profile.activity_type === "music" && (
+                  <span
+                    className={cn(
+                      "pointer-events-none absolute inset-0 grid place-items-center rounded-xl bg-black/45 text-amber-50",
+                      "transition-opacity duration-200",
+                      isTrackPlaying && !isTrackLoading
+                        ? "opacity-0 group-hover:opacity-100"
+                        : "opacity-100",
+                    )}
+                  >
+                    {isTrackLoading ? (
+                      <svg className="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" />
+                        <path className="opacity-90" d="M12 2a10 10 0 0 1 10 10" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
+                      </svg>
+                    ) : isTrackPlaying ? (
+                      <Pause className="h-4 w-4" />
+                    ) : (
+                      <Play className="ml-0.5 h-4 w-4" />
+                    )}
+                  </span>
+                )}
+              </span>
+
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-bold text-amber-100">
+                  {profile.activity_title}
+                </span>
+                {profile.activity_subtitle && (
+                  <span className="block truncate text-[11px] text-amber-300/60">
+                    {profile.activity_subtitle}
+                  </span>
+                )}
+              </span>
+
+              {profile.activity_type === "music" && (
+                <span className="flex h-4 shrink-0 items-end gap-[2px]" aria-hidden>
+                  {[0, 1, 2].map((i) => (
+                    <motion.span
+                      key={i}
+                      className="h-full w-[3px] origin-bottom rounded-sm bg-amber-200"
+                      animate={
+                        isTrackPlaying
+                          ? { scaleY: [0.3, 1, 0.45, 0.85, 0.3] }
+                          : { scaleY: [0.75, 0.45, 0.65][i] }
+                      }
+                      transition={
+                        isTrackPlaying
+                          ? {
+                              duration: 0.9 + i * 0.12,
+                              repeat: Infinity,
+                              ease: "easeInOut",
+                              delay: i * 0.1,
+                            }
+                          : { duration: 0.2, ease: "easeOut" }
+                      }
+                    />
+                  ))}
+                </span>
+              )}
+
+              {/* Тонкий прогресс внизу карточки — только для активного трека. */}
+              {isCurrentTrack && trackTotal > 0 && (
+                <span className="absolute inset-x-0 bottom-0 h-[2px] bg-black/25">
+                  <span
+                    className="block h-full bg-amber-200/80 transition-[width] duration-100 ease-linear"
+                    style={{ width: `${trackProgress * 100}%` }}
+                  />
+                </span>
+              )}
+            </button>
           </div>
         )}
 

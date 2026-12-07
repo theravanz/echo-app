@@ -52,6 +52,16 @@ import { messageMemoryCache } from "@/lib/message-memory-cache";
 import { usePinnedMessages } from "@/hooks/echo/use-pinned-messages";
 import { PinnedMessagesBar } from "@/components/echo/app/pinned-messages-bar";
 import { PinnedMessagesModal } from "@/components/echo/app/pinned-messages-modal";
+import { AudioMiniPlayer } from "@/components/echo/app/audio-mini-player";
+import {
+  AUDIO_JUMP_EVENT,
+  AUDIO_PROFILE_JUMP_EVENT,
+  buildAudioTrack,
+  requestProfileTrackHighlight,
+  type AudioJumpDetail,
+  type AudioProfileJumpDetail,
+  type AudioTrack,
+} from "@/lib/audio-tracks";
 
 // ─── История сообщений: окно рендера ───
 // Открываем чат с последними 30 сообщениями. Остальное подгружается
@@ -185,6 +195,10 @@ export function ChatArea({
   const suppressAutoScrollRef = useRef(false);
   const [pinnedListOpen, setPinnedListOpen] = useState(false);
   const [activePinIndex, setActivePinIndex] = useState(0);
+  /** Переход из глобального мини-плеера: ждём открытия чата/истории. */
+  const pendingAudioJumpRef = useRef<AudioJumpDetail | null>(null);
+  /** Возврат в профиль автора трека из мини-плеера (после смены чата). */
+  const pendingProfileJumpRef = useRef<AudioProfileJumpDetail | null>(null);
   /** Закрепы в порядке «снизу вверх» — для трекинга по скроллу. */
   const pinsLiveRef = useRef<Message[]>([]);
   /** rAF-троттлинг пересчёта активного закрепа при скролле. */
@@ -551,6 +565,40 @@ export function ChatArea({
     setJumpNonce((n) => n + 1);
   }, [flashMessageHighlight, setMessages]);
 
+  // ─── Переход из мини-плеера к сообщению ───
+  // Мини-плеер глобальный: событие может прийти из списка чатов, когда
+  // ChatArea ещё показывает другой диалог. Сначала открываем чат, затем
+  // после готовности истории выполняем обычный jumpToMessage с подсветкой.
+  useEffect(() => {
+    const onAudioJump = (event: Event) => {
+      const detail = (event as CustomEvent<AudioJumpDetail>).detail;
+      if (!detail?.chatId || !detail?.messageId) return;
+
+      if (selectedChat?.id === detail.chatId) {
+        if (historyReady) void jumpToMessage(detail.messageId);
+        else pendingAudioJumpRef.current = detail;
+        return;
+      }
+
+      pendingAudioJumpRef.current = detail;
+      onOpenChat?.(detail.chatId);
+    };
+
+    window.addEventListener(AUDIO_JUMP_EVENT, onAudioJump as EventListener);
+    return () => window.removeEventListener(AUDIO_JUMP_EVENT, onAudioJump as EventListener);
+  }, [selectedChat?.id, historyReady, jumpToMessage, onOpenChat]);
+
+  useEffect(() => {
+    const pending = pendingAudioJumpRef.current;
+    if (!pending || pending.chatId !== selectedChat?.id || !historyReady) return;
+    pendingAudioJumpRef.current = null;
+    // Дать ленте смонтировать первую пачку после смены чата.
+    const timer = window.setTimeout(() => {
+      void jumpToMessage(pending.messageId);
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [selectedChat?.id, historyReady, jumpToMessage]);
+
   /** Докрутка после подмены окна: старт за 3 пузыря → smooth к цели. */
   useLayoutEffect(() => {
     if (jumpNonce === 0) return;
@@ -607,6 +655,39 @@ export function ChatArea({
     user?.id,
   );
   const groupKeyB64 = isGroupChat ? (selectedChat?.msg_key_0 ?? null) : null;
+
+  // ─── Глобальный аудиоплеер: очередь consecutive-аудио ───
+  // Строим трек только по запросу пузыря (ленивая загрузка), а не для всей
+  // истории: иначе при скролле создавались бы десятки blob-клонов.
+  const buildTrackForMessage = useCallback((msg: Message): AudioTrack | null => {
+    if (!selectedChat) return null;
+    const senderId = (msg as any).sender_id;
+    const senderName = senderId === user?.id
+      ? "Вы"
+      : (isGroupChat ? groupSenderName(senderId) : (selectedChat.display_name || selectedChat.username));
+    return buildAudioTrack(msg, selectedChat.id, {
+      currentUserId: user?.id,
+      groupKeyB64,
+      senderName,
+    });
+  }, [selectedChat, user?.id, isGroupChat, groupSenderName, groupKeyB64]);
+
+  const getAudioQueue = useCallback((messageId: string): AudioTrack[] => {
+    const index = messages.findIndex((m) => String(m.id) === String(messageId));
+    if (index < 0) return [];
+    const queue: AudioTrack[] = [];
+    // Автопереход — только по реально идущим подряд аудиосообщениям.
+    // Текст/стикер/обычный файл разрывают очередь, как в мессенджерах.
+    for (let i = index + 1; i < messages.length; i += 1) {
+      const next = messages[i];
+      if (next.type !== "voice" && next.type !== "file") break;
+      const track = buildTrackForMessage(next);
+      if (!track) break;
+      queue.push(track);
+    }
+    return queue;
+  }, [messages, buildTrackForMessage]);
+
 
   // ─── Закреплённые сообщения ───
   const {
@@ -724,6 +805,60 @@ export function ChatArea({
   // Смена чата — сбрасываем открытый профиль участника (иначе панель
   // показывала бы профиль человека из предыдущего чата).
   useEffect(() => { setProfileViewUserId(null); }, [selectedChat?.id]);
+
+  // ─── Возврат в профиль из мини-плеера ───
+  // Трек из профиля не привязан к сообщению: клик по центру капсулы
+  // открывает чат, где живёт правая панель, и снова показывает профиль.
+  // Если панель уже открыта — просто подсвечиваем плашку трека.
+  useEffect(() => {
+    const onProfileJump = (event: Event) => {
+      const detail = (event as CustomEvent<AudioProfileJumpDetail>).detail;
+      if (!detail?.profileUserId) return;
+
+      const openProfileId = profileViewUserId
+        ?? (!isGroupChat ? selectedChat?.id ?? null : null);
+      if (isRightPanelOpen && openProfileId === detail.profileUserId) {
+        requestProfileTrackHighlight(detail.profileUserId);
+        return;
+      }
+
+      if (detail.chatId && selectedChat?.id !== detail.chatId) {
+        pendingProfileJumpRef.current = detail;
+        onOpenChat?.(detail.chatId);
+        return;
+      }
+
+      if (!isGroupChat && selectedChat?.id === detail.profileUserId) {
+        setProfileViewUserId(null);
+      } else {
+        setProfileViewUserId(detail.profileUserId);
+      }
+      setIsRightPanelOpen(true);
+    };
+
+    window.addEventListener(AUDIO_PROFILE_JUMP_EVENT, onProfileJump as EventListener);
+    return () => window.removeEventListener(AUDIO_PROFILE_JUMP_EVENT, onProfileJump as EventListener);
+  }, [
+    selectedChat?.id,
+    isRightPanelOpen,
+    profileViewUserId,
+    isGroupChat,
+    onOpenChat,
+    setIsRightPanelOpen,
+  ]);
+
+  useEffect(() => {
+    const pending = pendingProfileJumpRef.current;
+    if (!pending || !selectedChat) return;
+    if (pending.chatId && pending.chatId !== selectedChat.id) return;
+    pendingProfileJumpRef.current = null;
+    if (!isGroupChat && pending.profileUserId === selectedChat.id) {
+      setProfileViewUserId(null);
+    } else {
+      setProfileViewUserId(pending.profileUserId);
+    }
+    setIsRightPanelOpen(true);
+  }, [selectedChat?.id, isGroupChat, setIsRightPanelOpen]);
 
   // ─── Стабильные callbacks для memo(MessageBubble) ───
   // Без useCallback каждая карточка получает новые ссылки на props и
@@ -1388,6 +1523,8 @@ export function ChatArea({
           )}
         </AnimatePresence>
 
+        {selectedChat && <AudioMiniPlayer />}
+
         <div
           key={selectedChat?.id ?? "empty"}
           data-chatarea
@@ -1508,6 +1645,7 @@ export function ChatArea({
                           onFileOpen={handleFileOpen}
                           onFileCancel={handleFileCancel}
                           onFileResume={handleFileResume}
+                          getAudioQueue={getAudioQueue}
                         />
                       </div>
                     );
@@ -1642,6 +1780,7 @@ export function ChatArea({
                   last_seen_label: formatRelativeTime(selectedChat.lastMessageTime || new Date().toISOString()),
                 }}
                 onClose={() => { setProfileViewUserId(null); }}
+                chatId={selectedChat.id}
                 onMuteToggle={() => {}}
                 isContact={isContact}
                 contactBusy={contactSaving}
@@ -1708,6 +1847,7 @@ export function ChatArea({
                 last_seen_label: formatRelativeTime(selectedChat.lastMessageTime || new Date().toISOString()),
               }}
               onClose={() => setIsRightPanelOpen(false)}
+              chatId={selectedChat.id}
               onMuteToggle={() => {}}
               isContact={isContact}
               contactBusy={contactSaving}
