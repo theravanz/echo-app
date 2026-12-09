@@ -19,9 +19,70 @@ export interface UserProfile {
   created_at?: string;
 }
 
+/**
+ * Публичный канал (Phase 5). Контент и медиа публичны, `nonce` нет.
+ * Источник истины — echo-channel-service; E2E-поля здесь отсутствуют.
+ */
+export interface ChannelMedia {
+  bucket: string;
+  path: string;
+  mime: string;
+  width?: number | null;
+  height?: number | null;
+  duration?: number | null;
+  url?: string | null;
+}
+
+export interface Channel {
+  id: string;
+  owner_id: string | null;
+  name: string;
+  username: string;
+  avatar_url: string | null;
+  subscribers_count: number;
+  description: string | null;
+  avatar_path: string | null;
+  avatar_mime: string | null;
+  is_public: boolean;
+  allow_in_feed: boolean;
+  last_post_seq: number;
+  posts_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MeChannel extends Channel {
+  last_read_seq: number;
+  muted: boolean;
+  subscribed_at: string;
+  unread: number;
+}
+
+export interface ChannelPost {
+  channel_id: string;
+  seq_id: number;
+  id: string;
+  author_id: string | null;
+  content: string;
+  content_format: 'plain' | 'markdown' | string;
+  media: ChannelMedia[] | null;
+  link_preview: Record<string, unknown> | null;
+  in_feed: boolean;
+  is_edited: boolean;
+  edited_at: string | null;
+  deleted_at: string | null;
+  views_count: number;
+  forwards_count: number;
+  reactions_count: number;
+  comments_count: number;
+  created_at: string;
+  /** Local optimistic marker. */
+  _pending?: boolean;
+}
+
 export interface Chat {
   id: string;
-  type?: 'direct' | 'group';
+  type?: 'direct' | 'group' | 'channel';
   username?: string;
   display_name?: string;
   avatar_url?: string;
@@ -50,6 +111,8 @@ export interface Chat {
   created_at?: string | null;
   wallpaper_preset?: 'solid' | 'doodle' | 'photo';
   wallpaper_photo_url?: string | null;
+  /** Public channel metadata (только для type === 'channel'). */
+  channel?: Channel;
 }
 
 /** Роль участника группы. Админов может быть много (owner — один). */
@@ -103,6 +166,11 @@ export interface Message {
   content: string;
   nonce?: string;
   type?: 'text' | 'sticker' | 'gif' | 'voice' | 'call_log' | 'file';
+  /**
+   * Маркер публичного контента. Для `channel_post` все общие хуки обязаны
+   * выйти ДО любой криптографии (см. message-decode/use-messages/use-realtime).
+   */
+  kind?: 'channel_post';
   voice?: {
     path: string;
     nonce: string;

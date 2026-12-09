@@ -136,6 +136,9 @@ export function useRealtime({
         async (payload: any) => {
           if (!isMountedRef.current) return;
           const nm = payload.new as any;
+          // Публичные каналы идут через отдельный WS-канал echo-channel-service,
+          // а не через `messages`. Никогда не расшифровываем их здесь.
+          if (nm.kind === "channel_post") return;
           if (nm.sender_id === user.id) return;
 
           // ГРУППА: receiver_id = groupId, отправитель — любой участник.
@@ -243,6 +246,7 @@ export function useRealtime({
         async (payload: any) => {
           if (!isMountedRef.current) return;
           const nm = payload.new as any;
+          if (nm.kind === "channel_post") return;
           const updGroup = chatsRef.current.find(
             (c) => c.type === 'group' && c.id === nm.receiver_id,
           );

@@ -28,6 +28,12 @@ export async function decodeMessageRow(
   row: any,
   ctx: DecodeMessageContext,
 ): Promise<Message> {
+  // Публичный канал: контент открытый, `nonce` нет. Криптографию НЕ трогаем —
+  // даже если строка случайно попала в выборку `messages`.
+  if (row?.kind === "channel_post") {
+    return { ...row, content: row.content ?? "" } as Message;
+  }
+
   if (row.type === "call_log") {
     const meta = parseCallLogJson(row.content || "");
     return {

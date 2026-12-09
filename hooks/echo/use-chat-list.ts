@@ -424,6 +424,9 @@ export function useChatList(
         preview = '📸 Sticker';
       } else if (msgType === 'gif') {
         preview = '🎥 GIF';
+      } else if (chatData.lastMsgRaw.kind === 'channel_post') {
+        // Публичный канал: открытый текст, не гоняем через E2EE-дешифратор.
+        preview = chatData.lastMsgRaw.content || 'Канал';
       } else {
         // Только текст прогоняем через E2EE-дешифратор
         const decrypted = await decrypt(

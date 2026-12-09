@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback, Suspense } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, Suspense } from "react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -13,6 +13,9 @@ import { useNotificationSettings } from "@/hooks/echo/use-notification-settings"
 import { useFcm } from "@/hooks/echo/use-fcm";
 import { getFcmToken } from "@/lib/fcm";
 import { useChatList } from "@/hooks/echo/use-chat-list";
+import { useChannels } from "@/hooks/echo/use-channels";
+import { useChannelRealtime } from "@/hooks/echo/use-channel-realtime";
+import { useE2EE } from "@/hooks/echo/use-e2ee";
 import { useMessages } from "@/hooks/echo/use-messages";
 import { useNetworkQueue } from "@/hooks/echo/use-network-queue";
 import { useRealtime } from "@/hooks/echo/use-realtime";
@@ -24,13 +27,16 @@ import { fetchProfileByUsername, primeProfileCache, rememberProfile } from "@/ho
 import { saveDevice, generateHWID, getDevices, deleteDevice } from "@/lib/db";
 import { detectDevice } from "@/lib/device-info";
 import dynamic from "next/dynamic";
-import type { UserProfile, Chat, Message, NetworkMode, AppTab, ConnectionStatus, PendingMessage } from "@/hooks/echo/types";
+import type { UserProfile, Chat, Message, NetworkMode, AppTab, ConnectionStatus, PendingMessage, Channel } from "@/hooks/echo/types";
 import { ChatSidebar } from "@/components/echo/app/chat-sidebar";
 import { GroupCreateModal } from "@/components/echo/app/group-create-modal";
+import { ChannelCreateModal } from "@/components/echo/app/channel-create-modal";
 import { MobileTabBar } from "@/components/echo/app/mobile-tab-bar";
 import { CallOverlay, type OutgoingCallRequest, type CallLogData, deriveRoomId } from "@/components/echo/app/CallOverlay";
 import { serializeCallLog } from "@/hooks/echo/call-log";
 import { ChatArea } from "@/components/echo/app/chat-area";
+import { ChannelView, type ChannelHint } from "@/components/echo/app/channel-view";
+import { forwardChannelPostToChat } from "@/lib/forward";
 import { AppNavRail } from "@/components/echo/app/app-nav-rail";
 import { AudioPlayerProvider } from "@/components/echo/app/audio-player-provider";
 
@@ -67,6 +73,7 @@ function EchoAppContent() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   // New Group UI (первый шаг — меню создания, логики групп пока нет).
   const [isGroupCreateOpen, setIsGroupCreateOpen] = useState(false);
+  const [isChannelCreateOpen, setIsChannelCreateOpen] = useState(false);
   const [outgoingCall, setOutgoingCall] = useState<OutgoingCallRequest | null>(null);
   const [isQuarantined, setIsQuarantined] = useState(false);
   const [quarantineTime, setQuarantineTime] = useState("");
@@ -83,6 +90,64 @@ function EchoAppContent() {
   const { connectionStatus, setConnectionStatus } = useConnection(() => reconnectRef.current());
 
   const { chats, setChats, chatsFetchError, fetchChats, selectedChat, setSelectedChat, selectedChatRef, drafts, saveDraft, onlineUsers } = useChatList(user, connectionStatus);
+
+  // ─── Публичные каналы (Phase 5) ───
+  // Каналы живут отдельно от E2E-списка: свой источник (echo-channel-service),
+  // свой WS, свой кэш. В `chats` (E2E) они не попадают, чтобы useMessages /
+  // useRealtime / useE2EE никогда их не трогали.
+  const [selectedChannel, setSelectedChannel] = useState<Channel | null>(null);
+  const {
+    channelChats,
+    subscribedIds: channelSubscribedIds,
+    noteHint: noteChannelHint,
+    noteRead: noteChannelRead,
+    subscribe: subscribeChannel,
+    unsubscribe: unsubscribeChannel,
+    refresh: refreshChannels,
+  } = useChannels(user?.id ?? null);
+  const { encryptMessage } = useE2EE(chats);
+
+  const [channelHint, setChannelHint] = useState<ChannelHint | null>(null);
+  const [channelReconnectNonce, setChannelReconnectNonce] = useState(0);
+  const selectedChannelRef = useRef<Channel | null>(null);
+  selectedChannelRef.current = selectedChannel;
+
+  // Открытый канал + каналы, видимые в списке.
+  const channelIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (selectedChannel?.id) ids.add(selectedChannel.id);
+    for (const c of channelChats) {
+      if (c.channel?.id) ids.add(c.channel.id);
+    }
+    return Array.from(ids);
+  }, [selectedChannel?.id, channelChats]);
+
+  useChannelRealtime({
+    channelIds,
+    onHint: (channelId, seqId) => {
+      noteChannelHint(channelId, seqId);
+      if (selectedChannelRef.current?.id === channelId) {
+        setChannelHint({ channelId, seqId, nonce: Date.now() });
+      }
+    },
+    onReconnect: () => setChannelReconnectNonce((n) => n + 1),
+  });
+
+  // Список для сайдбара = E2E-чаты + публичные каналы (по свежести).
+  const sidebarChats = useMemo(() => {
+    const merged = [...channelChats, ...chats];
+    merged.sort(
+      (a, b) =>
+        new Date(b.lastMessageTime || b.created_at || 0).getTime() -
+        new Date(a.lastMessageTime || a.created_at || 0).getTime(),
+    );
+    return merged;
+  }, [channelChats, chats]);
+  const sidebarSelectedChat = useMemo(() => {
+    if (selectedChat) return selectedChat;
+    if (!selectedChannel) return null;
+    return channelChats.find((c) => c.id === selectedChannel.id) ?? null;
+  }, [selectedChat, selectedChannel, channelChats]);
 
   // Группа создана только что: fetchChats подтянет её в список, а эффект
   // ниже откроет чат, как только элемент появится (realtime/сеть).
@@ -133,6 +198,7 @@ function EchoAppContent() {
       };
 
       originalChatRef.current = selectedChat;
+      setSelectedChannel(null);
       setSelectedChat(chat);
       setIsRightPanelOpen(true);
     } catch (err) {
@@ -306,6 +372,21 @@ const setEditingMessageSafe = (msg: any) => {
     });
   }, [selectedChat, isMobile, setSelectedChat, setSearchOpen]);
 
+  // Открытый публичный канал: системный back / Esc / edge-swipe закрывают его
+  // так же, как стрелка «Назад» в ChannelView.
+  useEffect(() => {
+    if (!selectedChannel) return;
+    return registerNavLayer({
+      id: "selected-channel",
+      priority: 60,
+      isOpen: () => true,
+      close: () => {
+        setSelectedChannel(null);
+        if (isMobile) setSearchOpen(false);
+      },
+    });
+  }, [selectedChannel, isMobile, setSearchOpen]);
+
   // Esc (десктоп) → closeTopLayer(). Если идёт запись голоса (rec !== "idle"),
   // Esc отменяет запись в ChatInput — навигационный Esc не срабатывает.
   useEffect(() => {
@@ -355,19 +436,27 @@ const setEditingMessageSafe = (msg: any) => {
     try {
       if (closeTopLayer()) return;
       // Fallback на случай, когда реестр пуст (не должен случаться):
-      // закрываем чат — та же onBack-логика.
+      // закрываем чат/канал — та же onBack-логика.
       setSelectedChat(null);
+      setSelectedChannel(null);
       setSearchOpen(false);
     } catch (err) {
       console.error("[BACK-NAV] edge-swipe commit failed:", err);
     }
   }, [setSelectedChat, setSearchOpen]);
   const edgeBackEnabled =
-    isMobile && (!!selectedChat || isSettingsOpen || !!editingMessage || !!replyingTo || isRightPanelOpen);
+    isMobile &&
+    (!!selectedChat ||
+      !!selectedChannel ||
+      isChannelCreateOpen ||
+      isSettingsOpen ||
+      !!editingMessage ||
+      !!replyingTo ||
+      isRightPanelOpen);
   const { dragX, sidebarX } = useEdgeBackGesture(
     edgeBackEnabled,
     edgeCommit,
-    isMobile && !!selectedChat, // сайдбар за экраном, когда открыт чат
+    isMobile && (!!selectedChat || !!selectedChannel), // сайдбар за экраном, когда открыт чат/канал
   );
 
 
@@ -1046,7 +1135,7 @@ useEffect(() => {
           // размонтируется (hidden) — он постоянно живёт за левым краем
           // (x = -W из use-edge-back) и подъезжает синхронно с жестом.
           // Это убирает «моргание» списка: mount в момент жеста его и давал.
-          isMobile && selectedChat
+          isMobile && (selectedChat || selectedChannel)
             ? "absolute inset-y-0 left-0 w-full flex z-0"
             : "w-full md:w-auto flex shrink-0 h-full relative z-0"
         )}
@@ -1056,9 +1145,9 @@ useEffect(() => {
           setActiveTab={setActiveTab}
           connectionStatus={connectionStatus}
           activeMode={activeMode}
-          chats={chats}
+          chats={sidebarChats}
           chatsFetchError={chatsFetchError}
-          selectedChat={selectedChat}
+          selectedChat={sidebarSelectedChat}
           onlineUsers={onlineUsers}
           searchOpen={searchOpen}
           searchQuery={searchQuery}
@@ -1073,11 +1162,18 @@ useEffect(() => {
             setSelectedChat(chat);
           }, (prof) => setChats(prev => [...prev, prof as any]))}
           onSelectChat={(chat) => {
-            setSelectedChat(chat);
+            if (chat.type === "channel" && chat.channel) {
+              setSelectedChat(null);
+              setIsRightPanelOpen(false);
+              setSelectedChannel(chat.channel);
+            } else {
+              setSelectedChannel(null);
+              setSelectedChat(chat);
+            }
           }}
           onOpenSettings={() => setIsSettingsOpen(true)}
           onCreateGroup={() => setIsGroupCreateOpen(true)}
-          onCreateChannel={() => toast.info("Создание каналов скоро")}
+          onCreateChannel={() => setIsChannelCreateOpen(true)}
         />
         <GroupCreateModal
           open={isGroupCreateOpen}
@@ -1090,6 +1186,15 @@ useEffect(() => {
             if (user?.id) void fetchChats(user.id);
           }}
         />
+        <ChannelCreateModal
+          open={isChannelCreateOpen}
+          onClose={() => setIsChannelCreateOpen(false)}
+          onCreated={(channel) => {
+            setSelectedChat(null);
+            setSelectedChannel(channel as unknown as Channel);
+            void refreshChannels();
+          }}
+        />
       </motion.div>
 
       {/* --- 3. Main Communication Area --- */}
@@ -1099,9 +1204,39 @@ useEffect(() => {
           "min-w-0 min-h-0",
           // На мобиле с открытым чатом ChatArea — фуллскрин-оверлей над
           // сайдбаром: во время edge-жеста он уезжает вправо, открывая список.
-          isMobile && selectedChat ? "absolute inset-0 z-20 flex" : "flex-1 flex relative"
+          isMobile && (selectedChat || selectedChannel) ? "absolute inset-0 z-20 flex" : "flex-1 flex relative"
         )}
       >
+        {selectedChannel ? (
+          <ChannelView
+            user={user}
+            channel={selectedChannel}
+            chats={chats}
+            isMobile={isMobile}
+            connectionStatus={connectionStatus}
+            isSubscribed={channelSubscribedIds.has(selectedChannel.id)}
+            hint={channelHint}
+            reconnectNonce={channelReconnectNonce}
+            onBack={() => {
+              setSelectedChannel(null);
+              if (isMobile) setSearchOpen(false);
+            }}
+            onSubscribe={subscribeChannel}
+            onUnsubscribe={unsubscribeChannel}
+            onRead={noteChannelRead}
+            onForward={async (post, targetChatId) => {
+              const targetChat = chats.find((c) => c.id === targetChatId);
+              if (!targetChat || !user) throw new Error("Чат недоступен");
+              await forwardChannelPostToChat({
+                post,
+                channel: selectedChannel,
+                targetChat,
+                user,
+                encryptMessage,
+              });
+            }}
+          />
+        ) : (
         <ChatArea
           user={user}
           selectedChat={selectedChat}
@@ -1148,6 +1283,7 @@ useEffect(() => {
             setIsRightPanelOpen(false);
           }}
         />
+        )}
       </motion.div>
 
       {/* --- Settings Modal --- */}
@@ -1186,7 +1322,7 @@ useEffect(() => {
       </div>
 
       {/* --- Mobile Hotbar --- */}
-      {isMobile && !selectedChat && (
+      {isMobile && !selectedChat && !selectedChannel && (
         <MobileTabBar
           activeTab={activeTab}
           setActiveTab={setActiveTab}

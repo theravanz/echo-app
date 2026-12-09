@@ -271,6 +271,11 @@ export function useMessages(
 
       const processed = await Promise.all(
         (data || []).map(async (m: any) => {
+          // Публичный канал: открытый контент без `nonce`. Выходим ДО
+          // любого E2EE-дешифрования (каналы не должны касаться crypto.rs).
+          if (m.kind === "channel_post") {
+            return { ...m, content: m.content ?? "" } as Message;
+          }
           // Логи звонков НЕ шифруются E2EE — пропускаем дешифратор,
           // парсим незашифрованный JSON-метаданные из content.
           if (m.type === "call_log") {
