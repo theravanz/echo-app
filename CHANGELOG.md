@@ -10,6 +10,23 @@
   - публикация атомарна через `channel_publish` (seq + post + outbox hint, без перебора подписчиков); непрочитанное считается как `last_post_seq - last_read_seq`, история и gap-fill — строго keyset без `OFFSET`;
   - RLS и гранты закрывают запись клиентам, `channel_outbox`, `channel_post_events` и identity-последовательности недоступны `anon`/`authenticated`; таблица `messages` и E2E-пайплайн не затронуты.
 
+### Добавлено — Публичные каналы: клиент и UI (Фаза 5, этап 4)
+
+- **Клиент `echo-channel-service` и экран публичного канала** (`lib/channel-api.ts`, `lib/forward.ts`, `hooks/echo/use-channels.ts`, `use-channel-posts.ts`, `use-channel-realtime.ts`, `components/echo/app/channel-view.tsx`, `channel-post.tsx`, `channel-composer.tsx`, `channel-create-modal.tsx`, `app/app/page.tsx`):
+  - `ChannelServiceClient` — HTTP с JWT и единой обработкой ошибок; `ChannelSocket` на `/v1/ws` с auth-кадром `{"op":"auth","token"}`, динамическими `sub`/`unsub` (ref-counting), `ping`/`pong` и авто-реконнектом с экспоненциальным backoff;
+  - лента и экран канала — keyset (`before_seq`), gap-fill через `GET /v1/channels/{id}/posts/after` по WS-хинтам и после реконнекта; дедуп по `seq_id` и оптимистичная публикация;
+  - непрочитанное — разница серверных курсоров `last_post_seq - last_read_seq`; `mark_read` атомарный через `IntersectionObserver` (только реально видимые посты);
+  - список подписок (`/v1/me/channels`) кешируется в SQLCipher через `chat-cache` и открывается офлайн, как и посты;
+  - `channel-create-modal` (username, описание, аватар, `allow_in_feed`) и `channel-composer`: публикация только через API сервиса, медиа — в публичный bucket `channel-media` без `nonce`;
+  - безопасный рендер: только текстовые узлы и ссылки `rel="noopener noreferrer nofollow"`, без `dangerouslySetInnerHTML`;
+  - forward поста в E2E-чат — публичный текст/ссылки + обычное E2E-шифрование целевого чата, исходный пост не меняется;
+  - каналы изолированы от E2E: ранние выходы `channel_post` в `message-decode`, `use-messages`, `use-realtime`, `use-chat-list`; `crypto_*` для каналов не вызывается.
+- **UI-слои и мобильная адаптация каналов** (`channel-create-modal.tsx`, `channel-view.tsx`, `channel-composer.tsx`, `app/app/page.tsx`):
+  - модалка создания и пикер пересылки рендерятся через `createPortal(document.body)`, поэтому выходят из stacking context сайдбара, перекрывают `Access Secure Vault` и стабильно ловят клики;
+  - шапка и композер учитывают `safe-area-inset-*`; оба модальных слоя зарегистрированы в `back-nav`, а открытый канал закрывается системным back/Esc/edge-swipe.
+- **Шаблон окружения** (`.env.example`, `.gitignore`):
+  - добавлен пример переменных (Supabase, OTA, Firebase, `NEXT_PUBLIC_CHANNEL_SERVICE_URL`, `NEXT_PUBLIC_CHANNELS_V2`) и исключение `!.env.example`, чтобы шаблон коммитился.
+
 ### Added — Audio
 
 - **Global compact audio mini-player** (`components/echo/app/audio-player-provider.tsx`, `audio-mini-player.tsx`, `lib/audio-tracks.ts`, `chat-area.tsx`, `chat-sidebar.tsx`, `message-bubble.tsx`, `audio-file-bubble.tsx`):
