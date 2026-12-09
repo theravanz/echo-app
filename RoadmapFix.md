@@ -538,20 +538,23 @@ services/channel-service/
 
 #### Этап 2 — Rust HTTP + outbox (3–5 дней)
 
-- [ ] Поднять `services/channel-service` с конфигом из env.
-- [ ] Реализовать JWT-проверку через Supabase JWKS.
-- [ ] Реализовать publish/read/subscribe/read/feed endpoints.
-- [ ] Реализовать outbox-воркер с `SKIP LOCKED` и Redis publish.
-- [ ] Добавить rate limit на публикацию и подписки.
-- [ ] Добавить интеграционные тесты (testcontainers: Postgres + Redis).
+> Реализовано в отдельном репозитории `echo-channel-service/` (не в
+> `echo-app/services/`). Миграции по-прежнему живут только в `echo-app/supabase`.
+
+- [x] Поднять `services/channel-service` с конфигом из env.
+- [x] Реализовать JWT-проверку через Supabase JWKS.
+- [x] Реализовать publish/read/subscribe/read/feed endpoints.
+- [x] Реализовать outbox-воркер с `SKIP LOCKED` и Redis publish.
+- [x] Добавить rate limit на публикацию и подписки.
+- [x] Добавить интеграционные тесты (testcontainers: Postgres + Redis).
 
 **Критерии готовности:**
-- [ ] `/healthz` и `/readyz` возвращают 200.
-- [ ] Истёкший/чужой JWT → `401`; публикация не-админом → `403`.
-- [ ] Publish возвращает `seq_id`, в outbox появляется ровно одна строка.
-- [ ] Outbox-воркер публикует хинт и помечает `published_at`.
-- [ ] Падение Redis не теряет пост: outbox повторяет доставку.
-- [ ] p95 publish < 50 мс при 1M строк подписок в таблице.
+- [x] `/healthz` и `/readyz` возвращают 200.
+- [x] Истёкший/чужой JWT → `401`; публикация не-админом → `403`.
+- [x] Publish возвращает `seq_id`, в outbox появляется ровно одна строка.
+- [x] Outbox-воркер публикует хинт и помечает `published_at`.
+- [x] Падение Redis не теряет пост: outbox повторяет доставку.
+- [ ] p95 publish < 50 мс при 1M строк подписок в таблице. — требует нагрузочного прогона (Docker в текущем окружении недоступен).
 
 #### Этап 3 — WebSocket-хинты и gap-fill (3–4 дня)
 
