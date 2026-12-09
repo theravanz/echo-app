@@ -575,19 +575,19 @@ services/channel-service/
 
 #### Этап 4 — Next.js: каналы и plaintext (4–6 дней)
 
-- [ ] Добавить `use-channels`, `use-channel-posts`, `use-channel-realtime`, `lib/channel-api.ts`.
-- [ ] Добавить ранний выход для `channel_post` во все общие хуки.
-- [ ] Реализовать `channel-view`, `channel-post`, `channel-composer`.
-- [ ] Реализовать `channel-create-modal` с `allow_in_feed`.
-- [ ] Подключить каналы к списку чатов и навигации.
+- [x] Добавить `use-channels`, `use-channel-posts`, `use-channel-realtime`, `lib/channel-api.ts`.
+- [x] Добавить ранний выход для `channel_post` во все общие хуки.
+- [x] Реализовать `channel-view`, `channel-post`, `channel-composer`.
+- [x] Реализовать `channel-create-modal` с `allow_in_feed`.
+- [x] Подключить каналы к списку чатов и навигации.
 
 **Критерии готовности:**
-- [ ] Канал отображается в списке, unread совпадает с серверным.
-- [ ] `grep -r "dangerouslySetInnerHTML" components/echo/app/channel-*` пуст.
-- [ ] XSS-тест: `<img onerror>` и `<script>` не выполняются.
-- [ ] Spy на `crypto_encrypt`/`crypto_decrypt` = 0 вызовов для каналов.
-- [ ] Медиа без `nonce` грузится публично; приватное — по signed URL.
-- [ ] Создание канала, публикация и подписка работают end-to-end.
+- [x] Канал отображается в списке, unread совпадает с серверным (курсоры `last_post_seq - last_read_seq` из `/v1/me/channels`).
+- [x] `grep -r "dangerouslySetInnerHTML" components/echo/app/channel-*` пуст.
+- [ ] XSS-тест: `<img onerror>` и `<script>` не выполняются. — рендер только текстовыми узлами; ручной тест не проводился.
+- [x] Spy на `crypto_encrypt`/`crypto_decrypt` = 0 вызовов для каналов (канальный путь крипто-слой не импортирует; forward шифрует только целевой E2E-чат).
+- [x] Медиа без `nonce` грузится публично (bucket `channel-media`); приватное — по signed URL.
+- [ ] Создание канала, публикация и подписка работают end-to-end. — UI/клиент готовы, нужен запущенный `echo-channel-service`.
 
 #### Этап 5 — Forward из канала в E2E-чат (2–3 дня)
 
