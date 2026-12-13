@@ -70,6 +70,23 @@ Security:
 - the existing public channel policy is narrowed from `USING (true)` to
   `USING (is_public)`; private channels and their posts are invisible to anon.
 
+## Stage 4 — `channel-media` storage
+
+`0025_channel_media_storage.sql` owns the storage side of channels. The bucket
+was created manually in the dashboard and had no `storage.objects` policies,
+so every client upload failed with `new row violates row-level security policy`.
+
+- bucket `channel-media` is public (channel media is not E2E-encrypted and is
+  read with `getPublicUrl()`);
+- `avatars/<file>` — any authenticated user (avatar is uploaded before the
+  channel row exists);
+- `<channel_id>/<file>` — only members of `channel_admins` for that channel;
+- update/delete — object uploader (`owner_id`) or a channel admin;
+- public `SELECT` policy keeps signed URLs/listing working.
+
+If `supabase db push` cannot reach the database (direct IPv6 connection), run
+the migration body in the Supabase SQL Editor.
+
 ## Verification performed
 
 - Both migrations ran in a `BEGIN … ROLLBACK` transaction against the linked

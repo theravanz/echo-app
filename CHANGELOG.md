@@ -10,6 +10,10 @@
   - публикация атомарна через `channel_publish` (seq + post + outbox hint, без перебора подписчиков); непрочитанное считается как `last_post_seq - last_read_seq`, история и gap-fill — строго keyset без `OFFSET`;
   - RLS и гранты закрывают запись клиентам, `channel_outbox`, `channel_post_events` и identity-последовательности недоступны `anon`/`authenticated`; таблица `messages` и E2E-пайплайн не затронуты.
 
+### Исправлено — загрузка медиа каналов (Фаза 5)
+
+- **`channel-media` storage RLS** (`supabase/migrations/0025_channel_media_storage.sql`): bucket создавался вручную без политик, из-за чего любая загрузка из `channel-composer`/`channel-create-modal` падала с `StorageApiError: new row violates row-level security policy`. Миграция делает bucket публичным (как и ожидает `getPublicUrl()`), разрешает authenticated-загрузку аватаров в `avatars/*` и медиа постов только админам канала (`<channel_id>/*`), а update/delete — загрузившему или админу канала.
+
 ### Добавлено — Публичные каналы: клиент и UI (Фаза 5, этап 4)
 
 - **Клиент `echo-channel-service` и экран публичного канала** (`lib/channel-api.ts`, `lib/forward.ts`, `hooks/echo/use-channels.ts`, `use-channel-posts.ts`, `use-channel-realtime.ts`, `components/echo/app/channel-view.tsx`, `channel-post.tsx`, `channel-composer.tsx`, `channel-create-modal.tsx`, `app/app/page.tsx`):
