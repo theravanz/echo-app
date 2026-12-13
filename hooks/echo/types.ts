@@ -113,6 +113,10 @@ export interface Chat {
   wallpaper_photo_url?: string | null;
   /** Public channel metadata (только для type === 'channel'). */
   channel?: Channel;
+  /** Состояние подписки на канал (только для type === 'channel'). */
+  channel_subscribed?: boolean;
+  /** Уведомления канала выключены (muted). */
+  channel_muted?: boolean;
 }
 
 /** Роль участника группы. Админов может быть много (owner — один). */

@@ -12,10 +12,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   TbArrowLeft,
+  TbBell,
+  TbBellOff,
   TbDotsVertical,
-  TbUser,
   TbPalette,
   TbTrash,
+  TbUser,
+  TbX,
 } from "react-icons/tb";
 import type { Chat, UserProfile, NetworkMode } from "@/hooks/echo/types";
 import { SecureAvatar } from "./secure-avatar";
@@ -23,14 +26,20 @@ import { SecureAvatar } from "./secure-avatar";
 interface ChatHeaderProps {
   selectedChat: Chat | null;
   isMobile: boolean;
-  activeMode: NetworkMode;
-  user: UserProfile | null;
+  activeMode?: NetworkMode;
+  user?: UserProfile | null;
   isOnline: boolean;
   lastSeenLabel?: string | null;
   onBack: () => void;
-  onOpenProfile: () => void;
-  onOpenBgPicker: () => void;
-  onClearChat: () => void;
+  onOpenProfile?: () => void;
+  onOpenBgPicker?: () => void;
+  onClearChat?: () => void;
+  /** Канал: состояние подписки и уведомлений для меню. */
+  channelSubscribed?: boolean;
+  channelMuted?: boolean;
+  channelActionBusy?: boolean;
+  onToggleChannelMute?: () => void;
+  onToggleChannelSubscription?: () => void;
 }
 
 export const ChatHeader = memo(function ChatHeader({
@@ -42,17 +51,25 @@ export const ChatHeader = memo(function ChatHeader({
   onClearChat,
   isOnline,
   lastSeenLabel,
+  channelSubscribed = false,
+  channelMuted = false,
+  channelActionBusy = false,
+  onToggleChannelMute,
+  onToggleChannelSubscription,
 }: ChatHeaderProps) {
   if (!selectedChat) return null;
 
   const isGroup = selectedChat.type === 'group';
+  const isChannel = selectedChat.type === 'channel';
   const memberCount = selectedChat.member_count ?? 1;
 
-  const statusText = isGroup
-    ? `${memberCount} участников`
-    : (isOnline
-        ? "в сети"
-        : (lastSeenLabel ? `был(а) ${lastSeenLabel}` : "не в сети"));
+  const statusText = isChannel
+    ? `${memberCount.toLocaleString("ru-RU")} подписчиков`
+    : isGroup
+      ? `${memberCount} участников`
+      : (isOnline
+          ? "в сети"
+          : (lastSeenLabel ? `был(а) ${lastSeenLabel}` : "не в сети"));
 
   return (
     <header
@@ -74,7 +91,10 @@ export const ChatHeader = memo(function ChatHeader({
 
       <div
         onClick={onOpenProfile}
-        className="rounded-full border border-white/10 flex items-center justify-center text-sm font-bold shadow-md shrink-0 mr-3 cursor-pointer overflow-hidden"
+        className={cn(
+          "rounded-full border border-white/10 flex items-center justify-center text-sm font-bold shadow-md shrink-0 mr-3 overflow-hidden",
+          onOpenProfile && "cursor-pointer",
+        )}
         style={{
           width: isMobile ? 40 : 44,
           height: isMobile ? 40 : 44,
@@ -92,23 +112,27 @@ export const ChatHeader = memo(function ChatHeader({
             className="w-full h-full object-cover"
           />
         ) : (
-          safeChar(isGroup ? selectedChat.display_name : (selectedChat.display_name || selectedChat.username))
+          safeChar(isGroup || isChannel ? selectedChat.display_name : (selectedChat.display_name || selectedChat.username))
         )}
       </div>
 
       <div
         onClick={onOpenProfile}
-        className="flex-1 min-w-0 max-w-full overflow-hidden mr-3 cursor-pointer"
+        className={cn("flex-1 min-w-0 max-w-full overflow-hidden mr-3", onOpenProfile && "cursor-pointer")}
       >
         <div className="block max-w-full text-white whitespace-nowrap overflow-hidden text-ellipsis font-semibold" style={{ fontSize: isMobile ? 15 : 17 }}>
-          {isGroup ? (selectedChat.display_name || "Группа") : (selectedChat.display_name || selectedChat.username)}
+          {isGroup
+            ? (selectedChat.display_name || "Группа")
+            : isChannel
+              ? (selectedChat.display_name || selectedChat.username || "Канал")
+              : (selectedChat.display_name || selectedChat.username)}
         </div>
         <div
           className="block max-w-full whitespace-nowrap overflow-hidden text-ellipsis transition-colors"
           style={{
             fontSize: isMobile ? 11 : 12,
             fontFamily: "monospace",
-            color: isGroup ? "rgba(161,161,170,0.8)" : (isOnline ? "#22c55e" : "rgba(161,161,170,0.8)"),
+            color: isGroup || isChannel ? "rgba(161,161,170,0.8)" : (isOnline ? "#22c55e" : "rgba(161,161,170,0.8)"),
           }}
         >
           {statusText}
@@ -116,6 +140,7 @@ export const ChatHeader = memo(function ChatHeader({
       </div>
 
       <div className="flex items-center shrink-0" style={{ gap: isMobile ? 8 : 16 }}>
+        {(!isChannel || onToggleChannelMute || onToggleChannelSubscription) && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -130,21 +155,59 @@ export const ChatHeader = memo(function ChatHeader({
             align="end"
             className="w-52 bg-zinc-950/90 backdrop-blur-2xl border border-white/10 rounded-2xl p-1.5 shadow-2xl"
           >
-            <DropdownMenuItem onClick={onOpenProfile} className="rounded-xl p-2.5 text-sm cursor-pointer">
-              <TbUser className="w-4 h-4 mr-3 text-zinc-400" /> Профиль
-            </DropdownMenuItem>
-            <DropdownMenuItem onClick={onOpenBgPicker} className="rounded-xl p-2.5 text-sm cursor-pointer">
-              <TbPalette className="w-4 h-4 mr-3 text-zinc-400" /> Сменить фон
-            </DropdownMenuItem>
-            <DropdownMenuSeparator className="bg-white/5 my-1" />
-            <DropdownMenuItem
-              onClick={() => { if (window.confirm("Удалить переписку?")) onClearChat(); }}
-              className="rounded-xl p-2.5 text-sm cursor-pointer text-red-500"
-            >
-              <TbTrash className="w-4 h-4 mr-3" /> Очистить чат
-            </DropdownMenuItem>
+            {isChannel ? (
+              <>
+                {channelSubscribed && onToggleChannelMute && (
+                  <DropdownMenuItem
+                    disabled={channelActionBusy}
+                    onClick={onToggleChannelMute}
+                    className="rounded-xl p-2.5 text-sm cursor-pointer"
+                  >
+                    {channelMuted ? (
+                      <TbBell className="w-4 h-4 mr-3 text-zinc-400" />
+                    ) : (
+                      <TbBellOff className="w-4 h-4 mr-3 text-zinc-400" />
+                    )}
+                    {channelMuted ? "Включить уведомления" : "Выключить уведомления"}
+                  </DropdownMenuItem>
+                )}
+                {onToggleChannelSubscription && (
+                  <>
+                    <DropdownMenuSeparator className="bg-white/5 my-1" />
+                    <DropdownMenuItem
+                      disabled={channelActionBusy}
+                      onClick={onToggleChannelSubscription}
+                      className={cn(
+                        "rounded-xl p-2.5 text-sm cursor-pointer",
+                        channelSubscribed ? "text-red-500" : "text-primary",
+                      )}
+                    >
+                      <TbX className="w-4 h-4 mr-3" />
+                      {channelSubscribed ? "Отписаться" : "Подписаться"}
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                <DropdownMenuItem onClick={onOpenProfile} className="rounded-xl p-2.5 text-sm cursor-pointer">
+                  <TbUser className="w-4 h-4 mr-3 text-zinc-400" /> Профиль
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={onOpenBgPicker} className="rounded-xl p-2.5 text-sm cursor-pointer">
+                  <TbPalette className="w-4 h-4 mr-3 text-zinc-400" /> Сменить фон
+                </DropdownMenuItem>
+                <DropdownMenuSeparator className="bg-white/5 my-1" />
+                <DropdownMenuItem
+                  onClick={() => { if (window.confirm("Удалить переписку?")) onClearChat?.(); }}
+                  className="rounded-xl p-2.5 text-sm cursor-pointer text-red-500"
+                >
+                  <TbTrash className="w-4 h-4 mr-3" /> Очистить чат
+                </DropdownMenuItem>
+              </>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
+        )}
       </div>
     </header>
   );

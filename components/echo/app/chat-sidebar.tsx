@@ -352,6 +352,8 @@ export function ChatSidebar({
         )}
 {chats.map((chat) => {
           const isGroup = chat.type === 'group';
+          const isChannel = chat.type === 'channel';
+          const isDirect = !isGroup && !isChannel;
           return (
             <button
               key={chat.id}
@@ -370,20 +372,33 @@ export function ChatSidebar({
                   {chat.avatar_url || chat.avatar_storage_path ? (
                     <SecureAvatar src={chat.avatar_url} bucket="avatars" path={chat.avatar_storage_path || undefined} nonce={chat.avatar_nonce} mime={chat.avatar_mime} fallback={safeChar(chat.display_name || chat.username)} className="w-full h-full object-cover" />
                   ) : (
-                    safeChar(isGroup ? chat.display_name : (chat.display_name || chat.username))
+                    safeChar(isGroup || isChannel ? chat.display_name : (chat.display_name || chat.username))
                   )}
                 </div>
-                {!isGroup && onlineUsers.has(chat.id) && <div className="absolute bottom-0 right-0 w-3.5 h-3.5 bg-green-500 border-2 border-background rounded-full shadow-[0_0_8px_rgba(34,197,94,0.6)]" />}
+                {isDirect && onlineUsers.has(chat.id) && <div className="absolute bottom-0 right-0 w-3.5 h-3.5 bg-green-500 border-2 border-background rounded-full shadow-[0_0_8px_rgba(34,197,94,0.6)]" />}
+                {isChannel && (
+                  <div className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-background border border-white/10 flex items-center justify-center">
+                    <ChannelIcon className="w-3 h-3 text-primary" />
+                  </div>
+                )}
               </div>
               <div className="flex-1 text-left min-w-0">
                 <div className="flex items-center justify-between mb-1">
                   <span className="font-bold text-sm truncate group-hover:text-primary transition-colors">
-                    {isGroup ? (chat.display_name || "Группа") : (chat.display_name || chat.username)}
+                    {isGroup
+                      ? (chat.display_name || "Группа")
+                      : isChannel
+                        ? (chat.display_name || chat.username || "Канал")
+                        : (chat.display_name || chat.username)}
                   </span>
                   <span className="text-[10px] font-mono text-muted-foreground/60 uppercase tracking-tighter">{formatRelativeTime(chat.lastMessageTime || new Date().toISOString())}</span>
                 </div>
                 <p className="text-xs text-muted-foreground line-clamp-1 font-medium">
-                  {isGroup ? (chat.lastMessage || "Группа создана") : (chat.lastMessage || `@${chat.username}`)}
+                  {isGroup
+                    ? (chat.lastMessage || "Группа создана")
+                    : isChannel
+                      ? (chat.lastMessage || "Публичный канал")
+                      : (chat.lastMessage || `@${chat.username}`)}
                 </p>
               </div>
               {(chat.unreadCount ?? 0) > 0 && (

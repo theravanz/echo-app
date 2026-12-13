@@ -37,6 +37,7 @@ import { serializeCallLog } from "@/hooks/echo/call-log";
 import { ChatArea } from "@/components/echo/app/chat-area";
 import { ChannelView, type ChannelHint } from "@/components/echo/app/channel-view";
 import { forwardChannelPostToChat } from "@/lib/forward";
+import { getChannelClient } from "@/lib/channel-api";
 import { AppNavRail } from "@/components/echo/app/app-nav-rail";
 import { AudioPlayerProvider } from "@/components/echo/app/audio-player-provider";
 
@@ -103,6 +104,8 @@ function EchoAppContent() {
     noteRead: noteChannelRead,
     subscribe: subscribeChannel,
     unsubscribe: unsubscribeChannel,
+    setMuted: setChannelMuted,
+    upsertChannel,
     refresh: refreshChannels,
   } = useChannels(user?.id ?? null);
   const { encryptMessage } = useE2EE(chats);
@@ -148,6 +151,12 @@ function EchoAppContent() {
     if (!selectedChannel) return null;
     return channelChats.find((c) => c.id === selectedChannel.id) ?? null;
   }, [selectedChat, selectedChannel, channelChats]);
+
+  const selectedChannelChat = useMemo(
+    () => (selectedChannel ? channelChats.find((c) => c.id === selectedChannel.id) ?? null : null),
+    [selectedChannel, channelChats],
+  );
+  const selectedChannelMuted = Boolean(selectedChannelChat?.channel_muted);
 
   // Группа создана только что: fetchChats подтянет её в список, а эффект
   // ниже откроет чат, как только элемент появится (realtime/сеть).
@@ -524,20 +533,20 @@ const setEditingMessageSafe = (msg: any) => {
           } as Chat;
           setChats((prev) => prev.some((c) => c.id === existing!.id) ? prev : [existing!, ...prev]);
         } else {
-          const { data: channel } = await supabase
-            .from('channels')
-            .select('*')
-            .eq('username', username)
-            .maybeSingle();
-          if (channel) {
-            existing = {
-              id: channel.id,
-              username: channel.username,
-              display_name: channel.name,
-              avatar_url: channel.avatar_url || undefined,
-              unreadCount: 0,
-            } as Chat;
-            setChats((prev) => prev.some((c) => c.id === existing!.id) ? prev : [existing!, ...prev]);
+          // Не пользователь — возможно, публичный канал. Открываем его как
+          // канал (не подмешивая в E2E-список), чтобы работали подписка,
+          // mute и отдельный канал-композер.
+          const client = getChannelClient();
+          if (client) {
+            try {
+              const channel = await client.getChannelByUsername(username);
+              setSelectedChat(null);
+              setIsRightPanelOpen(false);
+              setSelectedChannel(channel);
+              return;
+            } catch (e) {
+              console.warn("[Deep-link] channel lookup failed:", e);
+            }
           }
         }
       } catch (err) {
@@ -546,11 +555,12 @@ const setEditingMessageSafe = (msg: any) => {
     }
 
     if (existing) {
+      setSelectedChannel(null);
       setSelectedChat(existing);
       // История загрузится эффектом ChatArea при смене selectedChat.id —
       // второй явный вызов давал дублирующий сетевой запрос.
     }
-  }, [user, chats, setChats, setSelectedChat]);
+  }, [user, chats, setChats, setSelectedChat, setSelectedChannel]);
 
   const { notifyNewMessage } = useNotifications({ user, chats, settings: notificationSettings, onNotificationClick: (chatId) => setSelectedChat(chats.find(c => c.id === chatId) || null) });
 
@@ -1190,6 +1200,15 @@ useEffect(() => {
           open={isChannelCreateOpen}
           onClose={() => setIsChannelCreateOpen(false)}
           onCreated={(channel) => {
+            // Сразу добавляем канал в список (владелец не обязан быть
+            // подписчиком), затем открываем его. Сеть обновит запись позже.
+            upsertChannel({
+              ...channel,
+              last_read_seq: channel.last_post_seq,
+              muted: false,
+              subscribed_at: channel.created_at,
+              unread: 0,
+            });
             setSelectedChat(null);
             setSelectedChannel(channel as unknown as Channel);
             void refreshChannels();
@@ -1215,6 +1234,7 @@ useEffect(() => {
             isMobile={isMobile}
             connectionStatus={connectionStatus}
             isSubscribed={channelSubscribedIds.has(selectedChannel.id)}
+            isMuted={selectedChannelMuted}
             hint={channelHint}
             reconnectNonce={channelReconnectNonce}
             onBack={() => {
@@ -1223,6 +1243,7 @@ useEffect(() => {
             }}
             onSubscribe={subscribeChannel}
             onUnsubscribe={unsubscribeChannel}
+            onToggleMute={setChannelMuted}
             onRead={noteChannelRead}
             onForward={async (post, targetChatId) => {
               const targetChat = chats.find((c) => c.id === targetChatId);

@@ -4,9 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import {
-  TbArrowLeft as ArrowLeft,
   TbSpeakerphone as ChannelIcon,
-  TbUsers as Users,
   TbLoader2 as Loader,
   TbRefresh as Refresh,
   TbBell as Bell,
@@ -23,6 +21,7 @@ import {
   type ChannelPost,
 } from "@/lib/channel-api";
 import { useChannelPosts } from "@/hooks/echo/use-channel-posts";
+import { ChatHeader } from "./chat-header";
 import { ChannelPostCard } from "./channel-post";
 import { ChannelComposer } from "./channel-composer";
 import type { Chat, ConnectionStatus, UserProfile } from "@/hooks/echo/types";
@@ -40,11 +39,13 @@ export interface ChannelViewProps {
   isMobile: boolean;
   connectionStatus: ConnectionStatus;
   isSubscribed: boolean;
+  isMuted: boolean;
   hint: ChannelHint | null;
   reconnectNonce: number;
   onBack: () => void;
   onSubscribe: (channelId: string) => Promise<void>;
   onUnsubscribe: (channelId: string) => Promise<void>;
+  onToggleMute: (channelId: string, muted: boolean) => Promise<void>;
   onRead?: (channelId: string, seq: number) => void;
   onForward: (post: ChannelPost, targetChatId: string) => Promise<void>;
 }
@@ -64,11 +65,13 @@ export function ChannelView({
   isMobile,
   connectionStatus,
   isSubscribed,
+  isMuted,
   hint,
   reconnectNonce,
   onBack,
   onSubscribe,
   onUnsubscribe,
+  onToggleMute,
   onRead,
   onForward,
 }: ChannelViewProps) {
@@ -76,6 +79,7 @@ export function ChannelView({
   const topSentinelRef = useRef<HTMLDivElement>(null);
   const [role, setRole] = useState<ChannelRole>(channel.owner_id && channel.owner_id === user?.id ? "owner" : null);
   const [subscribeBusy, setSubscribeBusy] = useState(false);
+  const [muteBusy, setMuteBusy] = useState(false);
   const [forwardPost, setForwardPost] = useState<ChannelPost | null>(null);
   const [forwardBusyId, setForwardBusyId] = useState<string | null>(null);
   // Порталы в body (вне transform-контекста чата): только после монтирования.
@@ -162,7 +166,7 @@ export function ChannelView({
   const readInFlightRef = useRef(false);
 
   const flushRead = useCallback(async () => {
-    if (!isSubscribed || !user?.id) return;
+    if (!isSubscribed || canPost || !user?.id) return;
     if (readInFlightRef.current) return;
     const seq = pendingReadRef.current;
     if (seq <= lastReadRef.current) return;
@@ -184,16 +188,16 @@ export function ChannelView({
         readTimerRef.current = setTimeout(() => void flushRead(), 700);
       }
     }
-  }, [channel.id, isSubscribed, onRead, user?.id]);
+  }, [channel.id, isSubscribed, onRead, user?.id, canPost]);
 
   const scheduleRead = useCallback(
     (seq: number) => {
-      if (!isSubscribed || seq <= 0 || seq <= lastReadRef.current) return;
+      if (!isSubscribed || canPost || seq <= 0 || seq <= lastReadRef.current) return;
       pendingReadRef.current = Math.max(pendingReadRef.current, seq);
       if (readTimerRef.current) clearTimeout(readTimerRef.current);
       readTimerRef.current = setTimeout(() => void flushRead(), 450);
     },
-    [flushRead, isSubscribed],
+    [flushRead, isSubscribed, canPost],
   );
 
   useEffect(() => {
@@ -263,6 +267,18 @@ export function ChannelView({
     }
   }, [channel.id, isSubscribed, onSubscribe, onUnsubscribe]);
 
+  const handleMuteToggle = useCallback(async () => {
+    if (!isSubscribed) return;
+    setMuteBusy(true);
+    try {
+      await onToggleMute(channel.id, !isMuted);
+    } catch (e: any) {
+      toast.error(e?.message || "Не удалось изменить уведомления");
+    } finally {
+      setMuteBusy(false);
+    }
+  }, [channel.id, isMuted, isSubscribed, onToggleMute]);
+
   const handleForwardSelect = useCallback(
     async (target: Chat) => {
       if (!forwardPost || forwardBusyId) return;
@@ -285,70 +301,37 @@ export function ChannelView({
     () => chats.filter((chat) => chat.type !== "channel"),
     [chats],
   );
-  const avatar = channelAvatarUrl(channel);
-  const online = connectionStatus === "connected";
+
+  // Канал в форме Chat, чтобы использовать ту же шапку, что у групп и DM.
+  const headerChat = useMemo<Chat>(() => ({
+    id: channel.id,
+    type: "channel",
+    username: channel.username,
+    display_name: channel.name,
+    avatar_url: channelAvatarUrl(channel) || undefined,
+    bio: channel.description || undefined,
+    member_count: channel.subscribers_count,
+    lastMessage: null,
+    lastMessageTime: null,
+    unreadCount: 0,
+    channel,
+    channel_subscribed: isSubscribed,
+    channel_muted: isMuted,
+  }), [channel, isMuted, isSubscribed]);
 
   return (
     <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-background/60">
-      {/* Header */}
-      <header
-        className={cn(
-          "flex shrink-0 items-center gap-3 border-b border-white/5 backdrop-blur-xl",
-          isMobile ? "h-auto px-3 pb-2 safe-pt-header" : "h-16 px-3",
-        )}
-      >
-        {isMobile && (
-          <button
-            type="button"
-            onClick={onBack}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted-foreground hover:bg-white/5 hover:text-foreground"
-            aria-label="Назад"
-          >
-            <ArrowLeft className="h-5 w-5" />
-          </button>
-        )}
-        <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/15 text-primary">
-          {avatar ? (
-            <img src={avatar} alt="" className="h-full w-full object-cover" />
-          ) : (
-            <ChannelIcon className="h-5 w-5" />
-          )}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <h2 className="truncate text-sm font-bold text-foreground">{channel.name}</h2>
-            <ChannelIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
-          </div>
-          <div className="flex items-center gap-2 truncate text-[11px] text-muted-foreground">
-            <span>@{channel.username}</span>
-            <span className="inline-flex items-center gap-1">
-              <Users className="h-3 w-3" />
-              {channel.subscribers_count.toLocaleString("ru-RU")}
-            </span>
-            {!online && <span className="text-amber-400">offline</span>}
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => void handleSubscribeToggle()}
-          disabled={subscribeBusy}
-          className={cn(
-            "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold transition-all disabled:opacity-50",
-            isSubscribed
-              ? "bg-white/5 text-muted-foreground hover:bg-white/10 hover:text-foreground"
-              : "bg-primary text-primary-foreground hover:opacity-90",
-          )}
-        >
-          {subscribeBusy ? (
-            <Loader className="h-3.5 w-3.5 animate-spin" />
-          ) : isSubscribed ? (
-            <BellOff className="h-3.5 w-3.5" />
-          ) : (
-            <Bell className="h-3.5 w-3.5" />
-          )}
-          {isSubscribed ? "Отписаться" : "Подписаться"}
-        </button>
-      </header>
+      <ChatHeader
+        selectedChat={headerChat}
+        isMobile={isMobile}
+        isOnline={false}
+        onBack={onBack}
+        channelSubscribed={isSubscribed}
+        channelMuted={isMuted}
+        channelActionBusy={subscribeBusy || muteBusy}
+        onToggleChannelMute={canPost ? undefined : handleMuteToggle}
+        onToggleChannelSubscription={isSubscribed && !canPost ? handleSubscribeToggle : undefined}
+      />
 
       {/* Description */}
       {channel.description && (
@@ -418,7 +401,7 @@ export function ChannelView({
         </div>
       </div>
 
-      {/* Composer (admins only) */}
+      {/* Input area: авторы получают обычный композер, подписчики — действие. */}
       {canPost ? (
         <ChannelComposer
           channelId={channel.id}
@@ -427,20 +410,40 @@ export function ChannelView({
           isMobile={isMobile}
           onPublished={() => requestAnimationFrame(scrollToBottom)}
         />
-      ) : !isSubscribed ? (
-        <div
-          className="border-t border-white/5 bg-background/80 px-3 pt-3 text-center text-xs text-muted-foreground"
-          style={{ paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 0.75rem)" }}
-        >
-          Подпишитесь, чтобы читать новые посты канала.
-        </div>
       ) : (
-        <div
-          className="border-t border-white/5 bg-background/80 px-3 pt-3 text-center text-[11px] text-muted-foreground/60"
-          style={{ paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 0.75rem)" }}
+        <footer
+          className={cn(
+            "flex shrink-0 px-2 pb-2 md:px-6 lg:px-10 md:pb-4 relative z-30",
+            isMobile && "safe-bottom",
+          )}
         >
-          Публичный канал · контент без E2EE
-        </div>
+          <button
+            type="button"
+            onClick={() => void (isSubscribed ? handleMuteToggle() : handleSubscribeToggle())}
+            disabled={subscribeBusy || (isSubscribed && muteBusy)}
+            className={cn(
+              "flex w-full items-center justify-center gap-2 rounded-[22px] md:rounded-[26px] border px-4 py-3 text-sm font-semibold backdrop-blur-xl transition-all duration-300 disabled:opacity-60",
+              !isSubscribed
+                ? "border-primary/30 bg-primary text-primary-foreground shadow-lg shadow-primary/20 hover:opacity-90"
+                : "border-white/[0.08] bg-zinc-900/60 text-foreground hover:bg-zinc-900/80",
+            )}
+          >
+            {subscribeBusy || muteBusy ? (
+              <Loader className="h-[18px] w-[18px] animate-spin" />
+            ) : !isSubscribed ? (
+              <Bell className="h-[18px] w-[18px]" />
+            ) : isMuted ? (
+              <Bell className="h-[18px] w-[18px]" />
+            ) : (
+              <BellOff className="h-[18px] w-[18px]" />
+            )}
+            {!isSubscribed
+              ? "Подписаться"
+              : isMuted
+                ? "Включить уведомления"
+                : "Выключить уведомления"}
+          </button>
+        </footer>
       )}
 
       {/* Forward picker — portal в body: fixed не зависит от transform-предка */}

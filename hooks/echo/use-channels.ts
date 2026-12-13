@@ -25,6 +25,8 @@ interface UseChannelsReturn {
   upsertChannel: (channel: MeChannel) => void;
   subscribe: (channelId: string) => Promise<void>;
   unsubscribe: (channelId: string) => Promise<void>;
+  /** Toggle notifications for an existing subscription. */
+  setMuted: (channelId: string, muted: boolean) => Promise<void>;
 }
 
 const CACHE_VERSION = 1;
@@ -49,6 +51,8 @@ function mapChannelToChat(channel: MeChannel): Chat {
     wallpaper_preset: "solid",
     wallpaper_photo_url: null,
     channel,
+    channel_subscribed: true,
+    channel_muted: channel.muted,
   };
 }
 
@@ -223,6 +227,22 @@ export function useChannels(userId: string | null, enabled = channelsV2Enabled()
     [apply],
   );
 
+  const setMuted = useCallback(
+    async (channelId: string, muted: boolean) => {
+      const client = getChannelClient();
+      if (!client) return;
+      const response = await client.setMuted(channelId, muted);
+      apply((prev) =>
+        prev.map((entry) =>
+          entry.id === channelId
+            ? { ...entry, muted: response.muted, last_read_seq: response.last_read_seq }
+            : entry,
+        ),
+      );
+    },
+    [apply],
+  );
+
   const channelChats = useMemo(() => channels.map(mapChannelToChat), [channels]);
   const subscribedIds = useMemo(() => new Set(channels.map((c) => c.id)), [channels]);
 
@@ -238,5 +258,6 @@ export function useChannels(userId: string | null, enabled = channelsV2Enabled()
     upsertChannel,
     subscribe,
     unsubscribe,
+    setMuted,
   };
 }

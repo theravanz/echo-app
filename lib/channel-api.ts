@@ -379,6 +379,14 @@ export class ChannelServiceClient {
     );
   }
 
+  /** Toggle notification muting for an existing subscription. */
+  setMuted(channelId: string, muted: boolean): Promise<SubscribeResponse> {
+    return this.request<SubscribeResponse>(
+      `/v1/channels/${encodeURIComponent(channelId)}/subscribe`,
+      { method: "PATCH", body: JSON.stringify({ muted }) },
+    );
+  }
+
   markRead(channelId: string, seq: number): Promise<MarkReadResponse> {
     return this.request<MarkReadResponse>(
       `/v1/channels/${encodeURIComponent(channelId)}/read`,
