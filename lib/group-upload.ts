@@ -28,9 +28,9 @@ export interface GroupUploadCallbacks {
  * Участники читают через signed-URL (SELECT разрешён всем authenticated).
  */
 const groupFileRemotePath = (senderId: string, groupId: string) =>
-  `${senderId}/g_${groupId}/f_${Date.now()}.enc`;
+  `${senderId}/g_${groupId}/f_${Date.now()}-${Math.random().toString(36).slice(2, 8)}.enc`;
 const groupVoiceRemotePath = (senderId: string, groupId: string) =>
-  `${senderId}/g_${groupId}/v_${Date.now()}.enc`;
+  `${senderId}/g_${groupId}/v_${Date.now()}-${Math.random().toString(36).slice(2, 8)}.enc`;
 
 /**
  * Групповая загрузка файла: AES-GCM(msg_key_0) → bucket files.

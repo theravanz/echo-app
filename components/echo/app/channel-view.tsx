@@ -77,6 +77,7 @@ export function ChannelView({
   const [role, setRole] = useState<ChannelRole>(channel.owner_id && channel.owner_id === user?.id ? "owner" : null);
   const [subscribeBusy, setSubscribeBusy] = useState(false);
   const [forwardPost, setForwardPost] = useState<ChannelPost | null>(null);
+  const [forwardBusyId, setForwardBusyId] = useState<string | null>(null);
   // Порталы в body (вне transform-контекста чата): только после монтирования.
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
@@ -88,9 +89,11 @@ export function ChannelView({
       id: "channel-forward-picker",
       priority: 100,
       isOpen: () => true,
-      close: () => setForwardPost(null),
+      close: () => {
+        if (!forwardBusyId) setForwardPost(null);
+      },
     });
-  }, [forwardPost]);
+  }, [forwardBusyId, forwardPost]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -262,17 +265,20 @@ export function ChannelView({
 
   const handleForwardSelect = useCallback(
     async (target: Chat) => {
-      if (!forwardPost) return;
+      if (!forwardPost || forwardBusyId) return;
       const post = forwardPost;
-      setForwardPost(null);
+      setForwardBusyId(target.id);
       try {
         await onForward(post, target.id);
+        setForwardPost(null);
         toast.success(`Переслано в «${target.display_name || target.username || "чат"}»`);
       } catch (e: any) {
         toast.error(e?.message || "Не удалось переслать пост");
+      } finally {
+        setForwardBusyId(null);
       }
     },
-    [forwardPost, onForward],
+    [forwardBusyId, forwardPost, onForward],
   );
 
   const e2eChats = useMemo(
@@ -443,7 +449,9 @@ export function ChannelView({
         createPortal(
           <div
             className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
-            onClick={() => setForwardPost(null)}
+            onClick={() => {
+              if (!forwardBusyId) setForwardPost(null);
+            }}
             role="presentation"
           >
             <div
@@ -458,7 +466,8 @@ export function ChannelView({
                 <button
                   type="button"
                   onClick={() => setForwardPost(null)}
-                  className="rounded-lg p-1 text-muted-foreground hover:bg-white/5 hover:text-foreground"
+                  disabled={Boolean(forwardBusyId)}
+                  className="rounded-lg p-1 text-muted-foreground hover:bg-white/5 hover:text-foreground disabled:opacity-40"
                   aria-label="Закрыть"
                 >
                   <X className="h-4 w-4" />
@@ -475,7 +484,8 @@ export function ChannelView({
                       key={chat.id}
                       type="button"
                       onClick={() => void handleForwardSelect(chat)}
-                      className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-white/5"
+                      disabled={Boolean(forwardBusyId)}
+                      className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-white/5 disabled:opacity-60"
                     >
                       <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/15 text-xs font-bold text-primary">
                         {chat.avatar_url ? (
@@ -492,6 +502,9 @@ export function ChannelView({
                           {chat.type === "group" ? "Группа" : "Личный чат"}
                         </span>
                       </span>
+                      {forwardBusyId === chat.id && (
+                        <Loader className="h-4 w-4 shrink-0 animate-spin text-primary" />
+                      )}
                     </button>
                   ))
                 )}
