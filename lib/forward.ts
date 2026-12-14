@@ -22,7 +22,7 @@ import {
   type ChannelMedia,
   type ChannelPost,
 } from "@/lib/channel-api";
-import { profileShareUrl } from "@/lib/app-url";
+import { encodeForwardedContent } from "@/lib/forward-meta";
 import {
   MAX_FILE_BYTES,
   encryptFilePayload,
@@ -47,7 +47,7 @@ export interface ChannelForwardDeps {
 }
 
 export interface ChannelForwardResult {
-  /** id текстового сообщения с подписью/ссылкой на канал. */
+  /** id текстового сообщения с конвертом пересылки (подпись рендерит пузырь). */
   messageId: string;
   /** id сообщений с перешифрованными вложениями. */
   mediaMessageIds: string[];
@@ -78,19 +78,29 @@ function extensionFor(mime: string): string {
   return sub ? `.${sub.slice(0, 8)}` : ".bin";
 }
 
-/** Безопасный plaintext для E2E-сообщения (без HTML и без публичных URL). */
+/**
+ * Безопасный plaintext для E2E-сообщения (без HTML и без публичных URL).
+ *
+ * Заголовок «Переслано от …» не вшиваем в тело: он едет отдельным
+ * мета-конвертом (см. lib/forward-meta.ts), чтобы пузырь мог нарисовать
+ * подпись и кликабельное имя канала, а тело осталось чистым текстом поста.
+ */
 export function buildChannelForwardText(post: ChannelPost, channel: Channel): string {
-  const lines: string[] = [];
-  lines.push(`📢 ${channel.name}${channel.username ? ` (@${channel.username})` : ""}`);
-  if (post.content.trim()) lines.push(post.content.trim());
-
   const mediaCount = post.media?.length ?? 0;
-  if (mediaCount > 0) {
-    lines.push(`📎 Вложений: ${mediaCount}`);
-  }
+  const body =
+    post.content.trim() ||
+    (mediaCount > 0 ? `📎 Вложений: ${mediaCount}` : "");
 
-  if (channel.username) lines.push(profileShareUrl(channel.username));
-  return lines.join("\n\n");
+  return encodeForwardedContent(
+    {
+      kind: "channel",
+      id: channel.id,
+      name: channel.name,
+      username: channel.username,
+      post_seq: post.seq_id,
+    },
+    body,
+  );
 }
 
 /** Расширение/имя файла для вложения: сохраняем оригинальное, если оно есть. */

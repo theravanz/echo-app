@@ -6,6 +6,7 @@ import { useE2EE } from "./use-e2ee";
 import { parseCallLogJson } from "./call-log";
 import { parseVoiceMeta } from "@/lib/voice";
 import { fetchReplyTargets, makeDeletedReplyTarget } from "./reply-targets";
+import { splitForwardedContent } from "@/lib/forward-meta";
 import type { UserProfile, Chat, Message } from "./types";
 
 interface UseRealtimeProps {
@@ -199,13 +200,17 @@ export function useRealtime({
             }
 
             let decryptedContent = nm.content;
+            let forward: Message["forward"];
             try {
-              decryptedContent = await decryptRef.current(
+              const plaintext = await decryptRef.current(
                 nm.content,
                 nm.nonce || "",
                 nm.sender_id,
                 isGroupMsg ? nm.receiver_id : undefined,
               );
+              const split = splitForwardedContent(plaintext);
+              decryptedContent = split.content;
+              forward = split.forward;
             } catch (err) {
               console.error("[Realtime] E2EE Decryption failed for msg:", nm.id, err);
               decryptedContent = "🔒 Ошибка расшифровки";
@@ -219,6 +224,7 @@ export function useRealtime({
               onNewMessage({
                 ...nm,
                 content: decryptedContent,
+                forward,
                 ...(await attachReplyTarget(nm)),
               } as Message);
             }
@@ -272,7 +278,8 @@ export function useRealtime({
                     nm.content, nm.nonce || "", otherId,
                     isUpdGroup ? nm.receiver_id : undefined,
                   );
-                  onUpdateMessage({ ...nm, content: dec } as Message);
+                  const { content, forward } = splitForwardedContent(dec);
+                  onUpdateMessage({ ...nm, content, forward } as Message);
                 } catch (err) {
                   console.error("[Realtime] E2EE Update decryption failed:", err);
                 }

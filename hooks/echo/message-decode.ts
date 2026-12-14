@@ -4,6 +4,7 @@ import type { Message } from "./types";
 import { parseCallLogJson } from "./call-log";
 import { parseVoiceMeta } from "@/lib/voice";
 import { parseFileMeta } from "@/lib/files";
+import { splitForwardedContent } from "@/lib/forward-meta";
 
 export interface DecodeMessageContext {
   currentUserId: string;
@@ -53,15 +54,14 @@ export async function decodeMessageRow(
 
   const otherId = row.sender_id === ctx.currentUserId ? row.receiver_id : row.sender_id;
   try {
-    return {
-      ...row,
-      content: await ctx.decryptMessage(
-        row.content || "",
-        row.nonce || "",
-        otherId,
-        ctx.isGroupChat ? ctx.chatId : undefined,
-      ),
-    } as Message;
+    const plaintext = await ctx.decryptMessage(
+      row.content || "",
+      row.nonce || "",
+      otherId,
+      ctx.isGroupChat ? ctx.chatId : undefined,
+    );
+    const { content, forward } = splitForwardedContent(plaintext);
+    return { ...row, content, forward } as Message;
   } catch (err) {
     console.error("[MESSAGE-DECODE] decrypt failed:", err);
     return { ...row, content: "[E2EE Error]" } as Message;

@@ -37,6 +37,7 @@ import { serializeCallLog } from "@/hooks/echo/call-log";
 import { ChatArea } from "@/components/echo/app/chat-area";
 import { ChannelView, type ChannelHint } from "@/components/echo/app/channel-view";
 import { forwardChannelPostToChat } from "@/lib/forward";
+import type { ForwardMeta } from "@/lib/forward-meta";
 import { getChannelClient } from "@/lib/channel-api";
 import { AppNavRail } from "@/components/echo/app/app-nav-rail";
 import { AudioPlayerProvider } from "@/components/echo/app/audio-player-provider";
@@ -561,6 +562,38 @@ const setEditingMessageSafe = (msg: any) => {
       // второй явный вызов давал дублирующий сетевой запрос.
     }
   }, [user, chats, setChats, setSelectedChat, setSelectedChannel]);
+
+  // === Пересылки: имя канала/человека в пузыре — ссылка на источник ===
+  // Каналы всегда имеют username, поэтому deep-link сам откроет ChannelView.
+  const handleOpenForwardSource = useCallback(
+    async (forward: ForwardMeta) => {
+      const username =
+        typeof forward.username === "string" ? forward.username.replace(/^@/, "") : "";
+      if (!username) return;
+
+      // Канал открываем именно как канал (ChannelView), не подменяя его
+      // одноимённым пользователем в E2E-списке.
+      if (forward.kind === "channel") {
+        const client = getChannelClient();
+        if (client) {
+          try {
+            const channel = await client.getChannelByUsername(username);
+            setIsSettingsOpen(false);
+            setActiveTab("chats");
+            setSelectedChat(null);
+            setIsRightPanelOpen(false);
+            setSelectedChannel(channel);
+            return;
+          } catch (e) {
+            console.warn("[Forward] channel lookup failed:", e);
+          }
+        }
+      }
+
+      await openChatByUsername(username);
+    },
+    [openChatByUsername, setSelectedChat, setSelectedChannel, setIsRightPanelOpen],
+  );
 
   const { notifyNewMessage } = useNotifications({ user, chats, settings: notificationSettings, onNotificationClick: (chatId) => setSelectedChat(chats.find(c => c.id === chatId) || null) });
 
@@ -1274,6 +1307,7 @@ useEffect(() => {
           }}
           onCall={(withVideo) => startOutgoingCall(withVideo)}
           onMentionClick={handleMentionClick}
+          onOpenForwardSource={handleOpenForwardSource}
           messages={messages}
           setMessages={setMessages}
           historyLoading={historyLoading}

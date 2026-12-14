@@ -1,5 +1,7 @@
 "use client";
 
+import type { ForwardMeta } from "@/lib/forward-meta";
+
 // === Domain Types ===
 
 export interface UserProfile {
@@ -175,6 +177,11 @@ export interface Message {
    * выйти ДО любой криптографии (см. message-decode/use-messages/use-realtime).
    */
   kind?: 'channel_post';
+  /**
+   * Источник пересылки (канал/человек). Живёт в E2EE-plaintext и
+   * заполняется при расшифровке (см. lib/forward-meta.ts).
+   */
+  forward?: ForwardMeta | null;
   voice?: {
     path: string;
     nonce: string;

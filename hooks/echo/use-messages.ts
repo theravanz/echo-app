@@ -26,6 +26,7 @@ import {
   type ReplyTarget,
 } from "./reply-targets";
 import { decodeMessageRows } from "./message-decode";
+import { encodeForwardedContent, splitForwardedContent } from "@/lib/forward-meta";
 
 /** Сетевой запрос истории чата не должен висеть: жёсткий abort-таймаут. */
 const MESSAGES_NET_TIMEOUT_MS = 8000;
@@ -303,15 +304,14 @@ export function useMessages(
           // Остальные сообщения — стандартный E2EE-пайплайн,
           // защищённый try/catch от bad-padding при гонке ключей.
           try {
-            return {
-              ...m,
-              content: await decryptMessage(
-                m.content || "",
-                m.nonce || "",
-                otherId,
-                isGroupChat ? chatId : undefined,
-              ),
-            } as Message;
+            const plaintext = await decryptMessage(
+              m.content || "",
+              m.nonce || "",
+              otherId,
+              isGroupChat ? chatId : undefined,
+            );
+            const { content, forward } = splitForwardedContent(plaintext);
+            return { ...m, content, forward } as Message;
           } catch (err) {
             console.error("Decrypt message failed:", err);
             return { ...m, content: "[E2EE Error]" } as Message;
@@ -532,7 +532,12 @@ export function useMessages(
     async (selectedChat: Chat, text: string) => {
       if (!editingMessage) return;
 
-      const encrypted = await encryptMessage(text, selectedChat.id);
+      // Правка пересланного поста не должна стирать подпись источника:
+      // шифруем конверт с прежними метаданными, а в UI оставляем тело.
+      const plaintext = editingMessage.forward
+        ? encodeForwardedContent(editingMessage.forward, text)
+        : text;
+      const encrypted = await encryptMessage(plaintext, selectedChat.id);
       if (!encrypted) {
         toast.error("E2EE Key Error");
         return;

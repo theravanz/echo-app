@@ -2,6 +2,7 @@
 
 import { supabase } from "@/lib/supabase";
 import { parseCallLogJson } from "./call-log";
+import { forwardPreviewLabel, splitForwardedContent } from "@/lib/forward-meta";
 import type { Chat, Message } from "./types";
 
 /**
@@ -74,12 +75,16 @@ export async function resolveReplyTargetRow(
     const isGroup = chats.some((c) => c.id === row.receiver_id && c.type === "group");
     const otherId = row.sender_id === currentUserId ? row.receiver_id : row.sender_id;
     try {
-      content = await decryptMessage(
+      const plaintext = await decryptMessage(
         row.content || "",
         row.nonce || "",
         otherId,
         isGroup ? row.receiver_id : undefined,
       );
+      const split = splitForwardedContent(plaintext);
+      // В плашке ответа показываем тело пересланного поста; если оно
+      // пустое — подпись источника вместо голой пустоты.
+      content = split.content || forwardPreviewLabel(split.forward);
     } catch {
       content = "[E2EE Error]";
     }

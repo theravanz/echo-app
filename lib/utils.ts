@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
+import { forwardPreviewLabel } from './forward-meta'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -43,5 +44,7 @@ export const messagePreview = (msg: any): string => {
   if (msg.type === "sticker") return "Стикер";
   if (msg.type === "gif") return "GIF";
   if (msg.type === "image") return "🖼 Фото";
-  return typeof msg.content === "string" ? msg.content : "";
+  const text = typeof msg.content === "string" ? msg.content : "";
+  if (!text && msg.forward) return forwardPreviewLabel(msg.forward);
+  return text;
 };

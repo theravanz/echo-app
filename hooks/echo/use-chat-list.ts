@@ -13,6 +13,7 @@ import {
   syncOwnGroupKeyPacket,
   type GroupSeedBundle,
 } from "@/lib/groups";
+import { forwardPreviewLabel, splitForwardedContent } from "@/lib/forward-meta";
 import type { Chat, UserProfile, Message, ConnectionStatus } from "./types";
 
 interface UseChatListReturn {
@@ -428,13 +429,16 @@ export function useChatList(
         // Публичный канал: открытый текст, не гоняем через E2EE-дешифратор.
         preview = chatData.lastMsgRaw.content || 'Канал';
       } else {
-        // Только текст прогоняем через E2EE-дешифратор
+        // Только текст прогоняем через E2EE-дешифратор. Пересылка едет
+        // конвертом (см. lib/forward-meta.ts) — в превью берём тело поста,
+        // а не служебный JSON.
         const decrypted = await decrypt(
           chatData.lastMsgRaw.content || "",
           chatData.lastMsgRaw.nonce || "",
           p.id,
         );
-        preview = decrypted;
+        const split = splitForwardedContent(decrypted);
+        preview = split.content || forwardPreviewLabel(split.forward);
       }
       
       return {

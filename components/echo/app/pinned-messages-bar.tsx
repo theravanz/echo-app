@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { TbPin } from "react-icons/tb";
 import { cn } from "@/lib/utils";
 import { parseFileMeta } from "@/lib/files";
+import { forwardPreviewLabel } from "@/lib/forward-meta";
 import type { Message } from "@/hooks/echo/types";
 
 interface PinnedMessagesBarProps {
@@ -36,7 +37,7 @@ export function getPinnedMessagePreview(msg: Message): string {
         .replace(/<[^>]*>/g, " ")
         .replace(/\s+/g, " ")
         .trim();
-      return text || "Сообщение";
+      return text || (msg.forward ? forwardPreviewLabel(msg.forward) : "Сообщение");
     }
   }
 }

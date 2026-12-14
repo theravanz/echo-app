@@ -39,6 +39,7 @@ import {
   TbLoader2 as Loader,
 } from "react-icons/tb";
 import type { UserProfile, Chat, Message, NetworkMode, AppTab, PendingMessage } from "@/hooks/echo/types";
+import type { ForwardMeta } from "@/lib/forward-meta";
 import { groupSenderColor } from "@/hooks/echo/types";
 import { deleteMessageMedia } from "@/lib/files";
 import { TbFileUpload } from "react-icons/tb";
@@ -102,6 +103,8 @@ interface ChatAreaProps {
   onBack: () => void;
   onCall: (withVideo: boolean) => void;
   onMentionClick: (username: string) => void;
+  /** Клик по источнику пересылки → открыть канал/профиль. */
+  onOpenForwardSource?: (forward: ForwardMeta) => void;
 
   messages: Message[];
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>;
@@ -145,6 +148,7 @@ interface ChatAreaProps {
 
 export function ChatArea({
   user, selectedChat, isMobile, activeMode, activeTab, onlineUsers, chats, onBack, onCall, onMentionClick,
+  onOpenForwardSource,
   messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, loadMessageWindow, handleSendMessage, handleSendVoice, isRightPanelOpen, setIsRightPanelOpen, onOpenChat,
   onChatUpdated, onChatRemoved,
   enqueuePending, onCancelPending,
@@ -1636,6 +1640,7 @@ export function ChatArea({
                           groupSenderAvatar={gProfile ? groupSenderAvatars.get(msg.sender_id) ?? null : null}
                           groupKeyB64={groupKeyB64}
                           onOpenSenderProfile={openSenderProfile}
+                          onOpenForwardSource={onOpenForwardSource}
                           onJumpToMessage={jumpToMessage}
                           resolveSenderName={isGroupChat ? groupSenderName : undefined}
                           isHighlighted={highlightedMessageId === String(currentId)}
