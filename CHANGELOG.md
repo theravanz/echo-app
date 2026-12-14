@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Добавлено — Публичные каналы: счётчики, события, лента и метрики (Фаза 5, этап 6)
+
+- **Счётчики и события в `echo-channel-service`** (`src/counters.rs`, `src/events.rs`, `src/routes/events.rs`, `src/routes/subscriptions.rs`):
+  - `POST /v1/posts/{id}/events` принимает `view`/`forward`/`reaction`/`share`/`click`; `view` доступен анонимно, остальные — только с JWT и per-user rate limit; удалённый/невидимый пост → `404`;
+  - просмотры/пересылки/реакции инкрементятся в Redis (`HINCRBY`, уникальные просмотры — `PFADD` HyperLogLog), подписчики — `INCRBY`; на горячие строки Postgres на каждый ивент ничего не пишется;
+  - батч-флаш раз в 45 с (`COUNTER_FLUSH_INTERVAL_SECS`): один `UPDATE … FROM unnest(…)` на пачку постов и один на пачку каналов; при ошибке Postgres дельты возвращаются в Redis и повторяются на следующем тике;
+  - события копятся в ограниченном буфере и пишутся multi-row `INSERT` в `channel_post_events` раз в 5 с (`EVENT_FLUSH_INTERVAL_SECS`); переполнение буфера учитывается в `channel_post_events_dropped_total`.
+- **Партиции и архив событий** (`supabase/migrations/0026_channel_events_maintenance.sql`, `src/partitions.rs`):
+  - индексы `(channel_id, created_at DESC)` и `(post_id, created_at DESC)`;
+  - `channel_post_events_ensure_partitions(n)` создаёт месячные партиции заранее (включая перенос строк из default-партиции), `channel_post_events_archive_before(date)` отцепляет старые партиции и переименовывает в `*_archived` без удаления данных;
+  - фоновый воркер раз в 6 ч поддерживает партиции и архивирует старые (функции доступны только `service_role`).
+- **Метрики и алерты** (`src/metrics.rs`, `src/routes/mod.rs`, `deploy/alerts.yml`):
+  - публичный `GET /metrics` в Prometheus text format: HTTP-запросы и гистограммы по matched route, outbox lag (`channel_outbox_pending`, `channel_outbox_oldest_age_seconds`), ошибки флаша счётчиков/событий, WS-соединения/подписки/отключения по причинам, обслуживание партиций;
+  - правила алертов на outbox lag, WS disconnect rate, counter/event flush errors, p95 ленты/истории/публикации.
+- **Клиент** (`components/echo/app/channel-view.tsx`, `channel-post.tsx`): `IntersectionObserver` отправляет `view` один раз на пост за сессию (best-effort, без собственных постов), не меняя E2E-путь.
+- **Нагрузочное тестирование** (`echo-channel-service/loadtest/`): k6-сценарии `feed.js`, `history.js`, `events.js` и pgbench-скрипт `pgbench/keyset.sql` с командами и целевыми p95 в `loadtest/README.md`; прогон требует Docker/staging и в текущем окружении не выполнялся.
+
 ### Изменено — Пересылка постов каналов в E2E-чат
 
 - **Подпись «Переслано от …» внутри пузыря** (`lib/forward-meta.ts`, `lib/forward.ts`, `components/echo/app/message-bubble.tsx`, `chat-area.tsx`, `app/app/page.tsx`):

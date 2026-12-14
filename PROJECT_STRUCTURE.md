@@ -252,3 +252,15 @@ echo-tauri/
 - Используются одновременно **Firebase** и **Supabase** — стоит уточнить, какой сервис используется для чего на данном этапе.
 - Для криптографии используется вспомогательный `tweetnacl` на фронте.
 - Поддержка мобильных платформ есть: Tauri генерирует Android проект в `src-tauri/gen/android/` и есть сверстанный debug APK.
+
+---
+
+## Публичные каналы (Фаза 5)
+
+Публичные каналы — отдельный контур, изолированный от E2E-криптографии:
+
+- **Клиент и UI:** `lib/channel-api.ts` (HTTP/WebSocket-клиент), `hooks/echo/use-channels.ts`, `use-channel-posts.ts`, `use-channel-realtime.ts`, экраны `components/echo/app/channel-*.tsx`.
+- **Сервис:** отдельный репозиторий `../echo-channel-service` (Axum + SQLx + Redis) с HTTP API, WebSocket-хинтами, Redis-счётчиками, батч-записью `channel_post_events`, `/metrics` и обслуживанием партиций. Миграции сервиса не принадлежат: DDL живёт только в `supabase/migrations/`.
+- **БД:** `0023_channels_baseline.sql`, `0024_channels_scale.sql`, `0025_channel_media_storage.sql`, `0026_channel_events_maintenance.sql`; `messages` и E2E-пайплайн не изменяются.
+- **Наблюдаемость:** `echo-channel-service/deploy/alerts.yml` и `echo-channel-service/loadtest/`.
+- **Флаг:** клиент — `NEXT_PUBLIC_CHANNELS_V2`, сервис — `CHANNELS_V2_ENABLED`; выключение флага не влияет на DM/группы.

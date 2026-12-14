@@ -606,22 +606,22 @@ services/channel-service/
 
 #### Этап 6 — Счётчики, события, лента, нагрузка (4–6 дней)
 
-- [ ] Перевести views/forwards/reactions/subscribers на Redis.
-- [ ] Реализовать батч-флаш в Postgres.
-- [ ] Реализовать запись `channel_post_events` батчами и месячные партиции.
-- [ ] Реализовать `/v1/feed` по `in_feed` и `created_at desc`.
-- [ ] Добавить метрики и алерты.
-- [ ] Провести нагрузочное тестирование (k6 + pgbench).
+- [x] Перевести views/forwards/reactions/subscribers на Redis. — `HINCRBY`/`INCRBY` + dirty-множества; запись в Postgres только флашем.
+- [x] Реализовать батч-флаш в Postgres. — один `UPDATE … FROM unnest(…)` на пачку постов/каналов раз в `COUNTER_FLUSH_INTERVAL_SECS` (45 с), ошибки восстанавливают дельты в Redis и ретраятся.
+- [x] Реализовать запись `channel_post_events` батчами и месячные партиции. — буфер + multi-row `INSERT` раз в 5 с; миграция `0026` добавляет индексы, `channel_post_events_ensure_partitions` и архив старых партиций.
+- [x] Реализовать `/v1/feed` по `in_feed` и `created_at desc`. — keyset `(created_at, id)`, partial index из `0024`.
+- [x] Добавить метрики и алерты. — `/metrics` (Prometheus text) + `deploy/alerts.yml` (outbox lag, WS disconnects, counter/event flush, latency, partitions).
+- [ ] Провести нагрузочное тестирование (k6 + pgbench). — сценарии и pgbench-скрипт готовы в `loadtest/`; прогон требует Docker/staging (в текущем окружении Docker недоступен).
 
 **Критерии готовности:**
-- [ ] Нет `UPDATE` счётчика на каждое событие (проверка по логам SQL).
-- [ ] Батч-флаш раз в 30–60 секунд, ошибки ретраятся.
-- [ ] `channel_post_events` партиционируется по месяцам, старые партиции архивируются.
-- [ ] Лента `allow_in_feed` отдаётся p95 < 150 мс.
-- [ ] 1 пост при 1M подписок: latency публикации не зависит от числа подписок.
-- [ ] Keyset-чтение при 10k rps: p95 < 100 мс.
-- [ ] Нет lock waits > 50 мс на горячем канале.
-- [ ] Алерты: outbox lag, WS disconnect rate, counter flush errors.
+- [x] Нет `UPDATE` счётчика на каждое событие (проверка по логам SQL). — по дизайну: запрос идёт только в Redis; интеграционный тест проверяет один флаш на пачку.
+- [x] Батч-флаш раз в 30–60 секунд, ошибки ретраятся.
+- [x] `channel_post_events` партиционируется по месяцам, старые партиции архивируются. — `channel_post_events_archive_before` отцепляет и переименовывает в `*_archived`, данные не удаляются.
+- [ ] Лента `allow_in_feed` отдаётся p95 < 150 мс. — требует нагрузочного прогона.
+- [ ] 1 пост при 1M подписок: latency публикации не зависит от числа подписок. — требует нагрузочного прогона.
+- [ ] Keyset-чтение при 10k rps: p95 < 100 мс. — требует нагрузочного прогона.
+- [ ] Нет lock waits > 50 мс на горячем канале. — требует нагрузочного прогона.
+- [x] Алерты: outbox lag, WS disconnect rate, counter flush errors.
 
 #### Общие критерии завершения Фазы 5
 
