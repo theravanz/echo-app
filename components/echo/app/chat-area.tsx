@@ -29,6 +29,7 @@ import {
 } from "@/lib/files";
 import { encryptAndUploadGroupFile } from "@/lib/group-upload";
 import { MessageContextMenu, type ContextMenuTarget } from "@/components/echo/app/message-context-menu";
+import { ForwardChatPicker } from "@/components/echo/app/forward-chat-picker";
 import { ChatInput } from "@/components/echo/app/chat-input";
 import { ChatHeader } from "@/components/echo/app/chat-header";
 import { MediaPicker } from "@/components/echo/app/media-picker";
@@ -105,6 +106,16 @@ interface ChatAreaProps {
   onMentionClick: (username: string) => void;
   /** Клик по источнику пересылки → открыть канал/профиль. */
   onOpenForwardSource?: (forward: ForwardMeta) => void;
+  /**
+   * Переслать сообщение в другой E2E-чат. Возвращает вставленные строки:
+   * если целевой чат открыт, они сразу домиксуются в ленту.
+   */
+  onForwardMessage?: (
+    message: Message,
+    sourceChat: Chat,
+    targetChat: Chat,
+    source: ForwardMeta,
+  ) => Promise<Message[]>;
 
   messages: Message[];
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>;
@@ -149,6 +160,7 @@ interface ChatAreaProps {
 export function ChatArea({
   user, selectedChat, isMobile, activeMode, activeTab, onlineUsers, chats, onBack, onCall, onMentionClick,
   onOpenForwardSource,
+  onForwardMessage,
   messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, loadMessageWindow, handleSendMessage, handleSendVoice, isRightPanelOpen, setIsRightPanelOpen, onOpenChat,
   onChatUpdated, onChatRemoved,
   enqueuePending, onCancelPending,
@@ -156,6 +168,11 @@ export function ChatArea({
   const [bgPickerOpen, setBgPickerOpen] = useState(false);
   const [isMediaPickerOpen, setIsMediaPickerOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget | null>(null);
+  /** Сообщение, которое сейчас выбирают для пересылки (null — пикер закрыт). */
+  const [forwardTarget, setForwardTarget] = useState<Message | null>(null);
+  const [forwardBusyChatId, setForwardBusyChatId] = useState<string | null>(null);
+  /** Синхронный guard: state обновляется асинхронно, двойной клик не должен дублировать отправку. */
+  const forwardBusyRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -660,6 +677,66 @@ export function ChatArea({
   );
   const groupKeyB64 = isGroupChat ? (selectedChat?.msg_key_0 ?? null) : null;
 
+  // ─── Пересылка сообщений ───
+  /** Подпись источника для «Переслано от …». */
+  const buildForwardSource = useCallback((msg: Message): ForwardMeta => {
+    if (msg.forward) return msg.forward;
+    const isMine = msg.sender_id === user?.id;
+    if (isGroupChat) {
+      const sender = groupSenders.get(msg.sender_id);
+      return {
+        kind: "user",
+        id: msg.sender_id,
+        name: isMine
+          ? (user?.display_name || user?.username || "Вы")
+          : (sender?.display_name || sender?.username || "Участник"),
+        username: sender?.username ?? (isMine ? user?.username ?? null : null),
+      };
+    }
+    return {
+      kind: "user",
+      id: msg.sender_id,
+      name: isMine
+        ? (user?.display_name || user?.username || "Вы")
+        : (selectedChat?.display_name || selectedChat?.username || "Пользователь"),
+      username: isMine ? user?.username ?? null : selectedChat?.username ?? null,
+    };
+  }, [selectedChat, user?.id, user?.display_name, user?.username, isGroupChat, groupSenders]);
+
+  const handleForwardSelect = useCallback(async (chat: Chat) => {
+    const message = forwardTarget;
+    if (!message || !selectedChat || !user || !onForwardMessage || forwardBusyRef.current) return;
+    forwardBusyRef.current = true;
+    setForwardBusyChatId(chat.id);
+    try {
+      const inserted = await onForwardMessage(
+        message,
+        selectedChat,
+        chat,
+        buildForwardSource(message),
+      );
+      // Пересылка в открытый чат: realtime может прийти позже — показываем сразу.
+      if (chat.id === selectedChat.id && inserted?.length) {
+        setMessages((prev) => inserted.reduce((acc, m) => insertByCreatedAt(acc, m), prev));
+      }
+      setForwardTarget(null);
+      toast.success(chat.type === "group" ? "Переслано в группу" : "Переслано");
+    } catch (err) {
+      console.error("[FORWARD] message forward failed:", err);
+      toast.error(err instanceof Error ? err.message : "Не удалось переслать сообщение");
+    } finally {
+      forwardBusyRef.current = false;
+      setForwardBusyChatId(null);
+    }
+  }, [
+    forwardTarget,
+    selectedChat,
+    user,
+    onForwardMessage,
+    buildForwardSource,
+    setMessages,
+  ]);
+
   // ─── Глобальный аудиоплеер: очередь consecutive-аудио ───
   // Строим трек только по запросу пузыря (ленивая загрузка), а не для всей
   // истории: иначе при скролле создавались бы десятки blob-клонов.
@@ -1023,6 +1100,19 @@ export function ChatArea({
       close: () => setPinnedListOpen(false),
     });
   }, [pinnedListOpen]);
+
+  useEffect(() => {
+    if (!forwardTarget) return;
+    return registerNavLayer({
+      id: "chat-forward-picker",
+      priority: 99,
+      isOpen: () => true,
+      close: () => {
+        // Пока идёт пересылка, системный back не должен терять прогресс.
+        if (!forwardBusyRef.current) setForwardTarget(null);
+      },
+    });
+  }, [forwardTarget]);
 
 
   const drag = useFileDragDrop({
@@ -1907,6 +1997,7 @@ export function ChatArea({
           navigator.clipboard.writeText(msg.content || "");
           toast.success("Скопировано");
         }}
+        onForward={onForwardMessage ? (msg) => setForwardTarget(msg as Message) : undefined}
         onPin={(msg) => { void handlePinToggle(msg as Message); }}
         onEdit={(msg) => {
           setEditingMessageSafe(msg);
@@ -1939,6 +2030,16 @@ export function ChatArea({
         }}
         onReact={(msg, emoji) => toast.success(`Реакция ${emoji} добавлена`)}
         onCancelSend={onCancelPending ? (msg) => onCancelPending(msg as Message) : undefined}
+      />
+
+      <ForwardChatPicker
+        open={Boolean(forwardTarget) && Boolean(onForwardMessage)}
+        chats={chats}
+        busyChatId={forwardBusyChatId}
+        onSelect={(chat) => { void handleForwardSelect(chat); }}
+        onClose={() => {
+          if (!forwardBusyRef.current) setForwardTarget(null);
+        }}
       />
     </>
   );

@@ -90,6 +90,30 @@ export function encodeForwardedContent(meta: ForwardMeta, text: string): string 
 }
 
 /**
+ * Проверить и нормализовать метаданные пересылки из произвольного JSON.
+ * Нужно и конверту текста, и мете медиа (файл/голосовое), где подпись
+ * источника лежит рядом с `path`/`nonce`.
+ */
+export function normalizeForwardMeta(raw: unknown): ForwardMeta | null {
+  if (!raw || typeof raw !== "object") return null;
+  const meta = raw as Partial<ForwardMeta> | null;
+  if (
+    !meta ||
+    typeof meta.name !== "string" ||
+    (meta.kind !== "channel" && meta.kind !== "user")
+  ) {
+    return null;
+  }
+  return {
+    kind: meta.kind,
+    id: typeof meta.id === "string" ? meta.id : null,
+    name: meta.name,
+    username: typeof meta.username === "string" ? meta.username : null,
+    post_seq: typeof meta.post_seq === "number" ? meta.post_seq : null,
+  };
+}
+
+/**
  * Разобрать plaintext на тело и метаданные пересылки.
  * Если это не конверт и не старый формат — возвращает исходную строку.
  */
@@ -110,22 +134,10 @@ export function splitForwardedContent(raw: unknown): {
   const body = newline === -1 ? "" : rest.slice(newline + 1);
 
   try {
-    const parsed = JSON.parse(jsonText) as Partial<ForwardMeta> | null;
-    if (
-      parsed &&
-      typeof parsed.name === "string" &&
-      (parsed.kind === "channel" || parsed.kind === "user")
-    ) {
-      return {
-        content: body,
-        forward: {
-          kind: parsed.kind,
-          id: typeof parsed.id === "string" ? parsed.id : null,
-          name: parsed.name,
-          username: typeof parsed.username === "string" ? parsed.username : null,
-          post_seq: typeof parsed.post_seq === "number" ? parsed.post_seq : null,
-        },
-      };
+    const parsed = JSON.parse(jsonText);
+    const forward = normalizeForwardMeta(parsed);
+    if (forward) {
+      return { content: body, forward };
     }
   } catch {
     /* Не конверт пересылки — отдаём исходный текст как есть. */

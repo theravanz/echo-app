@@ -37,6 +37,7 @@ import { serializeCallLog } from "@/hooks/echo/call-log";
 import { ChatArea } from "@/components/echo/app/chat-area";
 import { ChannelView, type ChannelHint } from "@/components/echo/app/channel-view";
 import { forwardChannelPostToChat } from "@/lib/forward";
+import { forwardChatMessageToChat } from "@/lib/forward-message";
 import type { ForwardMeta } from "@/lib/forward-meta";
 import { getChannelClient } from "@/lib/channel-api";
 import { AppNavRail } from "@/components/echo/app/app-nav-rail";
@@ -596,6 +597,29 @@ const setEditingMessageSafe = (msg: any) => {
   );
 
   const { notifyNewMessage } = useNotifications({ user, chats, settings: notificationSettings, onNotificationClick: (chatId) => setSelectedChat(chats.find(c => c.id === chatId) || null) });
+
+  // === Пересылка сообщения в другой E2E-чат ===
+  // Чат-источник берём открытый сейчас: событие приходит из его контекстного
+  // меню. Целевой чат выбирает пользователь в пикере ChatArea.
+  const handleForwardMessage = useCallback(
+    async (
+      message: Message,
+      sourceChat: Chat,
+      targetChat: Chat,
+      source: ForwardMeta,
+    ): Promise<Message[]> => {
+      if (!user) throw new Error("Профиль недоступен");
+      return forwardChatMessageToChat({
+        message,
+        sourceChat,
+        targetChat,
+        user,
+        source,
+        encryptMessage,
+      });
+    },
+    [user, encryptMessage],
+  );
 
   // === FCM: регистрация push-токена устройства ===
   // Получаем токен (нативный Android-мост или JS SDK фолбэк) и
@@ -1308,6 +1332,7 @@ useEffect(() => {
           onCall={(withVideo) => startOutgoingCall(withVideo)}
           onMentionClick={handleMentionClick}
           onOpenForwardSource={handleOpenForwardSource}
+          onForwardMessage={handleForwardMessage}
           messages={messages}
           setMessages={setMessages}
           historyLoading={historyLoading}

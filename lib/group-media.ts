@@ -20,6 +20,8 @@
  * криптография байтов. Пути: "<groupId>/group-<ts>.enc".
  */
 
+import type { ForwardMeta } from "@/lib/forward-meta";
+
 const GROUP_MEDIA_VERSION = 3;
 
 export interface GroupMediaMeta {
@@ -32,6 +34,8 @@ export interface GroupMediaMeta {
   to: string;
   v: typeof GROUP_MEDIA_VERSION;
   enc: 'group';
+  /** Источник пересылки: подпись «Переслано от …» на медиа-пузыре. */
+  forward?: ForwardMeta | null;
 }
 
 export function isGroupMediaMeta(raw: unknown): raw is GroupMediaMeta {

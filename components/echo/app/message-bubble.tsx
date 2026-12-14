@@ -19,13 +19,11 @@ import {
   TbPlayerPauseFilled as Pause,
   TbAlertCircle as TbAlertCircle,
   TbPencil as TbPencil,
-  TbShare3 as ShareIcon,
-  TbSpeakerphone as ChannelIcon,
-  TbUser as UserIcon,
 } from "react-icons/tb";
 import { TbX as X, TbDownload, TbPhoto, TbVideo, TbMusic, TbFile, TbFileText, TbFileZip, TbRefresh } from "react-icons/tb";
 import { parseFileMeta, type UploadStatus } from "@/lib/files";
 import { AudioFileBubble } from "./audio-file-bubble";
+import { ForwardedHeader } from "./forwarded-header";
 import { messagePreview } from "@/lib/utils";
 import { fetchProfileByUsername, getCachedProfileByUsername } from "@/hooks/echo/profile-cache";
 import type { ForwardMeta } from "@/lib/forward-meta";
@@ -263,10 +261,12 @@ function RingButton({ progress, paused, isMe, onClick }: { progress: number; pau
   );
 }
 
-function FileBubble({ msg, isMe, upload, onOpen, onCancel, onResume, onContextMenu, innerRef }: {
+function FileBubble({ msg, isMe, upload, onOpen, onCancel, onResume, onContextMenu, innerRef, onOpenForward }: {
   msg: any; isMe: boolean; upload?: UploadUiState;
   onOpen?: () => void; onCancel?: () => void; onResume?: () => void;
   onContextMenu?: (e: React.MouseEvent) => void; innerRef?: React.RefObject<HTMLDivElement | null>;
+  /** Клик по подписи источника у пересланного файла. */
+  onOpenForward?: (forward: ForwardMeta) => void;
 }) {
   const meta = parseFileMeta(msg?.content);
   if (!meta) return null;
@@ -283,41 +283,46 @@ function FileBubble({ msg, isMe, upload, onOpen, onCancel, onResume, onContextMe
     <div ref={innerRef} onContextMenu={onContextMenu}
       onClick={() => { if (failed) onResume?.(); else if (done) onOpen?.(); }}
       className={cn(
-        "flex items-center gap-3 rounded-2xl px-3 py-2.5 select-none cursor-pointer",
+        "rounded-2xl px-3 py-2.5 select-none cursor-pointer",
         "w-[min(300px,calc(100vw-110px))] min-w-[220px]",
         isMe ? "bg-primary/90 text-primary-foreground" : "bg-zinc-800/90 border border-white/10 text-white backdrop-blur-md",
         failed && "border-red-500/40"
       )}>
-      <div className={cn("w-10 h-10 rounded-xl flex items-center justify-center shrink-0", isMe ? "bg-primary-foreground/10" : "bg-white/[0.07]")}>
-        <Icon className="w-5 h-5 opacity-80" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="text-[13.5px] font-semibold truncate">{meta.name}</div>
-        <div className="text-[11px] opacity-70 tabular-nums mt-0.5">
-          {failed ? "Не отправлено — нажмите для повтора"
-            : paused ? `${formatBytes(meta.size)} · пауза`
-            : uploading ? `${formatBytes(meta.size)} · ${Math.round(progress * 100)}%`
-            : formatBytes(meta.size)}
-        </div>
-      </div>
-      {uploading || paused ? (
-        <RingButton progress={progress} paused={paused} isMe={isMe} onClick={paused ? onResume! : onCancel!} />
-      ) : failed ? (
-        <div className="w-9 h-9 rounded-full flex items-center justify-center bg-red-500/15 text-red-500 shrink-0"><TbRefresh className="w-4 h-4" /></div>
-      ) : pending ? (
-        <div className={cn("w-9 h-9 rounded-full flex items-center justify-center shrink-0", isMe ? "bg-primary-foreground/10" : "bg-white/[0.07]")}>
-          <Clock className="w-4 h-4 opacity-70" />
-        </div>
-      ) : (
-        <div className={cn("w-9 h-9 rounded-full flex items-center justify-center shrink-0", isMe ? "bg-primary-foreground/10" : "bg-white/[0.07]")}>
-          <TbDownload className="w-4 h-4 opacity-60" />
-        </div>
+      {meta.forward && (
+        <ForwardedHeader forward={meta.forward} isMe={isMe} onOpen={onOpenForward} />
       )}
+      <div className="flex items-center gap-3">
+        <div className={cn("w-10 h-10 rounded-xl flex items-center justify-center shrink-0", isMe ? "bg-primary-foreground/10" : "bg-white/[0.07]")}>
+          <Icon className="w-5 h-5 opacity-80" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="text-[13.5px] font-semibold truncate">{meta.name}</div>
+          <div className="text-[11px] opacity-70 tabular-nums mt-0.5">
+            {failed ? "Не отправлено — нажмите для повтора"
+              : paused ? `${formatBytes(meta.size)} · пауза`
+              : uploading ? `${formatBytes(meta.size)} · ${Math.round(progress * 100)}%`
+              : formatBytes(meta.size)}
+          </div>
+        </div>
+        {uploading || paused ? (
+          <RingButton progress={progress} paused={paused} isMe={isMe} onClick={paused ? onResume! : onCancel!} />
+        ) : failed ? (
+          <div className="w-9 h-9 rounded-full flex items-center justify-center bg-red-500/15 text-red-500 shrink-0"><TbRefresh className="w-4 h-4" /></div>
+        ) : pending ? (
+          <div className={cn("w-9 h-9 rounded-full flex items-center justify-center shrink-0", isMe ? "bg-primary-foreground/10" : "bg-white/[0.07]")}>
+            <Clock className="w-4 h-4 opacity-70" />
+          </div>
+        ) : (
+          <div className={cn("w-9 h-9 rounded-full flex items-center justify-center shrink-0", isMe ? "bg-primary-foreground/10" : "bg-white/[0.07]")}>
+            <TbDownload className="w-4 h-4 opacity-60" />
+          </div>
+        )}
+      </div>
     </div>
   );
 }
 
-function VoiceBubble({ msg, isMe, currentUserId, chatId, senderName, groupKeyB64, pending, onContextMenu, innerRef, getAudioQueue }: {
+function VoiceBubble({ msg, isMe, currentUserId, chatId, senderName, groupKeyB64, pending, onContextMenu, innerRef, getAudioQueue, onOpenForward }: {
   msg: any;
   isMe: boolean;
   currentUserId?: string | null;
@@ -332,6 +337,8 @@ function VoiceBubble({ msg, isMe, currentUserId, chatId, senderName, groupKeyB64
   innerRef?: React.RefObject<HTMLDivElement | null>;
   /** Непрерывная очередь голосовых/аудио после этого сообщения. */
   getAudioQueue?: (messageId: string) => AudioTrack[];
+  /** Клик по подписи источника у пересланного голосового. */
+  onOpenForward?: (forward: ForwardMeta) => void;
 }) {
   const waveRef = useRef<HTMLDivElement>(null);
   const {
@@ -386,13 +393,17 @@ function VoiceBubble({ msg, isMe, currentUserId, chatId, senderName, groupKeyB64
       onContextMenu={onContextMenu}
       className={cn(
         // Ширина: резиновая до 288px, но никогда не шире вьюпорта минус хром чата
-        "flex items-center gap-2 md:gap-3 rounded-2xl px-3 py-2.5 md:px-4 md:py-3",
+        "flex flex-col rounded-2xl px-3 py-2.5 md:px-4 md:py-3",
         "w-[min(288px,calc(100vw-110px))]",
         isMe
           ? "bg-primary/90 text-primary-foreground"
           : "bg-zinc-800/90 border border-white/10 text-white backdrop-blur-md"
       )}
     >
+      {meta?.forward && (
+        <ForwardedHeader forward={meta.forward} isMe={isMe} onOpen={onOpenForward} />
+      )}
+      <div className="flex items-center gap-2 md:gap-3 w-full">
       <button
         onClick={toggle}
         disabled={pending}
@@ -450,6 +461,7 @@ function VoiceBubble({ msg, isMe, currentUserId, chatId, senderName, groupKeyB64
       <span className="text-[11px] md:text-xs font-medium opacity-80 shrink-0 tabular-nums w-8 text-right">
         {formatDuration(total)}
       </span>
+      </div>
     </div>
   );
 }
@@ -537,58 +549,6 @@ function GroupSenderNameButton({
       style={{ color: color || "#4dabf7" }}
     >
       {name}
-    </button>
-  );
-}
-
-// --- Forwarded Header ---
-/**
- * Подпись «Переслано от …» внутри пузыря.
- *
- * Источник — мета-конверт из E2EE-plaintext (lib/forward-meta.ts). Имя
- * канала/человека кликабельно: открывает канал или профиль, как ник
- * отправителя в группе.
- */
-function ForwardedHeader({
-  forward,
-  isMe,
-  onOpen,
-}: {
-  forward: ForwardMeta;
-  isMe: boolean;
-  onOpen?: (forward: ForwardMeta) => void;
-}) {
-  const SourceIcon = forward.kind === "channel" ? ChannelIcon : UserIcon;
-
-  return (
-    <button
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        onOpen?.(forward);
-      }}
-      className={cn(
-        "mb-2 flex w-full max-w-full items-center gap-1.5 rounded-lg border-l-2 px-2.5 py-1.5 text-left text-[12px] backdrop-blur-sm transition-colors",
-        isMe
-          ? "bg-black/15 border-primary-foreground/50 hover:bg-black/25"
-          : "bg-black/20 border-primary/60 hover:bg-black/30",
-      )}
-      title={forward.username ? `@${forward.username}` : forward.name}
-    >
-      <ShareIcon className="h-3.5 w-3.5 shrink-0 opacity-70" />
-      <span className={cn("shrink-0", isMe ? "text-primary-foreground/70" : "text-zinc-400")}>
-        Переслано от
-      </span>
-      <SourceIcon className="h-3.5 w-3.5 shrink-0 opacity-80" />
-      <span
-        className={cn(
-          "truncate font-semibold",
-          isMe ? "text-primary-foreground" : "text-primary",
-          forward.username && "hover:underline",
-        )}
-      >
-        {forward.name}
-      </span>
     </button>
   );
 }
@@ -815,10 +775,12 @@ export const MessageBubble = memo(({
               senderName={isMe ? "Вы" : (groupSenderName || activeChat?.display_name || activeChat?.username)}
               currentUserId={user?.id}
               getAudioQueue={getAudioQueue}
+              onOpenForward={onOpenForwardSource}
             />
           ) : (
             <FileBubble msg={msg} isMe={isMe} upload={uploadState}
-              onOpen={() => onFileOpen?.(msg)} onCancel={() => onFileCancel?.(msg)} onResume={() => onFileResume?.(msg)} />
+              onOpen={() => onFileOpen?.(msg)} onCancel={() => onFileCancel?.(msg)} onResume={() => onFileResume?.(msg)}
+              onOpenForward={onOpenForwardSource} />
           )}
           {isMe && <DeliveryStatus status={msg.status} time={time} className="text-muted-foreground" />}
         </div>
@@ -935,6 +897,7 @@ export const MessageBubble = memo(({
             groupKeyB64={groupKeyB64}
             pending={Boolean(msg?._pending) || isPendingStatus(msg?.status)}
             getAudioQueue={getAudioQueue}
+            onOpenForward={onOpenForwardSource}
           />
           {isMe && <DeliveryStatus status={msg.status} time={time} className="text-muted-foreground" />}
         </div>

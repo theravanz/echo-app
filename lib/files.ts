@@ -9,6 +9,7 @@ import { decryptBytes, encryptBytes, MEDIA_VERSION_RAW } from "@/lib/crypto";
 import { BaseDirectory, writeFile, mkdir, exists } from "@tauri-apps/plugin-fs";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { appCacheDir, join } from "@tauri-apps/api/path";
+import { normalizeForwardMeta, type ForwardMeta } from "@/lib/forward-meta";
 
 /** Диагностические логи (кэш/размеры) — только на время отладки. */
 const DEBUG = false;
@@ -27,6 +28,11 @@ export interface FileMeta {
   size: number;
   to: string;
   kind: "file";
+  /**
+   * Источник пересылки. Лежит рядом с метой (content — открытый JSON),
+   * чтобы пузырь файла тоже рисовал подпись «Переслано от …».
+   */
+  forward?: ForwardMeta | null;
   /**
    * Формат хранения. 2 = plaintext это СЫРЫЕ байты файла (NaCL box через
    * raw-bytes IPC / json-вариант на Android). Отсутствует у старых сообщений
@@ -94,6 +100,7 @@ export function parseFileMeta(content: unknown): FileMeta | null {
         name: typeof raw.name === "string" ? raw.name : "file",
         size: Number(raw.size) || 0,
         to: raw.to, kind: "file",
+        forward: normalizeForwardMeta(raw.forward),
         v: typeof raw.v === "number" && Number.isFinite(raw.v) ? raw.v : undefined,
       };
     }

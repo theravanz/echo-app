@@ -15,12 +15,14 @@
 import React, { useRef } from "react";
 import { cn } from "@/lib/utils";
 import type { FileMeta } from "@/lib/files";
+import type { ForwardMeta } from "@/lib/forward-meta";
 import {
   audioTrackId,
   buildAudioTrack,
   type AudioTrack,
 } from "@/lib/audio-tracks";
 import { useAudioPlayer } from "./audio-player-provider";
+import { ForwardedHeader } from "./forwarded-header";
 import {
   TbPlayerPlayFilled as Play,
   TbPlayerPauseFilled as Pause,
@@ -47,6 +49,8 @@ export interface AudioFileBubbleProps {
   senderName?: string | null;
   currentUserId?: string | null;
   getAudioQueue?: (messageId: string) => AudioTrack[];
+  /** Клик по подписи источника у пересланного аудиофайла. */
+  onOpenForward?: (forward: ForwardMeta) => void;
 }
 
 export function AudioFileBubble({
@@ -58,6 +62,7 @@ export function AudioFileBubble({
   senderName,
   currentUserId,
   getAudioQueue,
+  onOpenForward,
 }: AudioFileBubbleProps) {
   const barRef = useRef<HTMLDivElement | null>(null);
   const {
@@ -115,13 +120,17 @@ export function AudioFileBubble({
   return (
     <div
       className={cn(
-        "flex items-center gap-3 rounded-2xl px-3 py-2.5 select-none",
+        "flex flex-col rounded-2xl px-3 py-2.5 select-none",
         "w-[min(300px,calc(100vw-110px))] min-w-[220px]",
         isMe
           ? "bg-primary/90 text-primary-foreground"
           : "bg-zinc-800/90 border border-white/10 text-white backdrop-blur-md"
       )}
     >
+      {meta.forward && (
+        <ForwardedHeader forward={meta.forward} isMe={isMe} onOpen={onOpenForward} />
+      )}
+      <div className="flex items-center gap-3">
       {/* Круглая кнопка Play/Pause — как у VoiceBubble (единый язык бабблов). */}
       <button
         type="button"
@@ -168,6 +177,7 @@ export function AudioFileBubble({
         <div className="mt-1 text-[11px] opacity-70 tabular-nums">
           {loading ? "Загрузка…" : formatBytes(meta.size)}
         </div>
+      </div>
       </div>
     </div>
   );

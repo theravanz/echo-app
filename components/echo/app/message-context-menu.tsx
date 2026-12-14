@@ -6,6 +6,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { cn } from "@/lib/utils";
 import {
   TbArrowBackUp as Reply,
+  TbArrowForwardUp as Forward,
   TbCopy as Copy,
   TbPin as Pin,
   TbPinnedOff as Unpin,
@@ -32,6 +33,7 @@ export function MessageContextMenu({
   onClose,
   onReply,
   onCopy,
+  onForward,
   onPin,
   onEdit,
   onDelete,
@@ -42,6 +44,8 @@ export function MessageContextMenu({
   onClose: () => void;
   onReply: (msg: any) => void;
   onCopy: (msg: any) => void;
+  /** «Переслать» — открывает выбор целевого чата. */
+  onForward?: (msg: any) => void;
   onPin: (msg: any) => void;
   onEdit?: (msg: any) => void;
   onDelete: (msg: any, scope: "me" | "all") => void;
@@ -58,7 +62,7 @@ export function MessageContextMenu({
     if (!target) return;
 
     const menuWidth = 200;
-    const menuHeight = 260;
+    const menuHeight = 320;
     const reactWidth = 280;
     const reactHeight = 50;
 
@@ -187,6 +191,19 @@ export function MessageContextMenu({
               onClose();
             }}
           />
+          {onForward &&
+            !isPendingTempId(target.message?.id) &&
+            target.message?.type !== "call_log" &&
+            target.message?.kind !== "channel_post" && (
+              <MenuItem
+                icon={Forward}
+                label="Переслать"
+                onClick={() => {
+                  onForward(target.message);
+                  onClose();
+                }}
+              />
+            )}
           {target.isMine && onEdit && !isPendingTempId(target.message?.id) && (
             <MenuItem
               icon={Edit}
