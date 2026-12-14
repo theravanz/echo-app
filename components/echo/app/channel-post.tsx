@@ -100,6 +100,7 @@ export function ChannelPostCard({ post, channel, onForward, className }: Channel
   return (
     <article
       data-channel-seq={post.seq_id}
+      data-channel-post-id={post.id}
       className={cn(
         "rounded-2xl border border-white/5 bg-card/60 px-4 py-3 shadow-sm",
         post._pending && "opacity-70",

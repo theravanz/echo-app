@@ -404,7 +404,7 @@ export class ChannelServiceClient {
     return this.request<FeedResponse>(`/v1/feed${query}`, {}, { auth: false });
   }
 
-  /** Best-effort counter event; the endpoint ships in a later stage. */
+  /** Best-effort counter event: Redis counter + batched channel_post_events. */
   async postEvent(postId: string, type: "view" | "forward" | "reaction" | "share" | "click"): Promise<void> {
     try {
       await this.request<void>(`/v1/posts/${encodeURIComponent(postId)}/events`, {

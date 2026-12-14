@@ -159,11 +159,12 @@ export function ChannelView({
 
   const canPost = role === "owner" || role === "admin" || role === "editor";
 
-  // ── mark_read по IntersectionObserver: только реально видимые посты ──
+  // ── mark_read / view по IntersectionObserver: только видимые посты ──
   const lastReadRef = useRef(0);
   const pendingReadRef = useRef(0);
   const readTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const readInFlightRef = useRef(false);
+  const viewedRef = useRef<Set<string>>(new Set());
 
   const flushRead = useCallback(async () => {
     if (!isSubscribed || canPost || !user?.id) return;
@@ -202,16 +203,24 @@ export function ChannelView({
 
   useEffect(() => {
     const root = scrollRef.current;
-    if (!root || !isSubscribed) return;
+    if (!root) return;
     if (typeof IntersectionObserver === "undefined") return;
 
     const observer = new IntersectionObserver(
       (entries) => {
         let maxSeq = 0;
+        const client = getChannelClient();
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
-          const seq = Number((entry.target as HTMLElement).dataset.channelSeq);
+          const el = entry.target as HTMLElement;
+          const seq = Number(el.dataset.channelSeq);
           if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+          // Просмотр: один view-ивент на пост за сессию, best-effort.
+          const postId = el.dataset.channelPostId;
+          if (client && postId && !viewedRef.current.has(postId)) {
+            viewedRef.current.add(postId);
+            void client.postEvent(postId, "view");
+          }
         }
         if (maxSeq > 0) scheduleRead(maxSeq);
       },
@@ -220,7 +229,7 @@ export function ChannelView({
 
     root.querySelectorAll<HTMLElement>("[data-channel-seq]").forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, [posts, isSubscribed, scheduleRead]);
+  }, [posts, scheduleRead]);
 
   useEffect(() => () => {
     if (readTimerRef.current) clearTimeout(readTimerRef.current);
