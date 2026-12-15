@@ -11,6 +11,11 @@
  * Env (client, build-time):
  *   NEXT_PUBLIC_CHANNEL_SERVICE_URL=https://channels.example.com
  *   NEXT_PUBLIC_CHANNELS_V2=true
+ *   NEXT_PUBLIC_FEED_RANKING_ENABLED=true
+ *   NEXT_PUBLIC_FEED_SERVICE_URL=        (optional direct feed endpoint;
+ *                                         by default requests go through the
+ *                                         channel-service proxy backed by
+ *                                         server-side FEED_SERVICE_URL)
  */
 
 import { supabase } from "@/lib/supabase";
@@ -94,14 +99,53 @@ export interface MeChannelsResponse {
   next_cursor: string | null;
 }
 
+export type FeedSource =
+  | "subscriptions"
+  | "collaborative"
+  | "trending"
+  | "discovery"
+  | "fallback"
+  | string;
+
 export interface FeedItem {
   post: ChannelPost;
   channel: Channel;
+  /** Ranking source (debug/analytics hint; the UI must not depend on it). */
+  source?: FeedSource;
+  /** Optional ranking score; never used for client-side sorting. */
+  score?: number;
 }
 
 export interface FeedResponse {
   items: FeedItem[];
   next_cursor: string | null;
+  /** Local-only marker: the service reset an expired cursor and replayed page 1. */
+  cursor_reset?: boolean;
+}
+
+export interface ForYouFeedResponse extends FeedResponse {
+  generated_at?: string;
+}
+
+export type ChannelPostEvent =
+  | { type: "view" }
+  | { type: "dwell_time"; metadata: { dwell_ms: number; completed?: boolean } }
+  | { type: "reaction"; metadata?: { emoji?: string } }
+  | { type: "forward"; metadata?: { target?: string } }
+  | { type: "share" }
+  | { type: "click" }
+  | { type: "hide"; metadata?: { reason?: string } };
+
+export type ChannelPostEventType = ChannelPostEvent["type"];
+
+export interface PostSignalItem {
+  postId: string;
+  event: ChannelPostEvent;
+}
+
+export interface PostEventOptions {
+  keepalive?: boolean;
+  auth?: boolean;
 }
 
 export interface SubscribeResponse {
@@ -169,6 +213,42 @@ export function channelsV2Enabled(): boolean {
   return Boolean(channelServiceBaseUrl());
 }
 
+/**
+ * `NEXT_PUBLIC_FEED_RANKING_ENABLED` — client flag for the ranked "Для вас"
+ * tab. Off by default to match server-side `FEED_RANKING_ENABLED=false`.
+ * When disabled the client falls back to the chronological feed.
+ */
+export function feedRankingEnabled(): boolean {
+  const flag = (process.env.NEXT_PUBLIC_FEED_RANKING_ENABLED ?? "").trim().toLowerCase();
+  return flag === "true" || flag === "1" || flag === "on";
+}
+
+/**
+ * Feed endpoints normally go through `echo-channel-service`
+ * (`NEXT_PUBLIC_CHANNEL_SERVICE_URL`), which proxies to `feed-service` via
+ * server-side `FEED_SERVICE_URL`. A direct public override is optional.
+ */
+export function feedServiceBaseUrl(): string | null {
+  const direct = process.env.NEXT_PUBLIC_FEED_SERVICE_URL;
+  if (direct && direct.trim()) return trimUrl(direct);
+  return channelServiceBaseUrl();
+}
+
+function serializePostEvent(event: ChannelPostEvent): Record<string, unknown> {
+  if (event.type === "dwell_time") {
+    const dwellMs = Math.max(0, Math.min(180_000, Math.round(Number(event.metadata?.dwell_ms) || 0)));
+    return {
+      type: event.type,
+      dwell_ms: dwellMs,
+      metadata: { ...event.metadata, dwell_ms: dwellMs },
+    };
+  }
+  if ("metadata" in event && event.metadata && Object.keys(event.metadata).length > 0) {
+    return { type: event.type, metadata: event.metadata };
+  }
+  return { type: event.type };
+}
+
 export function channelWebSocketUrl(): string | null {
   const base = channelServiceBaseUrl();
   if (!base) return null;
@@ -207,6 +287,7 @@ function buildQuery(params: Record<string, string | number | null | undefined>):
 
 export class ChannelServiceClient {
   private readonly baseUrl: string;
+  private readonly feedBaseUrl: string;
 
   constructor(baseUrl = channelServiceBaseUrl()) {
     if (!baseUrl) {
@@ -216,12 +297,17 @@ export class ChannelServiceClient {
       );
     }
     this.baseUrl = trimUrl(baseUrl);
+    try {
+      this.feedBaseUrl = feedServiceBaseUrl() ?? this.baseUrl;
+    } catch {
+      this.feedBaseUrl = this.baseUrl;
+    }
   }
 
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    options: { auth?: boolean } = {},
+    options: { auth?: boolean; baseUrl?: string } = {},
   ): Promise<T> {
     const headers = new Headers(init.headers);
     if (init.body && !headers.has("content-type")) {
@@ -238,7 +324,7 @@ export class ChannelServiceClient {
     const timer = setTimeout(() => controller.abort(), HTTP_TIMEOUT_MS);
     let response: Response;
     try {
-      response = await fetch(`${this.baseUrl}${path}`, {
+      response = await fetch(`${options.baseUrl ?? this.baseUrl}${path}`, {
         ...init,
         headers,
         signal: init.signal ?? controller.signal,
@@ -404,16 +490,125 @@ export class ChannelServiceClient {
     return this.request<FeedResponse>(`/v1/feed${query}`, {}, { auth: false });
   }
 
-  /** Best-effort counter event: Redis counter + batched channel_post_events. */
-  async postEvent(postId: string, type: "view" | "forward" | "reaction" | "share" | "click"): Promise<void> {
-    try {
-      await this.request<void>(`/v1/posts/${encodeURIComponent(postId)}/events`, {
-        method: "POST",
-        body: JSON.stringify({ type }),
+  /**
+   * Ranked "Для вас" feed (`GET /v1/feed/for-you`).
+   *
+   * An expired snapshot cursor (`410 feed_cursor_expired`) automatically
+   * resets to the first page; the returned response is marked with
+   * `cursor_reset: true` so callers can replace their list instead of
+   * appending.
+   */
+  async getForYouFeed(
+    cursor?: string | null,
+    limit = 20,
+    refresh = false,
+  ): Promise<ForYouFeedResponse> {
+    const fetchPage = (nextCursor?: string | null) => {
+      const query = buildQuery({
+        cursor: nextCursor,
+        limit,
+        refresh: refresh ? 1 : undefined,
       });
+      return this.request<ForYouFeedResponse>(
+        `/v1/feed/for-you${query}`,
+        {},
+        { baseUrl: this.feedBaseUrl },
+      );
+    };
+
+    try {
+      return await fetchPage(cursor);
+    } catch (error) {
+      const expired =
+        error instanceof ChannelApiError &&
+        (error.status === 410 || error.code === "feed_cursor_expired");
+      if (expired && cursor) {
+        const page = await fetchPage(null);
+        return { ...page, cursor_reset: true };
+      }
+      throw error;
+    }
+  }
+
+  /** Chronological subscriptions feed (`GET /v1/feed/following`, JWT required). */
+  async getFollowingFeed(cursor?: string | null, limit = 50): Promise<FeedResponse> {
+    const fetchPage = (nextCursor?: string | null) => {
+      const query = buildQuery({ cursor: nextCursor, limit });
+      return this.request<FeedResponse>(
+        `/v1/feed/following${query}`,
+        {},
+        { baseUrl: this.feedBaseUrl },
+      );
+    };
+
+    try {
+      return await fetchPage(cursor);
+    } catch (error) {
+      const expired =
+        error instanceof ChannelApiError &&
+        (error.status === 410 || error.code === "feed_cursor_expired");
+      if (expired && cursor) {
+        const page = await fetchPage(null);
+        return { ...page, cursor_reset: true };
+      }
+      throw error;
+    }
+  }
+
+  /** Backward-compatible aliases matching the client integration spec. */
+  forYouFeed(cursor?: string | null, limit = 20, refresh = false): Promise<ForYouFeedResponse> {
+    return this.getForYouFeed(cursor, limit, refresh);
+  }
+
+  followingFeed(cursor?: string | null, limit = 50): Promise<FeedResponse> {
+    return this.getFollowingFeed(cursor, limit);
+  }
+
+  private async sendPostEvent(
+    postId: string,
+    event: ChannelPostEvent | ChannelPostEventType,
+    options: PostEventOptions = {},
+  ): Promise<void> {
+    const normalized: ChannelPostEvent =
+      typeof event === "string" ? ({ type: event } as ChannelPostEvent) : event;
+    const keepalive = options.keepalive ?? (
+      normalized.type === "dwell_time" || normalized.type === "hide"
+    );
+    await this.request<void>(
+      `/v1/posts/${encodeURIComponent(postId)}/events`,
+      {
+        method: "POST",
+        body: JSON.stringify(serializePostEvent(normalized)),
+        keepalive,
+      },
+      { auth: options.auth },
+    );
+  }
+
+  /** Best-effort post signal (`view`, `dwell_time`, `reaction`, `forward`, `share`, `click`, `hide`). */
+  async postEvent(
+    postId: string,
+    event: ChannelPostEvent | ChannelPostEventType,
+    options: PostEventOptions = {},
+  ): Promise<void> {
+    try {
+      await this.sendPostEvent(postId, event, options);
     } catch {
       /* events are non-critical and may not be deployed yet */
     }
+  }
+
+  /** Best-effort batch: all queued signals are sent together, one request per event. */
+  async postEventsBatch(
+    items: PostSignalItem[],
+    options: PostEventOptions = {},
+  ): Promise<void> {
+    if (!items?.length) return;
+    await Promise.allSettled(
+      items.map((item) =>
+        this.sendPostEvent(item.postId, item.event, options).catch(() => undefined),
+      ),
+    );
   }
 }
 

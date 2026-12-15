@@ -36,6 +36,7 @@ import { CallOverlay, type OutgoingCallRequest, type CallLogData, deriveRoomId }
 import { serializeCallLog } from "@/hooks/echo/call-log";
 import { ChatArea } from "@/components/echo/app/chat-area";
 import { ChannelView, type ChannelHint } from "@/components/echo/app/channel-view";
+import { FeedScreen } from "@/components/echo/app/feed-screen";
 import { forwardChannelPostToChat } from "@/lib/forward";
 import { forwardChatMessageToChat } from "@/lib/forward-message";
 import type { ForwardMeta } from "@/lib/forward-meta";
@@ -1280,7 +1281,10 @@ useEffect(() => {
           "min-w-0 min-h-0",
           // На мобиле с открытым чатом ChatArea — фуллскрин-оверлей над
           // сайдбаром: во время edge-жеста он уезжает вправо, открывая список.
-          isMobile && (selectedChat || selectedChannel) ? "absolute inset-0 z-20 flex" : "flex-1 flex relative"
+          // Вкладка «Лента» на мобиле тоже открывается поверх списка.
+          isMobile && (selectedChat || selectedChannel || activeTab === "feed")
+            ? "absolute inset-0 z-20 flex"
+            : "flex-1 flex relative"
         )}
       >
         {selectedChannel ? (
@@ -1313,6 +1317,17 @@ useEffect(() => {
                 encryptMessage,
               });
             }}
+          />
+        ) : activeTab === "feed" && !selectedChat ? (
+          <FeedScreen
+            user={user}
+            isMobile={isMobile}
+            onOpenChannel={(channel) => {
+              setSelectedChat(null);
+              setIsRightPanelOpen(false);
+              setSelectedChannel(channel);
+            }}
+            onOpenSettings={() => setIsSettingsOpen(true)}
           />
         ) : (
         <ChatArea
