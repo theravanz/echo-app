@@ -5,13 +5,19 @@ import { supabase } from "@/lib/supabase";
 import {
   base64ToBytes,
   bytesToBase64,
+  compressAvatar,
   decryptEnvelopeToBlob,
   isSecureEnvelope,
 } from "@/lib/media";
-import { cacheGetBounded, cacheSetBounded } from "./chat-cache";
+import {
+  cacheDeleteMedia,
+  cacheGetMediaBounded,
+  cacheSetMedia,
+  listCacheEntriesWithPrefix,
+} from "./chat-cache";
 
 /**
- * aSecureMediaUrl — резолвер защищённого медиа.
+ * useSecureMediaUrl — резолвер защищённого медиа.
  *
  * Берёт зашифрованный конверт из ПРИВАТНОГО bucket (через короткоживущий
  * signed-URL), скачивает байты, расшифровывает в Rust и возвращает object-URL
@@ -23,12 +29,26 @@ import { cacheGetBounded, cacheSetBounded } from "./chat-cache";
  * используют это как "показать заглушку".
  */
 
-const cache = new Map<string, Promise<string | null>>();
-const resolvedCache = new Map<string, string>();
-const signedResolvedCache = new Map<string, string>();
+// L0: готовые object-URL в памяти. Ключи secure включают nonce версии контента
+// (`bucket/path#nonce`), legacy — `bucket/path`. Это даёт мгновенный
+// синхронный peek при маунте/переключении чатов и не путает версии аватара.
+const secureMemory = new Map<string, string>();
+const legacyMemory = new Map<string, string>();
 
-function cacheKey(bucket: string, path: string): string {
+const cache = new Map<string, Promise<string | null>>();
+const signedCache = new Map<string, Promise<string | null>>();
+const expiredSignedUrls = new Set<string>();
+
+function contentKey(bucket: string, path: string): string {
   return `${bucket}/${path}`;
+}
+
+function secureContentKey(bucket: string, path: string, nonce: string): string {
+  return `${bucket}/${path}#${nonce}`;
+}
+
+function logMedia(message: string): void {
+  console.info(`[MEDIA-CACHE] ${message}`);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -39,48 +59,277 @@ function cacheKey(bucket: string, path: string): string {
 //   • больше не запрашивается при каждом маунте/перезапуске;
 //   • открывается без интернета;
 //   • не плодит createSignedUrl + fetch на каждый рендер списка.
-// Ограничиваемся bucket'ом avatars и небольшим размером, чтобы не
-// раздувать secure_store большими картинками/видео.
+// Ключ включает nonce (версию контента), поэтому новая аватарка не
+// подменяется старой. Крупные legacy JPG сжимаются перед сохранением.
+// Размер/число записей ограничены LRU-eviction (200 шт. / 40 МБ).
 // ═══════════════════════════════════════════════════════════════════
 
 const PERSIST_BUCKETS = new Set(["avatars"]);
-const PERSIST_MAX_BYTES = 512 * 1024;
+const PERSIST_MAX_BYTES = 2 * 1024 * 1024;
+const AVATAR_RECOMPRESS_BYTES = 256 * 1024;
+const PERSIST_LARGE_LOG_BYTES = 1024 * 1024;
+const MAX_PERSIST_ENTRIES = 200;
+const MAX_PERSIST_TOTAL_BYTES = 40 * 1024 * 1024;
 const PERSIST_PREFIX = "echo_media_blob_v1:";
 
-type PersistedMedia = { mime: string; data: string };
+type PersistedMedia = {
+  v?: number;
+  mime: string;
+  data: string;
+  size?: number;
+  bucket?: string;
+  path?: string;
+  nonce?: string | null;
+};
 
 function canPersist(bucket: string, size: number): boolean {
   return PERSIST_BUCKETS.has(bucket) && size > 0 && size <= PERSIST_MAX_BYTES;
 }
 
-async function readPersistedMedia(bucket: string, path: string): Promise<string | null> {
+async function readPersistedMedia(
+  bucket: string,
+  contentKeys: string[],
+  fallbackMime?: string,
+): Promise<string | null> {
   if (!PERSIST_BUCKETS.has(bucket)) return null;
+  for (let i = 0; i < contentKeys.length; i++) {
+    const ck = contentKeys[i];
+    if (!ck) continue;
+    try {
+      const raw = await cacheGetMediaBounded(`${PERSIST_PREFIX}${ck}`);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as PersistedMedia;
+      if (!parsed?.data) continue;
+      const mime = parsed.mime || fallbackMime || "application/octet-stream";
+      const bytes = base64ToBytes(parsed.data);
+      const url = URL.createObjectURL(
+        new Blob([bytes as unknown as BlobPart], { type: mime }),
+      );
+      logMedia(
+        `hit-persist ${ck}${i > 0 ? " (legacy-v1 fallback)" : ""} size=${bytes.byteLength}`,
+      );
+      return url;
+    } catch (e) {
+      console.warn("[MEDIA-CACHE] read persisted media failed:", e);
+    }
+  }
+  return null;
+}
+
+// LRU-eviction: список ключей + updated_at из secure_store, удаление старых
+// через delete_auth_progress (cacheDeleteMedia). Single-flight + повторный
+// проход, если во время eviction кто-то ещё дописал блоб.
+let evictionRunning = false;
+let evictionPending = false;
+
+async function evictPersistedMedia(protectedContentKey?: string): Promise<void> {
+  if (evictionRunning) {
+    evictionPending = true;
+    return;
+  }
+  evictionRunning = true;
+  const protectedKey = protectedContentKey
+    ? `${PERSIST_PREFIX}${protectedContentKey}`
+    : null;
   try {
-    const raw = await cacheGetBounded(`${PERSIST_PREFIX}${cacheKey(bucket, path)}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PersistedMedia;
-    if (!parsed?.data || !parsed?.mime) return null;
-    const bytes = base64ToBytes(parsed.data);
-    return URL.createObjectURL(
-      new Blob([bytes as unknown as BlobPart], { type: parsed.mime }),
-    );
-  } catch {
-    return null;
+    do {
+      evictionPending = false;
+      const entries = await listCacheEntriesWithPrefix(PERSIST_PREFIX);
+      if (entries.length === 0) break;
+      let totalBytes = entries.reduce((sum, e) => sum + Math.max(0, e.size || 0), 0);
+      const sorted = [...entries].sort((a, b) => a.updated_at - b.updated_at);
+      const toDelete: string[] = [];
+      while (
+        sorted.length > 0 &&
+        (entries.length - toDelete.length > MAX_PERSIST_ENTRIES ||
+          totalBytes > MAX_PERSIST_TOTAL_BYTES)
+      ) {
+        const idx = sorted.findIndex((e) => e.key !== protectedKey);
+        if (idx === -1) break;
+        const victim = sorted.splice(idx, 1)[0];
+        toDelete.push(victim.key);
+        totalBytes -= Math.max(0, victim.size || 0);
+      }
+      for (const key of toDelete) {
+        await cacheDeleteMedia(key);
+        const ck = key.slice(PERSIST_PREFIX.length);
+        secureMemory.delete(ck);
+        legacyMemory.delete(ck);
+        logMedia(`evicted ${key}`);
+      }
+    } while (evictionPending);
+  } catch (e) {
+    console.warn("[MEDIA-CACHE] eviction failed:", e);
+  } finally {
+    evictionRunning = false;
   }
 }
 
-async function persistMediaBlob(bucket: string, path: string, blob: Blob): Promise<void> {
-  if (!canPersist(bucket, blob.size)) return;
-  try {
-    const buf = await blob.arrayBuffer();
-    const data = bytesToBase64(buf);
-    await cacheSetBounded(
-      `${PERSIST_PREFIX}${cacheKey(bucket, path)}`,
-      JSON.stringify({ mime: blob.type || "application/octet-stream", data }),
+async function persistMediaBlob(
+  bucket: string,
+  ck: string,
+  blob: Blob,
+  meta: { path: string; nonce?: string | null; mime?: string | null },
+): Promise<void> {
+  if (!PERSIST_BUCKETS.has(bucket)) return;
+
+  let finalBlob = blob;
+  if (blob.size > AVATAR_RECOMPRESS_BYTES) {
+    try {
+      let candidate = blob;
+      if (!candidate.type.startsWith("image/") && meta.mime?.startsWith("image/")) {
+        candidate = blob.slice(0, blob.size, meta.mime);
+      }
+      const compressed = await compressAvatar(candidate);
+      if (compressed && compressed.size > 0 && compressed.size < blob.size) {
+        finalBlob = compressed;
+        logMedia(
+          `recompressed ${ck} size=${blob.size}->${compressed.size} mime=${compressed.type || "image/webp"}`,
+        );
+      }
+    } catch (e) {
+      console.warn("[MEDIA-CACHE] avatar recompress failed:", e);
+    }
+  }
+
+  if (finalBlob.size > PERSIST_LARGE_LOG_BYTES) {
+    logMedia(
+      `persist-large ${ck} size=${finalBlob.size} (>${PERSIST_LARGE_LOG_BYTES}, soft limit ${PERSIST_MAX_BYTES})`,
     );
+  }
+
+  if (!canPersist(bucket, finalBlob.size)) {
+    logMedia(`persist-skip(size=${finalBlob.size}) ${ck}`);
+    return;
+  }
+
+  try {
+    const buf = await finalBlob.arrayBuffer();
+    const data = bytesToBase64(buf);
+    const mime =
+      finalBlob.type || blob.type || meta.mime || "application/octet-stream";
+    const record: PersistedMedia = {
+      v: 2,
+      mime,
+      data,
+      size: finalBlob.size,
+      bucket,
+      path: meta.path,
+      nonce: meta.nonce ?? null,
+    };
+    const ok = await cacheSetMedia(`${PERSIST_PREFIX}${ck}`, JSON.stringify(record));
+    if (ok) {
+      logMedia(`persisted(size=${finalBlob.size}, mime=${mime}) ${ck}`);
+      void evictPersistedMedia(ck);
+    } else {
+      logMedia(`persist-skip(write-failed) ${ck}`);
+    }
   } catch (e) {
     console.warn("[MEDIA-CACHE] persist avatar failed:", e);
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Синхронные peek-функции L0-кэша для хуков/компонентов.
+// ═══════════════════════════════════════════════════════════════════
+
+/** Готовый object-URL зашифрованного медиа из памяти (или null). */
+export function peekSecureMediaUrl(
+  bucket: string,
+  path?: string | null,
+  nonce?: string | null,
+): string | null {
+  if (!path || !nonce) return null;
+  return (
+    secureMemory.get(secureContentKey(bucket, path, nonce)) ??
+    // Fallback для старых v1-записей без nonce в ключе (прогреты hydrate'ом).
+    legacyMemory.get(contentKey(bucket, path)) ??
+    null
+  );
+}
+
+/** Готовый object-URL/signed URL legacy-медиа из памяти (или null). */
+export function peekSignedStorageUrl(
+  bucket: string,
+  url?: string | null,
+): string | null {
+  if (!url) return null;
+  if (isAlreadySignedUrl(url)) {
+    return expiredSignedUrls.has(url) ? null : url;
+  }
+  const path = publicUrlToStoragePath(bucket, url);
+  if (!path) return null;
+  return legacyMemory.get(contentKey(bucket, path)) ?? null;
+}
+
+/**
+ * Прогрев L0-кэша из SQLCipher при старте приложения: читаем сохранённые
+ * blob'ы и создаём object-URL в памяти. После этого хуки получают аватарку
+ * синхронно с первого рендера (без мигания и без сетевых запросов).
+ */
+let hydratePromise: Promise<void> | null = null;
+
+export function primeMediaCache(): Promise<void> {
+  if (hydratePromise) return hydratePromise;
+  hydratePromise = (async () => {
+    try {
+      let entries = await listCacheEntriesWithPrefix(PERSIST_PREFIX);
+      if (entries.length === 0) return;
+      // Применяем лимиты (200 шт. / 40MB) ещё на старте: если БД разрослась,
+      // вытесняем самые старые записи до прогрева L0.
+      const initialTotal = entries.reduce(
+        (sum, e) => sum + Math.max(0, e.size || 0),
+        0,
+      );
+      if (
+        entries.length > MAX_PERSIST_ENTRIES ||
+        initialTotal > MAX_PERSIST_TOTAL_BYTES
+      ) {
+        await evictPersistedMedia();
+        entries = await listCacheEntriesWithPrefix(PERSIST_PREFIX);
+        if (entries.length === 0) return;
+      }
+      let hydrated = 0;
+      const BATCH = 16;
+      for (let i = 0; i < entries.length; i += BATCH) {
+        const batch = entries.slice(i, i + BATCH);
+        await Promise.all(
+          batch.map(async (entry) => {
+            const ck = entry.key.slice(PERSIST_PREFIX.length);
+            if (!ck) return;
+            if (secureMemory.has(ck) || legacyMemory.has(ck)) return;
+            const raw = await cacheGetMediaBounded(entry.key);
+            if (!raw) return;
+            try {
+              const parsed = JSON.parse(raw) as PersistedMedia;
+              if (!parsed?.data || !parsed?.mime) return;
+              const bytes = base64ToBytes(parsed.data);
+              const blob = new Blob([bytes as unknown as BlobPart], {
+                type: parsed.mime,
+              });
+              const url = URL.createObjectURL(blob);
+              const hasNonce = Boolean(parsed.nonce) && ck.includes("#");
+              if (hasNonce) {
+                secureMemory.set(ck, url);
+              } else {
+                // legacy-запись либо старый v1-ключ без nonce.
+                legacyMemory.set(ck, url);
+              }
+              hydrated++;
+            } catch {
+              /* битая запись — пропускаем */
+            }
+          }),
+        );
+      }
+      if (hydrated > 0) {
+        logMedia(`hit-persist hydrated=${hydrated} records (SQLCipher -> memory)`);
+      }
+    } catch (e) {
+      console.warn("[MEDIA-CACHE] prime failed:", e);
+    }
+  })();
+  return hydratePromise;
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -162,6 +411,20 @@ async function flushSignedBatch(bucket: string): Promise<void> {
   }
 }
 
+function isAlreadySignedUrl(url: string): boolean {
+  return url.includes("/storage/v1/object/sign/") || url.includes("token=");
+}
+
+function decodeStoragePath(raw: string): string {
+  const clean = raw.split("?")[0].split("#")[0];
+  if (!clean) return "";
+  try {
+    return decodeURIComponent(clean);
+  } catch {
+    return clean;
+  }
+}
+
 /**
  * Извлечь storage-путь из ПУБЛИЧНОГО URL Supabase Storage
  * (`.../storage/v1/object/public/<bucket>/<path>`).
@@ -179,13 +442,38 @@ export function publicUrlToStoragePath(bucket: string, url?: string | null): str
   const marker = `/storage/v1/object/public/${bucket}/`;
   const idx = url.indexOf(marker);
   if (idx === -1) return null;
-  const raw = url.slice(idx + marker.length).split("?")[0].split("#")[0];
-  if (!raw) return null;
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+  const decoded = decodeStoragePath(url.slice(idx + marker.length));
+  return decoded || null;
+}
+
+function signedUrlToStoragePath(bucket: string, url?: string | null): string | null {
+  if (!url) return null;
+  const marker = `/storage/v1/object/sign/${bucket}/`;
+  const idx = url.indexOf(marker);
+  if (idx === -1) return null;
+  const decoded = decodeStoragePath(url.slice(idx + marker.length));
+  return decoded || null;
+}
+
+function storageUrlToPath(bucket: string, url?: string | null): string | null {
+  return publicUrlToStoragePath(bucket, url) ?? signedUrlToStoragePath(bucket, url);
+}
+
+/**
+ * Инвалидировать закэшированный URL для signed-ссылки (например, <img>
+ * получил onError после истечения часа). Следующий вызов loader'а запросит
+ * свежий signed-URL / перекачает blob.
+ */
+export function invalidateSignedStorageUrl(bucket: string, url?: string | null): void {
+  if (!url) return;
+  if (url.startsWith("blob:") || url.startsWith("data:")) return;
+  if (isAlreadySignedUrl(url)) expiredSignedUrls.add(url);
+  const path = storageUrlToPath(bucket, url);
+  if (!path) return;
+  const key = contentKey(bucket, path);
+  signedCache.delete(key);
+  legacyMemory.delete(key);
+  logMedia(`invalidated signed ${key}`);
 }
 
 /** Получить (или скачать+расшифровать) блоб-URL для зашифрованного медиа. */
@@ -197,23 +485,32 @@ export async function loadSecureMediaUrl(
 ): Promise<string | null> {
   if (!path || !isSecureEnvelope(nonce, "x")) return null;
 
-  const key = cacheKey(bucket, path);
-  const resolved = resolvedCache.get(key);
-  if (resolved) return resolved;
+  const key = secureContentKey(bucket, path, nonce as string);
+  const resolved = secureMemory.get(key);
+  if (resolved) {
+    logMedia(`hit-memory secure ${key}`);
+    return resolved;
+  }
 
   const existing = cache.get(key);
   if (existing) return existing;
 
   const pending: Promise<string | null> = (async (): Promise<string | null> => {
-    // 1. Офлайн-кэш: аватар уже расшифровывали ранее.
-    const persisted = await readPersistedMedia(bucket, path);
+    // 1. Офлайн-кэш: аватар уже расшифровывали ранее (новый ключ с nonce,
+    //    fallback — старый v1-ключ без nonce).
+    const persisted = await readPersistedMedia(
+      bucket,
+      [key, contentKey(bucket, path)],
+      mime,
+    );
     if (persisted) {
-      resolvedCache.set(key, persisted);
+      secureMemory.set(key, persisted);
       return persisted;
     }
 
     // 2. Сеть: signed-URL (батчем) → байты → расшифровка в Rust.
     try {
+      logMedia(`miss-network secure ${key}`);
       const signedUrl = await requestSignedUrl(bucket, path);
       if (!signedUrl) return null;
 
@@ -223,11 +520,16 @@ export async function loadSecureMediaUrl(
       const encrypted = await encryptForDecrypt(await res.arrayBuffer());
       const blob = await decryptEnvelopeToBlob(nonce, encrypted, mime);
       const url = URL.createObjectURL(blob);
-      resolvedCache.set(key, url);
-      void persistMediaBlob(bucket, path, blob);
+      secureMemory.set(key, url);
+      // Дожидаемся записи, чтобы аватар не потерялся при закрытии приложения.
+      await persistMediaBlob(bucket, key, blob, {
+        path,
+        nonce,
+        mime: blob.type || mime,
+      });
       return url;
     } catch {
-      return null;
+      return secureMemory.get(key) ?? null;
     }
   })();
 
@@ -245,68 +547,57 @@ async function encryptForDecrypt(buf: ArrayBuffer): Promise<string> {
   return bytesToBase64(buf);
 }
 
-/**
- * Signed-URL для LEGACY-объекта по его публичной ссылке.
- *
- * Возвращает:
- *   • сам URL, если он уже signed (`/object/sign/...` или содержит `token=`);
- *   • короткоживущий signed-URL, если `url` — публичная ссылка на приватный
- *     bucket (путь извлекается из URL);
- *   • `null`, если URL внешний / не из этого bucket'а → вызывающий использует
- *     `src` напрямую.
- */
-const signedCache = new Map<string, Promise<string | null>>();
-
-export async function loadSignedStorageUrl(
+async function resolveLegacyStorageUrl(
   bucket: string,
-  url?: string | null,
+  path: string,
 ): Promise<string | null> {
-  if (!url) return null;
-  if (url.includes("/storage/v1/object/sign/") || url.includes("token=")) return url;
-
-  const path = publicUrlToStoragePath(bucket, url);
-  if (!path) return null;
-
-  const key = cacheKey(bucket, path);
-  const resolved = signedResolvedCache.get(key);
-  if (resolved) return resolved;
+  const key = contentKey(bucket, path);
+  const resolved = legacyMemory.get(key);
+  if (resolved) {
+    logMedia(`hit-memory legacy ${key}`);
+    return resolved;
+  }
 
   const existing = signedCache.get(key);
   if (existing) return existing;
 
   const pending: Promise<string | null> = (async (): Promise<string | null> => {
     // Офлайн-кэш: legacy-аватар уже скачивали ранее.
-    const persisted = await readPersistedMedia(bucket, path);
+    const persisted = await readPersistedMedia(bucket, [key]);
     if (persisted) {
-      signedResolvedCache.set(key, persisted);
+      legacyMemory.set(key, persisted);
       return persisted;
     }
 
     try {
+      logMedia(`miss-network legacy ${key}`);
       const signedUrl = await requestSignedUrl(bucket, path);
       if (!signedUrl) return null;
 
-      // Аватарки сохраняем байтами, чтобы потом открывались без сети.
+      // Аватарки (включая legacy JPG >512KB) сохраняем байтами: всегда
+      // делаем object-URL и персистим, НЕ отдаём signed-URL основным путём.
       if (PERSIST_BUCKETS.has(bucket)) {
         try {
           const res = await fetch(signedUrl);
           if (res.ok) {
             const blob = await res.blob();
-            if (canPersist(bucket, blob.size)) {
-              const objectUrl = URL.createObjectURL(blob);
-              signedResolvedCache.set(key, objectUrl);
-              void persistMediaBlob(bucket, path, blob);
-              return objectUrl;
-            }
+            const objectUrl = URL.createObjectURL(blob);
+            legacyMemory.set(key, objectUrl);
+            await persistMediaBlob(bucket, key, blob, {
+              path,
+              nonce: null,
+              mime: blob.type || "application/octet-stream",
+            });
+            return objectUrl;
           }
         } catch {
-          /* не смогли скачать — отдадим signed-URL ниже */
+          /* не смогли скачать blob — отдадим signed-URL как fallback */
         }
       }
 
       return signedUrl;
     } catch {
-      return signedResolvedCache.get(key) ?? null;
+      return legacyMemory.get(key) ?? null;
     }
   })();
 
@@ -317,30 +608,82 @@ export async function loadSignedStorageUrl(
   return pending;
 }
 
-/** React-хук: signed-URL для legacy публичной ссылки или null. */
+/**
+ * Signed-URL для LEGACY-объекта по его публичной ссылке.
+ *
+ * Возвращает:
+ *   • сам URL, если он уже signed (`/object/sign/...` или содержит `token=`);
+ *   • object-URL/blob (для avatars — с персистом байтов) или короткоживущий
+ *     signed-URL, если `url` — публичная ссылка на приватный bucket;
+ *   • `null`, если URL внешний / не из этого bucket'а → вызывающий использует
+ *     `src` напрямую.
+ */
+export async function loadSignedStorageUrl(
+  bucket: string,
+  url?: string | null,
+): Promise<string | null> {
+  if (!url) return null;
+  if (isAlreadySignedUrl(url)) {
+    if (!expiredSignedUrls.has(url)) return url;
+    const signedPath = signedUrlToStoragePath(bucket, url);
+    if (!signedPath) return null;
+    expiredSignedUrls.delete(url);
+    return resolveLegacyStorageUrl(bucket, signedPath);
+  }
+
+  const path = publicUrlToStoragePath(bucket, url);
+  if (!path) return null;
+
+  return resolveLegacyStorageUrl(bucket, path);
+}
+
+type HookState = { key: string; tick: number; url: string | null };
+
+/** React-хук: signed-URL/object-URL для legacy публичной ссылки или null. */
 export function useSignedStorageUrl(
   bucket: string,
   url: string | null | undefined,
   enabled = true,
+  refreshTick = 0,
 ): string | null {
-  const [signed, setSigned] = useState<string | null>(null);
+  const path = url ? publicUrlToStoragePath(bucket, url) : null;
+  const alreadySigned = Boolean(url && isAlreadySignedUrl(url));
+  const key =
+    enabled && url
+      ? path
+        ? contentKey(bucket, path)
+        : alreadySigned
+          ? url
+          : null
+      : null;
+
+  const [state, setState] = useState<HookState>(() => ({
+    key: key ?? "",
+    tick: refreshTick,
+    url: key ? peekSignedStorageUrl(bucket, url) : null,
+  }));
+
+  const peeked = key ? peekSignedStorageUrl(bucket, url) : null;
+  const stateUrl =
+    state.key === key && state.tick === refreshTick ? state.url : null;
+  const result = peeked ?? stateUrl;
 
   useEffect(() => {
-    if (!enabled || !url) {
-      setSigned(null);
+    if (!enabled || !url || !key) return;
+    if (peeked) {
+      logMedia(`hit-memory legacy ${key}`);
       return;
     }
-    // Если URL уже походит на внешний — не нужно ничего резолвить.
     let cancelled = false;
     loadSignedStorageUrl(bucket, url).then((u) => {
-      if (!cancelled) setSigned(u);
+      if (!cancelled && u) setState({ key, tick: refreshTick, url: u });
     });
     return () => {
       cancelled = true;
     };
-  }, [bucket, url, enabled]);
+  }, [bucket, url, enabled, key, peeked, refreshTick]);
 
-  return signed;
+  return result;
 }
 
 /** React-хук: возвращает blob-URL или null. */
@@ -350,24 +693,40 @@ export function useSecureMediaUrl(
   nonce: string | null | undefined,
   mime = "application/octet-stream",
   enabled = true,
+  refreshTick = 0,
 ): string | null {
-  const [url, setUrl] = useState<string | null>(null);
+  const key =
+    enabled && path && nonce
+      ? secureContentKey(bucket, path, nonce)
+      : null;
+
+  const [state, setState] = useState<HookState>(() => ({
+    key: key ?? "",
+    tick: refreshTick,
+    url: key ? peekSecureMediaUrl(bucket, path, nonce) : null,
+  }));
+
+  const peeked = key ? peekSecureMediaUrl(bucket, path, nonce) : null;
+  const stateUrl =
+    state.key === key && state.tick === refreshTick ? state.url : null;
+  const url = peeked ?? stateUrl;
 
   useEffect(() => {
-    if (!enabled || !path || !nonce) {
-      setUrl(null);
+    if (!enabled || !path || !nonce || !key) return;
+    if (peeked) {
+      logMedia(`hit-memory secure ${key}`);
       return;
     }
     let cancelled = false;
     loadSecureMediaUrl(bucket, path, nonce, mime).then((u) => {
-      if (!cancelled) setUrl(u);
+      if (!cancelled && u) setState({ key, tick: refreshTick, url: u });
     });
     return () => {
       cancelled = true;
     };
     // mime/не-enable-флаги менять на лету не будем
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bucket, path, nonce, enabled]);
+  }, [bucket, path, nonce, enabled, key, peeked, refreshTick]);
 
   return url;
 }

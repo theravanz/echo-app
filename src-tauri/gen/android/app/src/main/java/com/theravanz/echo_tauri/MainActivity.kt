@@ -128,6 +128,9 @@ class MainActivity : TauriActivity() {
             put("caller_id", intent.getStringExtra("echo_caller_id") ?: "")
             put("caller_name", intent.getStringExtra("echo_caller_name") ?: "")
             put("caller_avatar", intent.getStringExtra("echo_caller_avatar") ?: "")
+            put("caller_avatar_path", intent.getStringExtra("echo_caller_avatar_path") ?: "")
+            put("caller_avatar_nonce", intent.getStringExtra("echo_caller_avatar_nonce") ?: "")
+            put("caller_avatar_mime", intent.getStringExtra("echo_caller_avatar_mime") ?: "")
         }
 
         if (webView == null) {

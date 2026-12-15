@@ -24,6 +24,7 @@ import { messageMemoryCache, clearDecryptedMessageCache } from "@/lib/message-me
 import { useConnection } from "@/hooks/echo/use-connection";
 import { useProfiles } from "@/hooks/echo/use-profiles";
 import { fetchProfileByUsername, primeProfileCache, rememberProfile } from "@/hooks/echo/profile-cache";
+import { primeMediaCache } from "@/hooks/echo/use-secure-media";
 import { saveDevice, generateHWID, getDevices, deleteDevice } from "@/lib/db";
 import { detectDevice } from "@/lib/device-info";
 import dynamic from "next/dynamic";
@@ -199,6 +200,9 @@ function EchoAppContent() {
         display_name: profile.display_name,
         avatar_url: profile.avatar_url,
         avatar_color: profile.avatar_color,
+        avatar_storage_path: profile.avatar_storage_path ?? null,
+        avatar_nonce: profile.avatar_nonce ?? null,
+        avatar_mime: profile.avatar_mime ?? null,
         bio: profile.bio,
         public_key: profile.public_key,
         lastMessage: null,
@@ -529,6 +533,9 @@ const setEditingMessageSafe = (msg: any) => {
             display_name: profile.display_name,
             avatar_url: profile.avatar_url || undefined,
             avatar_color: profile.avatar_color || undefined,
+            avatar_storage_path: profile.avatar_storage_path ?? null,
+            avatar_nonce: profile.avatar_nonce ?? null,
+            avatar_mime: profile.avatar_mime ?? null,
             last_seen: (profile as any).last_seen || null,
             bio: profile.bio || undefined,
             public_key: profile.public_key || undefined,
@@ -660,6 +667,9 @@ const setEditingMessageSafe = (msg: any) => {
         peerId: selectedChat.id,
         peerName: selectedChat.display_name || selectedChat.username || "Пользователь",
         peerAvatar: selectedChat.avatar_url || null,
+        peerAvatarPath: selectedChat.avatar_storage_path ?? null,
+        peerAvatarNonce: selectedChat.avatar_nonce ?? null,
+        peerAvatarMime: selectedChat.avatar_mime ?? null,
         peerAccent: selectedChat.avatar_color || null,
         withVideo,
       });
@@ -677,6 +687,9 @@ const setEditingMessageSafe = (msg: any) => {
               caller_id: user.id,
               caller_name: user.display_name || user.username || "",
               caller_avatar: user.avatar_url || "",
+              caller_avatar_path: user.avatar_storage_path || "",
+              caller_avatar_nonce: user.avatar_nonce || "",
+              caller_avatar_mime: user.avatar_mime || "",
             },
           })
           .then((res) => {
@@ -827,9 +840,10 @@ useEffect(() => {
 
   const init = async () => {
     try {
-      // Кэш профилей (SQLCipher) — прогреваем параллельно с сессией,
-      // чтобы панели/упоминания открывались мгновенно и офлайн.
+      // Кэш профилей и медиа (SQLCipher) — прогреваем параллельно с сессией,
+      // чтобы панели/упоминания/аватарки были готовы к первому рендеру.
       void primeProfileCache();
+      const mediaPrime = primeMediaCache();
 
       // 1. Мгновенно читаем localStorage до проверки сессии
       let isOffline = false;
@@ -863,6 +877,10 @@ useEffect(() => {
       if (isOffline) {
         const offlineUserId = getOfflineUserId();
         if (offlineUserId && isMounted) {
+          // Прогрев L0-кэша аватарок из SQLCipher до рендера списка чатов:
+          // офлайн-аватарки появляются сразу, без сети и мигания заглушкой.
+          await mediaPrime;
+          if (!isMounted) return;
           const offlineUser: UserProfile = {
             id: offlineUserId,
             user_metadata: {},
@@ -906,6 +924,11 @@ useEffect(() => {
       ensureSupabaseSessionFresh().catch(e => console.warn('[SupabaseAuth] init refresh rejected:', e));
 
       // ═══ CACHE-FIRST: сначала БД, потом сеть ═══
+      // 0) Дожидаемся прогрева L0-кэша аватарок из SQLCipher до первого
+      //    рендера списка/профиля — аватарки появляются синхронно без мигания.
+      await mediaPrime;
+      if (!isMounted) return;
+
       // 1) Юзер — из локальной сессии, мгновенно (без сетевого запроса профиля).
       const sessionUser = session.user as UserProfile;
       if (isMounted) {
@@ -1228,7 +1251,13 @@ useEffect(() => {
           onSearchFocus={setIsSearchFocused}
           onStartChat={(p) => handleStartChat(p, chats, (chat) => {
             setSelectedChat(chat);
-          }, (prof) => setChats(prev => [...prev, prof as any]))}
+          }, (prof) => setChats(prev => prev.some(c => c.id === prof.id) ? prev : [...prev, {
+            ...prof,
+            type: 'direct',
+            avatar_storage_path: prof.avatar_storage_path ?? null,
+            avatar_nonce: prof.avatar_nonce ?? null,
+            avatar_mime: prof.avatar_mime ?? null,
+          } as Chat]))}
           onSelectChat={(chat) => {
             if (chat.type === "channel" && chat.channel) {
               setSelectedChat(null);
@@ -1484,8 +1513,14 @@ useEffect(() => {
         selectedChatId={selectedChat?.id ?? null}
         selectedChatPeerName={selectedChat?.display_name || selectedChat?.username || null}
         selectedChatPeerAvatar={selectedChat?.avatar_url || null}
+        selectedChatPeerAvatarPath={selectedChat?.avatar_storage_path ?? null}
+        selectedChatPeerAvatarNonce={selectedChat?.avatar_nonce ?? null}
+        selectedChatPeerAvatarMime={selectedChat?.avatar_mime ?? null}
         currentUserName={user?.display_name || user?.username || null}
         currentUserAvatar={user?.avatar_url || null}
+        currentUserAvatarPath={user?.avatar_storage_path ?? null}
+        currentUserAvatarNonce={user?.avatar_nonce ?? null}
+        currentUserAvatarMime={user?.avatar_mime ?? null}
       />
     </div>
   );

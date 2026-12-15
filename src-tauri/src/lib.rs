@@ -237,6 +237,7 @@ pub fn run() {
             storage::save_auth_progress,
             storage::get_auth_progress,
             storage::delete_auth_progress,
+            storage::list_auth_progress_prefix,
             // Vault commands (AES-256-GCM encryption)
             vault::vault_encrypt,
             vault::vault_decrypt,

@@ -15,13 +15,17 @@ import {
   TbBell,
   TbDownload,
 } from 'react-icons/tb';
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import { SecureAvatar } from '@/components/echo/app/secure-avatar';
 
 interface ProfilePublic {
   id: string;
   display_name: string;
   username: string;
   avatar_url: string | null;
+  avatar_storage_path?: string | null;
+  avatar_nonce?: string | null;
+  avatar_mime?: string | null;
   avatar_color: string | null;
   bio: string | null;
   background: string | null;
@@ -83,6 +87,9 @@ function PublicProfilePageInner() {
             display_name: channel.name,
             username: channel.username,
             avatar_url: channel.avatar_url,
+            avatar_storage_path: channel.avatar_path ?? null,
+            avatar_nonce: null,
+            avatar_mime: channel.avatar_mime ?? null,
             avatar_color: null,
             bio: null,
             background: null,
@@ -106,6 +113,9 @@ function PublicProfilePageInner() {
             display_name: p.display_name || p.username,
             username: p.username,
             avatar_url: p.avatar_url,
+            avatar_storage_path: p.avatar_storage_path ?? null,
+            avatar_nonce: p.avatar_nonce ?? null,
+            avatar_mime: p.avatar_mime ?? null,
             avatar_color: p.avatar_color,
             bio: p.bio,
             background: p.background,
@@ -225,16 +235,24 @@ function PublicProfilePageInner() {
 
       <div className="relative -mt-16 flex flex-col items-center px-6 pb-12">
         <Avatar className="w-28 h-28 border-4 border-background shadow-2xl">
-          {profile.avatar_url ? (
-            <AvatarImage src={profile.avatar_url} alt={profile.display_name} />
-          ) : (
-            <AvatarFallback
-              className="text-3xl font-bold"
-              style={{ backgroundColor: profile.avatar_color || 'oklch(0.2 0.02 280)' }}
-            >
-              {safeChar(profile.display_name || profile.username)}
-            </AvatarFallback>
-          )}
+          <SecureAvatar
+            src={profile.avatar_url}
+            bucket={profile.is_channel ? 'channel-media' : 'avatars'}
+            path={profile.avatar_storage_path}
+            nonce={profile.avatar_nonce}
+            mime={profile.avatar_mime}
+            className="w-full h-full object-cover"
+            alt={profile.display_name}
+            loading="eager"
+            fallback={
+              <AvatarFallback
+                className="text-3xl font-bold"
+                style={{ backgroundColor: profile.avatar_color || 'oklch(0.2 0.02 280)' }}
+              >
+                {safeChar(profile.display_name || profile.username)}
+              </AvatarFallback>
+            }
+          />
           {profile.is_channel && (
             <div className="absolute -bottom-1 -right-1 w-6 h-6 bg-primary rounded-full flex items-center justify-center border-2 border-background">
               <TbBell className="w-3 h-3 text-primary-foreground" />

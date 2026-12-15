@@ -105,6 +105,8 @@ interface Channel {
   name: string;
   username: string;
   avatar_url: string | null;
+  avatar_path?: string | null;
+  avatar_mime?: string | null;
   subscribers_count: number;
 }
 
@@ -901,7 +903,17 @@ function ChannelPickerSheet({
                   {channels.map((ch) => (
                     <motion.button key={ch.id} whileTap={{ scale: 0.97 }} onClick={() => { onSelect(ch); onClose(); }} className="w-full flex items-center gap-3 p-2.5 rounded-2xl hover:bg-white/5 text-left">
                       <div className="w-11 h-11 rounded-xl overflow-hidden bg-muted flex items-center justify-center shrink-0">
-                        {ch.avatar_url ? <img src={ch.avatar_url} className="w-full h-full object-cover" alt="" /> : <Megaphone className="w-4 h-4 text-primary" />}
+                        <SecureAvatar
+                          src={ch.avatar_url}
+                          bucket="channel-media"
+                          path={ch.avatar_path}
+                          nonce={null}
+                          mime={ch.avatar_mime}
+                          className="w-full h-full object-cover"
+                          alt={ch.name}
+                          loading="eager"
+                          fallback={<Megaphone className="w-4 h-4 text-primary" />}
+                        />
                       </div>
                       <div className="flex-1 min-w-0">
                         <div className="font-semibold text-sm truncate">{ch.name}</div>

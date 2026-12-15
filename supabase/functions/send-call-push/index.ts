@@ -52,6 +52,9 @@ Deno.serve(async (req: Request) => {
       caller_id,
       caller_name,
       caller_avatar,
+      caller_avatar_path,
+      caller_avatar_nonce,
+      caller_avatar_mime,
     } = body ?? {};
 
     if (!receiver_id || !room_id || !caller_id) {
@@ -143,6 +146,9 @@ Deno.serve(async (req: Request) => {
           caller_id,
           caller_name: String(caller_name ?? ""),
           caller_avatar: String(caller_avatar ?? ""),
+          caller_avatar_path: String(caller_avatar_path ?? ""),
+          caller_avatar_nonce: String(caller_avatar_nonce ?? ""),
+          caller_avatar_mime: String(caller_avatar_mime ?? ""),
           // ts позволяет Rust отбросить устаревшие/дублированные пуши
           ts: String(Date.now()),
         },

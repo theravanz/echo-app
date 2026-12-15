@@ -22,6 +22,7 @@ import {
 } from "@/lib/channel-api";
 import { useChannelPosts } from "@/hooks/echo/use-channel-posts";
 import { ChatHeader } from "./chat-header";
+import { SecureAvatar } from "./secure-avatar";
 import { ChannelPostCard } from "./channel-post";
 import { ChannelComposer } from "./channel-composer";
 import type { Chat, ConnectionStatus, UserProfile } from "@/hooks/echo/types";
@@ -500,11 +501,17 @@ export function ChannelView({
                       className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-white/5 disabled:opacity-60"
                     >
                       <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary/15 text-xs font-bold text-primary">
-                        {chat.avatar_url ? (
-                          <img src={chat.avatar_url} alt="" className="h-full w-full object-cover" />
-                        ) : (
-                          safeChar(chat.display_name || chat.username || "?")
-                        )}
+                        <SecureAvatar
+                          src={chat.avatar_url}
+                          bucket="avatars"
+                          path={chat.avatar_storage_path}
+                          nonce={chat.avatar_nonce}
+                          mime={chat.avatar_mime}
+                          className="h-full w-full object-cover"
+                          alt={chat.display_name || chat.username || ""}
+                          loading="eager"
+                          fallback={safeChar(chat.display_name || chat.username || "?")}
+                        />
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-semibold">

@@ -34,6 +34,7 @@ import {
 import { cn } from "@/lib/utils";
 import { supabase } from "@/lib/supabase";
 import { useWebRtcCall, type CallStatus, type SdpPayload, SIGNAL_EVENT } from "@/hooks/echo/use-webrtc-call";
+import { SecureAvatar } from "./secure-avatar";
 
 /* ═══════════════════════════════════════════════════════════════════ */
 /*  Типы                                                               */
@@ -43,6 +44,9 @@ export interface CallPeerInfo {
   peerId: string;
   peerName: string;
   peerAvatar: string | null;
+  peerAvatarPath?: string | null;
+  peerAvatarNonce?: string | null;
+  peerAvatarMime?: string | null;
   peerAccent?: string | null;
 }
 
@@ -69,6 +73,9 @@ export interface BackgroundCallPayload {
   caller_id?: string;
   caller_name?: string;
   caller_avatar?: string | null;
+  caller_avatar_path?: string | null;
+  caller_avatar_nonce?: string | null;
+  caller_avatar_mime?: string | null;
   peer_id?: string;
   [key: string]: unknown;
 }
@@ -93,9 +100,15 @@ interface CallOverlayProps {
   selectedChatId?: string | null;
   selectedChatPeerName?: string | null;
   selectedChatPeerAvatar?: string | null;
+  selectedChatPeerAvatarPath?: string | null;
+  selectedChatPeerAvatarNonce?: string | null;
+  selectedChatPeerAvatarMime?: string | null;
   /** Данные текущего пользователя — для передачи caller metadata. */
   currentUserName?: string | null;
   currentUserAvatar?: string | null;
+  currentUserAvatarPath?: string | null;
+  currentUserAvatarNonce?: string | null;
+  currentUserAvatarMime?: string | null;
 }
 
 /* ═══════════════════════════════════════════════════════════════════ */
@@ -304,17 +317,21 @@ function PeerAvatar({
           : undefined
       }
     >
-      {peer.peerAvatar ? (
-        <img
-          src={peer.peerAvatar}
-          alt={peer.peerName}
-          className="w-full h-full object-cover"
-        />
-      ) : (
-        <div className="w-full h-full flex items-center justify-center text-6xl font-bold text-white/90">
-          {peer.peerName.charAt(0).toUpperCase()}
-        </div>
-      )}
+      <SecureAvatar
+        src={peer.peerAvatar}
+        bucket="avatars"
+        path={peer.peerAvatarPath}
+        nonce={peer.peerAvatarNonce}
+        mime={peer.peerAvatarMime}
+        className="w-full h-full object-cover"
+        alt={peer.peerName}
+        loading="eager"
+        fallback={
+          <div className="w-full h-full flex items-center justify-center text-6xl font-bold text-white/90">
+            {peer.peerName.charAt(0).toUpperCase()}
+          </div>
+        }
+      />
     </div>
   );
 }
@@ -327,8 +344,14 @@ export function CallOverlay({
   selectedChatId,
   selectedChatPeerName,
   selectedChatPeerAvatar,
+  selectedChatPeerAvatarPath,
+  selectedChatPeerAvatarNonce,
+  selectedChatPeerAvatarMime,
   currentUserName,
   currentUserAvatar,
+  currentUserAvatarPath,
+  currentUserAvatarNonce,
+  currentUserAvatarMime,
 }: CallOverlayProps) {
   /* ── Активный звонок (исходящий + входящий в одном состоянии) ── */
   const [call, setCall] = useState<ActiveCall | null>(null);
@@ -352,6 +375,9 @@ export function CallOverlay({
           callerId: currentUserId,
           callerName: currentUserName ?? undefined,
           callerAvatar: currentUserAvatar ?? null,
+          callerAvatarPath: currentUserAvatarPath ?? null,
+          callerAvatarNonce: currentUserAvatarNonce ?? null,
+          callerAvatarMime: currentUserAvatarMime ?? null,
           calleeId: call.peer.peerId,
         }
       : {}),
@@ -367,6 +393,9 @@ export function CallOverlay({
         peerId: outgoingCall.peerId,
         peerName: outgoingCall.peerName,
         peerAvatar: outgoingCall.peerAvatar,
+        peerAvatarPath: outgoingCall.peerAvatarPath ?? null,
+        peerAvatarNonce: outgoingCall.peerAvatarNonce ?? null,
+        peerAvatarMime: outgoingCall.peerAvatarMime ?? null,
         peerAccent: outgoingCall.peerAccent,
       },
       direction: "outgoing",
@@ -406,6 +435,9 @@ export function CallOverlay({
           peerId: callerId,
           peerName: String(payload.caller_name || "Входящий звонок"),
           peerAvatar: typeof payload.caller_avatar === "string" ? payload.caller_avatar : null,
+          peerAvatarPath: typeof payload.caller_avatar_path === "string" ? payload.caller_avatar_path : null,
+          peerAvatarNonce: typeof payload.caller_avatar_nonce === "string" ? payload.caller_avatar_nonce : null,
+          peerAvatarMime: typeof payload.caller_avatar_mime === "string" ? payload.caller_avatar_mime : null,
         },
         direction: "incoming",
         withVideo: payload.with_video !== false,
@@ -443,6 +475,9 @@ export function CallOverlay({
           peerId: callerId,
           peerName: String(detail.caller_name || "Входящий звонок"),
           peerAvatar: typeof detail.caller_avatar === "string" && detail.caller_avatar ? detail.caller_avatar : null,
+          peerAvatarPath: typeof detail.caller_avatar_path === "string" ? detail.caller_avatar_path : null,
+          peerAvatarNonce: typeof detail.caller_avatar_nonce === "string" ? detail.caller_avatar_nonce : null,
+          peerAvatarMime: typeof detail.caller_avatar_mime === "string" ? detail.caller_avatar_mime : null,
         },
         direction: "incoming",
         withVideo: false,
@@ -479,6 +514,12 @@ export function CallOverlay({
                 peerName: String(p.caller_name ?? "Входящий звонок"),
                 peerAvatar:
                   typeof p.caller_avatar === "string" ? p.caller_avatar : null,
+                peerAvatarPath:
+                  typeof p.caller_avatar_path === "string" ? p.caller_avatar_path : null,
+                peerAvatarNonce:
+                  typeof p.caller_avatar_nonce === "string" ? p.caller_avatar_nonce : null,
+                peerAvatarMime:
+                  typeof p.caller_avatar_mime === "string" ? p.caller_avatar_mime : null,
               },
               direction: "incoming",
               withVideo: false,

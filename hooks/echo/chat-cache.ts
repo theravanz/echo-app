@@ -29,10 +29,19 @@ import { invoke } from "@tauri-apps/api/core";
 const memoryCache = new Map<string, string | null>();
 const inFlightGet = new Map<string, Promise<string | null>>();
 let writeChain: Promise<unknown> = Promise.resolve();
+// Отдельная очередь для медиа-блобов (аватарки): большие base64-записи не
+// должны стоять за записями чатов и наоборот. Плюс увеличенный таймаут.
+let mediaWriteChain: Promise<unknown> = Promise.resolve();
 
 function enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
   const next = writeChain.then(fn, fn);
   writeChain = next.catch(() => undefined);
+  return next;
+}
+
+function enqueueMediaWrite<T>(fn: () => Promise<T>): Promise<T> {
+  const next = mediaWriteChain.then(fn, fn);
+  mediaWriteChain = next.catch(() => undefined);
   return next;
 }
 
@@ -46,15 +55,20 @@ function hasTauri(): boolean {
 // null и продолжаем (онлайн-фетч загрузит данные с сервера).
 // ═══════════════════════════════════════════════════════════════════
 const CACHE_IO_TIMEOUT_MS = 5000;
+const MEDIA_IO_TIMEOUT_MS = 30000;
 
-function withTimeout<T>(p: Promise<T>, label: string): Promise<T | null> {
+function withTimeout<T>(
+  p: Promise<T>,
+  label: string,
+  timeoutMs = CACHE_IO_TIMEOUT_MS,
+): Promise<T | null> {
   return Promise.race([
     p,
     new Promise<null>((resolve) =>
       setTimeout(() => {
-        console.warn(`[CHAT-CACHE] ${label} timed out after ${CACHE_IO_TIMEOUT_MS}ms, skipping`);
+        console.warn(`[CHAT-CACHE] ${label} timed out after ${timeoutMs}ms, skipping`);
         resolve(null);
-      }, CACHE_IO_TIMEOUT_MS),
+      }, timeoutMs),
     ),
   ]);
 }
@@ -67,6 +81,97 @@ export async function cacheGetBounded(key: string): Promise<string | null> {
 /** cacheSet с таймаутом — запись в фоне, не блокирует UI-поток вызова. */
 export async function cacheSetBounded(key: string, value: string): Promise<void> {
   await withTimeout(cacheSet(key, value), `cacheSet(${key})`);
+}
+
+/**
+ * Чтение медиа-записи. В non-Tauri окружении blob'ы НЕ читаются/пишутся в
+ * localStorage — только L1 память. В Tauri — SQLCipher с увеличенным таймаутом.
+ */
+export async function cacheGetMediaBounded(key: string): Promise<string | null> {
+  if (!hasTauri()) return memoryCache.get(key) ?? null;
+  return withTimeout(cacheGet(key), `cacheGetMedia(${key})`, MEDIA_IO_TIMEOUT_MS);
+}
+
+/**
+ * Надёжная запись медиа-блоба в SQLCipher: отдельная очередь (не блокирует
+ * чат-кэш), увеличенный таймаут и 1 ретрай. Возвращает true только при
+ * подтверждённой записи. В non-Tauri — только память (без localStorage).
+ */
+export async function cacheSetMedia(key: string, value: string): Promise<boolean> {
+  if (!hasTauri()) {
+    memoryCache.set(key, value);
+    return true;
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ok = await withTimeout(
+      enqueueMediaWrite(() => cacheSetUncached(key, value)),
+      `cacheSetMedia(${key})${attempt > 0 ? " retry" : ""}`,
+      MEDIA_IO_TIMEOUT_MS,
+    );
+    if (ok === true) {
+      memoryCache.set(key, value);
+      return true;
+    }
+  }
+  memoryCache.delete(key);
+  return false;
+}
+
+/** Удалить медиа-запись (eviction). Чистит и L1 memoryCache. */
+export async function cacheDeleteMedia(key: string): Promise<boolean> {
+  memoryCache.delete(key);
+  inFlightGet.delete(key);
+  if (hasTauri()) {
+    try {
+      const ok = await withTimeout(
+        enqueueMediaWrite(() => invoke("delete_auth_progress", { key }).then(() => true)),
+        `cacheDeleteMedia(${key})`,
+        15000,
+      );
+      return ok !== false;
+    } catch (e) {
+      console.warn("[CHAT-CACHE] delete media failed:", e);
+      return false;
+    }
+  }
+  try {
+    localStorage.removeItem(key);
+  } catch { /* ignore */ }
+  return true;
+}
+
+export interface CacheEntryInfo {
+  key: string;
+  updated_at: number;
+  size: number;
+}
+
+/**
+ * Список записей по префиксу (ключ + updated_at + размер) для LRU-eviction.
+ * В Tauri читает secure_store через отдельную Rust-команду; в non-Tauri —
+ * только L1 memoryCache.
+ */
+export async function listCacheEntriesWithPrefix(prefix: string): Promise<CacheEntryInfo[]> {
+  if (hasTauri()) {
+    try {
+      const result = await withTimeout(
+        invoke<CacheEntryInfo[]>("list_auth_progress_prefix", { prefix }),
+        `listCachePrefix(${prefix})`,
+        15000,
+      );
+      return Array.isArray(result) ? result : [];
+    } catch (e) {
+      console.warn("[CHAT-CACHE] list prefix failed:", e);
+      return [];
+    }
+  }
+  const entries: CacheEntryInfo[] = [];
+  for (const [key, value] of memoryCache.entries()) {
+    if (key.startsWith(prefix) && typeof value === "string") {
+      entries.push({ key, updated_at: 0, size: value.length });
+    }
+  }
+  return entries;
 }
 
 /** Удалить устаревшую legacy-копию ключа из localStorage (SQL уже свежее). */

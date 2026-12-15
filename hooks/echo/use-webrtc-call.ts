@@ -134,6 +134,9 @@ export interface SdpPayload {
   caller_id?: string;
   caller_name?: string;
   caller_avatar?: string | null;
+  caller_avatar_path?: string | null;
+  caller_avatar_nonce?: string | null;
+  caller_avatar_mime?: string | null;
   with_video?: boolean;
 }
 
@@ -156,6 +159,9 @@ export interface UseWebRtcCallOptions {
   callerId?: string;
   callerName?: string;
   callerAvatar?: string | null;
+  callerAvatarPath?: string | null;
+  callerAvatarNonce?: string | null;
+  callerAvatarMime?: string | null;
   /** Callee ID — для отправки offer на персональный канал callee (только caller). */
   calleeId?: string;
   /**
@@ -443,6 +449,9 @@ export function useWebRtcCall({
   callerId,
   callerName,
   callerAvatar,
+  callerAvatarPath,
+  callerAvatarNonce,
+  callerAvatarMime,
   calleeId,
 }: UseWebRtcCallOptions): UseWebRtcCallReturn {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -469,6 +478,9 @@ export function useWebRtcCall({
   const callerIdRef = useRef(callerId);
   const callerNameRef = useRef(callerName);
   const callerAvatarRef = useRef(callerAvatar);
+  const callerAvatarPathRef = useRef(callerAvatarPath);
+  const callerAvatarNonceRef = useRef(callerAvatarNonce);
+  const callerAvatarMimeRef = useRef(callerAvatarMime);
   const calleeIdRef = useRef(calleeId);
   const calleeChannelRef = useRef<RealtimeChannel | null>(null);
 
@@ -480,8 +492,19 @@ export function useWebRtcCall({
     callerIdRef.current = callerId;
     callerNameRef.current = callerName;
     callerAvatarRef.current = callerAvatar;
+    callerAvatarPathRef.current = callerAvatarPath;
+    callerAvatarNonceRef.current = callerAvatarNonce;
+    callerAvatarMimeRef.current = callerAvatarMime;
     calleeIdRef.current = calleeId;
-  }, [callerId, callerName, callerAvatar, calleeId]);
+  }, [
+    callerId,
+    callerName,
+    callerAvatar,
+    callerAvatarPath,
+    callerAvatarNonce,
+    callerAvatarMime,
+    calleeId,
+  ]);
 
   // ── setStatusSafe: обновляет state + ref синхронно ─────────────────
   const setStatusSafe = useCallback((s: CallStatus) => {
@@ -611,6 +634,9 @@ export function useWebRtcCall({
         caller_id: callerIdRef.current,
         caller_name: callerNameRef.current,
         caller_avatar: callerAvatarRef.current,
+        caller_avatar_path: callerAvatarPathRef.current,
+        caller_avatar_nonce: callerAvatarNonceRef.current,
+        caller_avatar_mime: callerAvatarMimeRef.current,
         with_video: enableVideoRef.current,
       });
       console.info("[WebRTC] ICE restart initiated");
@@ -639,6 +665,9 @@ export function useWebRtcCall({
         caller_id: callerIdRef.current,
         caller_name: callerNameRef.current,
         caller_avatar: callerAvatarRef.current,
+        caller_avatar_path: callerAvatarPathRef.current,
+        caller_avatar_nonce: callerAvatarNonceRef.current,
+        caller_avatar_mime: callerAvatarMimeRef.current,
         with_video: enableVideoRef.current,
       };
 

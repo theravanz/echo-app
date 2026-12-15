@@ -1314,3 +1314,52 @@ pub async fn delete_auth_progress(
         .map_err(|e| format!("[Auth] delete_progress: {e}"))?;
     Ok(())
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProgressEntry {
+    pub key: String,
+    pub updated_at: i64,
+    pub size: i64,
+}
+
+/// Список записей secure_store по префиксу ключа (для LRU-eviction медиа-кэша).
+#[tauri::command]
+pub async fn list_auth_progress_prefix(
+    manager: State<'_, StorageManager>,
+    prefix: String,
+) -> Result<Vec<AuthProgressEntry>, String> {
+    let conn = manager.conn.lock().map_err(|e| e.to_string())?;
+    let mut escaped = String::with_capacity(prefix.len() + 8);
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    let mut stmt = conn
+        .prepare(
+            "SELECT key, CAST(COALESCE(updated_at, 0) AS INTEGER), \
+                    CAST(COALESCE(length(value), 0) AS INTEGER) \
+             FROM secure_store \
+             WHERE key LIKE ?1 ESCAPE '\\' ORDER BY updated_at ASC, key ASC",
+        )
+        .map_err(|e| format!("[Auth] list_progress prepare: {e}"))?;
+    let rows = stmt
+        .query_map(params![escaped], |row| {
+            Ok(AuthProgressEntry {
+                key: row.get(0)?,
+                updated_at: row.get(1)?,
+                size: row.get(2)?,
+            })
+        })
+        .map_err(|e| format!("[Auth] list_progress query: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("[Auth] list_progress row: {e}"))?);
+    }
+    Ok(out)
+}

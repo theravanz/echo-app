@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Исправлено — Кэширование аватарок: без мигания, повторных сетевых запросов и публичных URL
+
+- **Синхронный L0-кэш и персист в SQLCipher** (`hooks/echo/use-secure-media.ts`, `hooks/echo/chat-cache.ts`):
+  - готовые object-URL хранятся в памяти раздельно для зашифрованных (`bucket/path#nonce`) и legacy (`bucket/path`) медиа; добавлены `peekSecureMediaUrl`, `peekSignedStorageUrl` и `primeMediaCache()`, который прогревает L0 из SQLCipher до первого рендера списка чатов/профиля;
+  - хуки `useSecureMediaUrl` / `useSignedStorageUrl` берут начальное значение синхронно из L0, не показывают URL от предыдущих props, не сбрасывают готовый URL и не кэшируют `null` при ошибке;
+  - аватарки персистятся в `secure_store` с nonce/mime в ключе и читают старые v1-записи как fallback; blob'ы >256 КБ пересжимаются через `compressAvatar` (WebP ≤512px), лимит записи поднят до 2 МБ, добавлены логи `[MEDIA-CACHE]` (`hit-memory`, `hit-persist`, `miss-network`, `persisted(size)`, `persist-skip`);
+  - запись медиа идёт через отдельную очередь с увеличенным таймаутом и одним ретраем, загрузчик дожидается записи; в non-Tauri blob'ы не пишутся в localStorage;
+  - LRU-eviction (200 записей / 40 МБ по `updated_at`) удаляет старые ключи `echo_media_blob_v1:*` через `delete_auth_progress`; в Rust добавлена команда `list_auth_progress_prefix`;
+  - legacy-аватар после получения blob всегда отдаётся как object-URL и персистится, а не используется как основной signed-URL.
+- **`SecureImage` / `SecureAvatar`** (`components/echo/app/secure-image.tsx`):
+  - публичные URL нашего приватного bucket больше не рендерятся в `<img>` напрямую — до готовности blob/signed показывается `fallback`; внешние URL рендерятся сразу;
+  - добавлен `onError` с инвалидацией кэша и однократным refresh для истёкшего signed-URL.
+- **Единый путь аватарок в UI** (`app/app/page.tsx`, `components/echo/app/CallOverlay.tsx`, `app/p/PublicProfilePage.tsx`, `components/echo/app/profile-edit-panel.tsx`, `components/echo/app/channel-view.tsx`):
+  - метаданные `avatar_storage_path` / `avatar_nonce` / `avatar_mime` прокинуты при открытии чата из упоминания/профиля, в `CallOverlay`, broadcast и FCM-caller metadata (включая нативный Android-путь и edge-функцию `send-call-push`);
+  - `PeerAvatar` в оверлее звонка, публичный профиль, пикер каналов и список пересылки переведены на `SecureAvatar`.
+
 ### Добавлено — Echo Feed & Ranking Engine: движок и миграция 0027 (Фаза 5, этап 7.0–7.3)
 
 - **Миграция `0027_feed_ranking_engine.sql`** (`supabase/migrations/0027_feed_ranking_engine.sql`):
