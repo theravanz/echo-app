@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Добавлено — Echo Feed & Ranking Engine: движок и миграция 0027 (Фаза 5, этап 7.0–7.3)
+
+- **Миграция `0027_feed_ranking_engine.sql`** (`supabase/migrations/0027_feed_ranking_engine.sql`):
+  - аддитивно созданы приватные таблицы `channel_post_ranking_stats`, `channel_ranking_stats`, `channel_subscription_events` и `channel_similarity`, а также view `channel_feed_signals`; доступ — только у `service_role` (RLS, отзыв прав у `anon`/`authenticated` и явные permissive-политики);
+  - в `channel_post_events` добавлены `dwell_ms` (CHECK 0..180000) и типы событий `dwell_time`/`hide` (CHECK пересоздан идемпотентно);
+  - добавлены индексы для ленты, событий и discovery-выборки каналов.
+- **Отдельный репозиторий `echo-feed-engine/`** (Rust workspace: `feed-engine` + `feed-service`, Docker Compose с PostgreSQL/Redis):
+  - приём сигналов `view`/`dwell_time`/`reaction`/`forward`/`share`/`click`/`hide` и `subscribe`/`unsubscribe`/`mute`/`unmute` в Redis (`cnt:rank:post:*`, `seen:u:*`, `aff:u:*`, `hide:u:*`, `trend:*`); `hide` идемпотентен, события собственного канала не влияют на affinity;
+  - идемпотентный фоновый агрегатор: флаш счётчиков в `channel_post_ranking_stats`, backfill из `channel_post_events`, пересборка `channel_ranking_stats`, trend-снапшотов и `cold:posts`;
+  - формулы скоринга, Redis-ключи и 4 параллельных источника кандидатов (`subscriptions`, `collaborative`, `trending`, `discovery`) со слиянием/дедупликацией, `fallback` и фильтрами до скоринга (часть этапа 7.4; воркеры `feed_similarity`/`feed_warmer`/`feed_cleanup` — следующие подэтапы);
+  - `feed-service`: `/healthz`, `/readyz`, `/metrics`, фоновый агрегатор; движок закрыт флагом `FEED_RANKING_ENABLED=false` по умолчанию, `messages` и E2E-пайплайн не затронуты.
+- **Документация** (`RoadmapFix.md`): спецификация перенесена в `echo-feed-engine/RECOMMENDATIONS_SPEC.md`, пункты 7.0–7.3 отмечены выполненными, 7.4 — частично (без воркеров), добавлена пометка о невыполненной проверке миграции на живом PostgreSQL (`BEGIN … ROLLBACK`/`EXPLAIN`).
+
 ### Добавлено — Публичные каналы: счётчики, события, лента и метрики (Фаза 5, этап 6)
 
 - **Счётчики и события в `echo-channel-service`** (`src/counters.rs`, `src/events.rs`, `src/routes/events.rs`, `src/routes/subscriptions.rs`):

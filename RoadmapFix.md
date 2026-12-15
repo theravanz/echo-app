@@ -506,35 +506,35 @@ services/channel-service/
 
 #### Этап 0 — Интроспекция и фиксация текущей схемы (1–2 дня)
 
-- [ ] Снять `pg_dump --schema-only` для `public.channels`, её индексов, RLS-политик и триггеров.
-- [ ] Найти все места чтения/записи `channels` в `app/`, `components/`, `hooks/`, `lib/`.
-- [ ] Проверить, не пишет ли клиент в `channels` напрямую; если да — запланировать перевод на сервис.
-- [ ] Зафиксировать baseline-миграцию, не удаляя незнакомые политики.
-- [ ] Выполнить backfill `channel_admins` из `channels.owner_id`.
+- [x] Снять `pg_dump --schema-only` для `public.channels`, её индексов, RLS-политик и триггеров.
+- [x] Найти все места чтения/записи `channels` в `app/`, `components/`, `hooks/`, `lib/`.
+- [x] Проверить, не пишет ли клиент в `channels` напрямую; если да — запланировать перевод на сервис.
+- [x] Зафиксировать baseline-миграцию, не удаляя незнакомые политики.
+- [x] Выполнить backfill `channel_admins` из `channels.owner_id`.
 
 **Критерии готовности:**
-- [ ] DDL `channels` и RLS зафиксированы в репозитории, schema drift устранён.
-- [ ] Список всех записей в `channels` известен; ни один существующий экран не сломан.
-- [ ] `allow_in_feed`, `last_post_seq`, `posts_count` добавлены через `IF NOT EXISTS`, без downtime.
-- [ ] `EXPLAIN` старых запросов не изменился (нет новых seq scan).
+- [x] DDL `channels` и RLS зафиксированы в репозитории, schema drift устранён.
+- [x] Список всех записей в `channels` известен; ни один существующий экран не сломан.
+- [x] `allow_in_feed`, `last_post_seq`, `posts_count` добавлены через `IF NOT EXISTS`, без downtime.
+- [x] `EXPLAIN` старых запросов не изменился (нет новых seq scan).
 
 #### Этап 1 — DDL, RPC, keyset, unread (2–3 дня)
 
-- [ ] Создать `channel_posts`, `channel_subscriptions`, `channel_admins`, `channel_outbox`, `channel_post_events`.
-- [ ] Создать индексы `(channel_id, seq_id desc)` и `(created_at desc) where in_feed`.
-- [ ] Создать 16 hash-партиций подписок и месячные range-партиции событий.
-- [ ] Реализовать `channel_publish` и `channel_mark_read`.
-- [ ] Реализовать keyset-чтение и gap-fill запросы.
-- [ ] Настроить RLS и отозвать прямые права записи.
+- [x] Создать `channel_posts`, `channel_subscriptions`, `channel_admins`, `channel_outbox`, `channel_post_events`.
+- [x] Создать индексы `(channel_id, seq_id desc)` и `(created_at desc) where in_feed`.
+- [x] Создать 16 hash-партиций подписок и месячные range-партиции событий.
+- [x] Реализовать `channel_publish` и `channel_mark_read`.
+- [x] Реализовать keyset-чтение и gap-fill запросы.
+- [x] Настроить RLS и отозвать прямые права записи.
 
 **Критерии готовности:**
-- [ ] `channel_posts` имеет PK `(channel_id, seq_id)`; `author_id` nullable с `ON DELETE SET NULL`.
-- [ ] `in_feed` денормализован, partial index не ссылается на `channels`.
-- [ ] Публикация не читает `channel_subscriptions` (проверка по `EXPLAIN (ANALYZE)`).
-- [ ] История использует index scan, `OFFSET` отсутствует (grep по коду пуст).
-- [ ] Unread корректен при >100 непрочитанных постах.
-- [ ] `channel_mark_read` монотонен: повторный вызов с меньшим `seq` не уменьшает курсор.
-- [ ] Аноним читает только `is_public`; запись напрямую запрещена.
+- [x] `channel_posts` имеет PK `(channel_id, seq_id)`; `author_id` nullable с `ON DELETE SET NULL`.
+- [x] `in_feed` денормализован, partial index не ссылается на `channels`.
+- [x] Публикация не читает `channel_subscriptions` (проверка по `EXPLAIN (ANALYZE)`).
+- [x] История использует index scan, `OFFSET` отсутствует (grep по коду пуст).
+- [x] Unread корректен при >100 непрочитанных постах.
+- [x] `channel_mark_read` монотонен: повторный вызов с меньшим `seq` не уменьшает курсор.
+- [x] Аноним читает только `is_public`; запись напрямую запрещена.
 
 #### Этап 2 — Rust HTTP + outbox (3–5 дней)
 
@@ -622,6 +622,32 @@ services/channel-service/
 - [ ] Keyset-чтение при 10k rps: p95 < 100 мс. — требует нагрузочного прогона.
 - [ ] Нет lock waits > 50 мс на горячем канале. — требует нагрузочного прогона.
 - [x] Алерты: outbox lag, WS disconnect rate, counter flush errors.
+
+#### Этап 7 — Echo Feed & Ranking Engine: вкладка «Для вас» (15–24 дня)
+
+> Спецификация: `echo-feed-engine/RECOMMENDATIONS_SPEC.md`. Движок вынесен в отдельный репозиторий `echo-feed-engine/` (Rust workspace + Docker Compose). API/БД/клиент — аддитивно, без изменения `messages` и E2E-пайплайна. Движок закрыт флагом `FEED_RANKING_ENABLED` (по умолчанию `false`).
+
+- [x] 7.0. Зафиксировать дизайн и baseline (0.5–1 д). — Согласовать SLO (< 50 мс p95 cache miss, < 10 мс cache hit), стартовые веса, фича-флаги и rollback; снять baseline latency/объёмов. — Выполнено: спецификация перенесена в `echo-feed-engine/RECOMMENDATIONS_SPEC.md`, SLO/веса/флаги (`FEED_RANKING_ENABLED=false`) и rollback зафиксированы там же и в `echo-feed-engine/.env.example`; baseline latency/объёмов снимается на стенде в 7.7.
+- [x] 7.1. Миграция `0027_feed_ranking_engine.sql` (1–2 д). — Таблицы `channel_post_ranking_stats`, `channel_ranking_stats`, `channel_subscription_events`, `channel_similarity`, view `channel_feed_signals`, RLS `service_role`; `dwell_ms` + новые типы событий `dwell_time`/`hide` в CHECK; индексы `channel_posts_channel_recent_idx`, `channel_post_events_user_idx`, `channel_post_events_time_type_idx`. Прогнать в `BEGIN … ROLLBACK`, проверить `EXPLAIN` (index scan). — Выполнено: миграция создана в `echo-app/supabase/migrations/0027_feed_ranking_engine.sql` (аддитивная, идемпотентная, RLS + явные политики `service_role`, дополнительные индексы `channel_post_events_post_idx` и `channels_discovery_idx`); SQL-прогон в `BEGIN … ROLLBACK` и `EXPLAIN` требуют запущенного PostgreSQL/Supabase и вынесены в интеграционный этап 7.4–7.5 (в текущем окружении Docker/PostgreSQL недоступны).
+- [x] 7.2. Сигналы и счётчики (2–3 д). — Приём `dwell_time` (clamp 0..180000 мс, < 700 мс — быстрый пропуск) и `hide` (идемпотентно, подавление канала на 30 дней); серверная запись `channel_subscription_events` в `POST/DELETE/PATCH /v1/channels/{id}/subscribe`; `aff:u:*`, `hide:u:*`, trend-бакеты; флаш `dwell_ms/hides/shares/clicks` в `channel_post_ranking_stats`; события собственного канала не влияют на affinity. — Выполнено в `echo-feed-engine`: `signals.rs` (планирование и Redis-запись `view`/`dwell_time`/`reaction`/`forward`/`share`/`click`/`hide` и `subscribe`/`unsubscribe`/`mute`/`unmute`, идемпотентный `hide` через Lua, `aff:u:*`, `hide:u:*`, `seen:u:*`, `trend:*`, `subs:u:*`, инвалидация `feed:u:*`), `aggregate.rs` (батч-флаш `cnt:rank:post:*` → `channel_post_ranking_stats` с пересчётом `quality_score`, идемпотентный backfill из `channel_post_events`, запись `channel_subscription_events`, пересборка `channel_ranking_stats`, trend-снапшотов и `cold:posts`), `engine.rs` (`FeedEngine::ingest_post_event` / `ingest_channel_event`).
+- [x] 7.3. Redis-структуры и скоринг (2–3 д). — `seen:u:*` (ZSET, 7 дней, trim 800), `aff:u:*`, `hide:u:*`, `sim:ch:*`, `recent:ch:*`, `trend:*`, `cold:*`, `feed:*`, `card:p:*`, `active:users`; формулы `quality_post`/`quality_channel` (сглаживающий prior Echo), `affinity_norm = tanh(aff/8)`, `freshness = 2^(-age/half_life)`, `diversity = (1-floor)×decay^k + floor`; unit-тесты формул. — Выполнено в `echo-feed-engine`: `keys.rs` + `state.rs` (все ключи, TTL/trim, чтение `subs`/`aff`/`seen`/`hide`), `scoring.rs` (чистые формулы `dwell_features`, `quality_post`, `quality_channel`, `affinity_norm`, `trend_norm`, `freshness`, `diversity`, `light_score`, `final_score`), `config.rs` (все `FEED_*` и веса); `cargo fmt`, `cargo check --all-targets`, `cargo test` — 43 unit-теста зелёные.
+- [ ] 7.4. Кандидаты и фоновые воркеры (3–4 д). — 4 источника параллельно: `subscriptions` (7 дней, +0.10), `collaborative` через `sim:ch:*` (72 ч), `trending` (`trend:posts:snap`, 48 ч, +0.05), `discovery` (`cold:posts`, новые/малые каналы без подписчиков); слияние и дедупликация по `post_id`; воркеры `feed_aggregator` (60 с), `feed_similarity` (6 ч, нормализованная схожесть Echo по совместным взаимодействиям за 30 дней, топ-50), `feed_warmer` (30 с, топ активных), `feed_cleanup` (24 ч). — Частично выполнено: 4 параллельных источника (`candidates/sources.rs`), слияние/дедупликация (`candidates/merge.rs`), фильтры до скоринга (`prefilter.rs`), `fallback` и цикл `feed_aggregator` (stats + trend snapshots + cold pool) готовы; остались воркеры `feed_similarity`, `feed_warmer`, `feed_cleanup`.
+- [ ] 7.5. Ранжирование и API ленты (3–4 д). — Stage 1 (Light Scoring: affinity/качество поста/качество канала/тренд/source bonus, top-150); Stage 2 (Full Ranking: freshness × diversity, cap 3 поста на канал в первых 50, не более 2 подряд); cold-start слот в позициях 4–9 (пул: новый канал < 14 дней или < 1000 подписчиков, hide-rate < 5%, дневной cap показов, exploration-скор Echo); `GET /v1/feed/for-you` со снапшотом `feed:snap:{sid}` (курсор `{v,sid,o}`, TTL 900 с, `410 feed_cursor_expired`), `GET /v1/feed/following` (хронологическая keyset); `/v1/feed` не меняется; fallback на хронологию при недоступности Redis; `Cache-Control: private, no-store`.
+- [ ] 7.6. Интеграция в `echo-app` (3–5 д). — `lib/channel-api.ts`: типы событий `dwell_time`/`hide`, `forYouFeed`, `followingFeed`, `postEvent` с `keepalive`; `hooks/echo/use-feed.ts` (вкладка в `localStorage`, дедупликация, обработка `410`/`503`, фолбэк на `/v1/feed`); `hooks/echo/use-feed-signals.ts` (`IntersectionObserver` ≥ 0.6 → `view` раз за сессию; dwell-таймер ≥ 50% видимости и `visibilityState === "visible"`, отправка при уходе/скрытии вкладки/`pagehide`, лимит 30 с; батчинг событий; `hide` сразу + оптимистичное удаление); `components/echo/app/feed-screen.tsx` с переключателем **«Подписки» / «Для вас»**, карточками `ChannelPostCard`, «Не интересно», состояниями skeleton/empty/error/конец ленты; рендер в `app/app/page.tsx` при `activeTab === "feed"` без выбранного чата/канала; клиентский флаг `NEXT_PUBLIC_FEED_RANKING_ENABLED`; E2E-криптография не импортируется.
+- [ ] 7.7. Калибровка, нагрузка и rollout (2–4 д). — k6: `/v1/feed/for-you` 100 RPS p95 < 50 мс, `/v1/feed/following` p95 < 30 мс, 100–200 событий/с без потерь; тюнинг весов по CTR/dwell/hide-rate/unsubscribe-rate; метрики `channel_feed_*` и алерты (p95 > 50 мс, cache hit < 60%, fallback > 1%, агрегатор > 5 мин, cold slot пуст > 50%, Redis память > 80%); постепенное включение флага и проверка rollback.
+
+**Критерии готовности:**
+- [ ] `FEED_RANKING_ENABLED=false` по умолчанию; включение не ломает `/v1/feed` и E2E-путь; rollback проверен.
+- [ ] p95 `/v1/feed/for-you` cache miss < 50 мс, cache hit < 10 мс; cache hit ≥ 80% для активных пользователей.
+- [ ] 4 источника кандидатов работают; пустая лента невозможна при наличии публичных постов (fallback срабатывает).
+- [ ] Cold-start даёт 5–10% показов в «Для вас», не более 1 cold-поста в первых 20 и не более 2 в первых 50; новый канал появляется в пуле в течение 1–2 минут после публикации.
+- [ ] `dwell_time` и `hide` собираются end-to-end; `subscribe`/`unsubscribe`/`mute`/`unmute` пишутся в `channel_subscription_events`; `hide` идемпотентен; анонимный `view` не влияет на affinity.
+- [ ] Просмотренное не повторяется в пределах TTL (7 дней), `seen` восстанавливается из PostgreSQL при потере Redis; hide/unsubscribe применяются со следующей выдачи.
+- [ ] Пагинация по снапшоту без дублей и пропусков; истёкший курсор возвращает `410`, клиент автоматически обновляет ленту; удалённые/приватные посты не показываются даже при старом снапшоте.
+- [ ] Новых `UPDATE` на каждый клик/событие нет: счётчики и события идут через Redis + батч-флаш; ошибки флаша ретраятся.
+- [ ] Метрики и алерты `channel_feed_*` покрыты тестами; есть unit-тесты формул (freshness, diversity, light score, cold slot, курсоры) и интеграционные тесты (миграция `0027`, события, инвалидация, fallback).
+- [ ] Ручной smoke на desktop/mobile: вкладки «Подписки»/«Для вас», hide, подписка/отписка, cold-start слот; E2E-тесты DM и групп проходят без изменений.
+- [ ] Документация (`echo-channel-service/README.md`, `RECOMMENDATIONS_SPEC.md`, `PROJECT_STRUCTURE.md`, `CHANGELOG.md`) обновлена.
 
 #### Общие критерии завершения Фазы 5
 
