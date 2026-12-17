@@ -1874,7 +1874,7 @@ export function ChatArea({
                   is_online: onlineUsers.has(profileViewUserId),
                   last_seen_label: formatRelativeTime(selectedChat.lastMessageTime || new Date().toISOString()),
                 }}
-                onClose={() => { setProfileViewUserId(null); }}
+                onClose={() => { setProfileViewUserId(null); setIsRightPanelOpen(false); }}
                 chatId={selectedChat.id}
                 onMuteToggle={() => {}}
                 isContact={isContact}
@@ -1894,7 +1894,7 @@ export function ChatArea({
               </div>
             )}
           </motion.aside>
-        ) : selectedChat && isRightPanelOpen && isGroupChat ? (
+        ) : selectedChat && isRightPanelOpen && !profileViewUserId && isGroupChat ? (
           <motion.aside
             key="group-profile-panel"
             initial={isMobile ? { x: "100%", opacity: 0 } : { x: 100, opacity: 0, filter: "blur(10px)" }}
