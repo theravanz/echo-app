@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2: key registration, key release and cleanup Edge Functions
+
+- **`register-media-key`** (`supabase/functions/register-media-key/index.ts`):
+  - authenticates the caller JWT, validates UUIDs, wrapped-DEK fields and `wrap_format`, and calls the `service_role` RPC `register_media_key` with the user's draft;
+  - maps a stale/unknown `wrap_key_id` to HTTP 409 `stale` so the client can restart the draft after key rotation;
+  - never exposes private wrap keys and rejects malformed or mismatched `wrapped_dek.wrap_key_id`.
+- **`release-media-key`** (`supabase/functions/release-media-key/index.ts`):
+  - verifies the caller and delegates active-version/scope/membership checks to `release_media_key`, so revoked or outdated keys are never returned;
+  - unwraps the DEK with the private X25519 wrap key from `MEDIA_WRAP_KEYS` and seals it to the client's one-time X25519 public key (XSalsa20-Poly1305), returning only the sealed key packet plus immutable object metadata;
+  - rejects requests for inactive versions, non-members, and unknown or rotated wrap keys.
+- **`media-cleanup`** (`supabase/functions/media-cleanup/index.ts`):
+  - authorizes via `Authorization: Bearer <SERVICE_ROLE_KEY>` or `x-cleanup-secret`, claims expired `revoking` keys and stale drafts with a 10-minute lease, removes Storage objects via the Storage API, and marks keys `revoked` after removal;
+  - a missing object counts as success, and failures stay claimable again after the lease expires.
+
 ### Added — Shield Media v2: database contract and rollout controls
 
 - **Versioned media schema and RPCs** (`supabase/migrations/0028_shield_media_v2.sql`):
