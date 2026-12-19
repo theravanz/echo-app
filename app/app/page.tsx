@@ -6,7 +6,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { supabase, ensureSupabaseSessionFresh, readLocalSupabaseSession } from "@/lib/supabase";
+import { supabase, ensureSupabaseSessionFresh, resolveLocalIdentity, restoreSupabaseSessionFromPersisted } from "@/lib/supabase";
+import { STARTUP_BG } from "@/lib/startup-bg";
 import { useTranslation } from "@/hooks/use-translation";
 import { useNotifications } from "@/hooks/echo/use-notifications";
 import { useNotificationSettings } from "@/hooks/echo/use-notification-settings";
@@ -239,6 +240,12 @@ function EchoAppContent() {
   const [activeTab, setActiveTab] = useState<AppTab>('chats');
   const [activeMode, setActiveMode] = useState<NetworkMode>('direct');
   const [user, setUser] = useState<UserProfile | null>(null);
+  // Локально-первый bootstrap: тёмная оболочка, пока резолвится личность;
+  // uncertain — ошибка/таймаут локального резолвера (не редиректим на /auth).
+  const [initState, setInitState] = useState<'booting' | 'ready' | 'uncertain'>('booting');
+  const [initError, setInitError] = useState<string | null>(null);
+  const [initAttempt, setInitAttempt] = useState(0);
+  const [needsReauth, setNeedsReauth] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   // New Group UI (первый шаг — меню создания, логики групп пока нет).
   const [isGroupCreateOpen, setIsGroupCreateOpen] = useState(false);
@@ -249,6 +256,10 @@ function EchoAppContent() {
   const [currentHwid, setCurrentHwid] = useState("");
   const userRef = useRef<UserProfile | null>(null);
   userRef.current = user;
+  // Восстановление Supabase-сессии из SQLCipher-снимка (SQLCipher-only)
+  // для reconnect-колбэка; флаг — защита от параллельных попыток.
+  const recoverSessionRef = useRef<(() => Promise<boolean>) | null>(null);
+  const sessionRecoveryInFlightRef = useRef(false);
   const originalChatRef = useRef<Chat | null>(null);
 
   // Применить авторитетное обновление своего профиля (локальный commit,
@@ -384,12 +395,30 @@ function EchoAppContent() {
   // чтобы reconnect-колбэк всегда дёргал актуальную версию.
   const flushQueueRef = useRef<() => Promise<void>>(async () => {});
 
-  // Возврат сети: досылаем offline-очередь и синхронизируем список с сервером
+  // Возврат сети: досылаем offline-очередь, при необходимости восстанавливаем
+  // Supabase-сессию из SQLCipher и синхронизируем список с сервером
   // (кэш при этом уже отрендерен — список не «ждёт» сеть).
   useEffect(() => {
     reconnectRef.current = () => {
       void flushQueueRef.current();
-      if (userRef.current?.id) fetchChats(userRef.current.id);
+      const uid = userRef.current?.id;
+      if (!uid) return;
+      const recover = recoverSessionRef.current;
+      if (!recover) {
+        if (userRef.current?.id === uid) void fetchChats(uid);
+        return;
+      }
+      void recover()
+        .then((hasSession) => {
+          if (userRef.current?.id !== uid) return;
+          void fetchChats(uid);
+          if (hasSession) {
+            ensureSupabaseSessionFresh().catch((e) =>
+              console.warn('[SupabaseAuth] reconnect refresh rejected:', e),
+            );
+          }
+        })
+        .catch((e) => console.warn('[App] session recovery on reconnect failed:', e));
     };
   }, [fetchChats]);
 
@@ -1031,195 +1060,254 @@ useEffect(() => {
 
     return () => { if (unlisten) unlisten(); };
   }, [openChatByUsername]);
-// ═══════════════════════════════════════════════════════════════════
-// Offline userId — БЕЗ getSession(). При офлайне supabase-js может
-// зависнуть в refreshSession (fetch без таймаута). userId достаём
-// синхронно из локального storage Supabase (`sb-*-auth-token`) с
-// приоритетом activeUserId; мёртвый фолбэк echo_accounts удалён.
-// ═══════════════════════════════════════════════════════════════════
-function getOfflineUserId(): string | null {
-  return readLocalSupabaseSession()?.userId ?? null;
-}
-
-
-
 useEffect(() => {
   let isMounted = true;
 
   const init = async () => {
     try {
-      // Кэш профилей и медиа (SQLCipher) — прогреваем параллельно с сессией,
-      // чтобы панели/упоминания/аватарки были готовы к первому рендеру.
-      void primeProfileCache();
-
-      // 1. Мгновенно читаем localStorage до проверки сессии
-      let isOffline = false;
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      // navigator.onLine — только подсказка для статуса и пропуска сетевых
+      // probe; доступ к кэшу и локальному рендеру от неё не зависит.
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setConnectionStatus('disconnected');
-        isOffline = true;
       }
 
-      // 2. Асинхронная инициализация (сессия, профиль, чаты)
-      // ОФФЛАЙН (cache-first): userId берём синхронно из локального storage
-      // Supabase (sb-*-auth-token / activeUserId) и сразу рендерим список из
-      // SQLCipher — сеть не трогаем вообще (статус disconnected + onLine=false),
-      // поэтому никаких ожиданий таймаутов.
-      if (isOffline) {
-        const offlineUserId = getOfflineUserId();
-        if (offlineUserId && isMounted) {
-          // Привязываем медиа-кэш к аккаунту и прогреваем L0-кэш аватарок из
-          // SQLCipher до рендера списка чатов: офлайн-аватарки появляются
-          // сразу, без сети и мигания заглушкой.
-          await bindMediaCacheAccount(offlineUserId);
-          if (!isMounted) return;
-          await primeProfileCache();
-          if (!isMounted) return;
-          const cachedOwn = getCachedProfile(offlineUserId);
-          const offlineUser: UserProfile =
-            cachedOwn ??
-            ({
-              id: offlineUserId,
-              user_metadata: {},
-            } as unknown as UserProfile);
-          setUser(offlineUser);
-          userRef.current = offlineUser;
-          await fetchChats(offlineUserId);
+      // 1. Единый локальный источник личности: без сети и БЕЗ
+      //    supabase.auth.getSession() (он сам делает refresh истёкшего токена).
+      const identity = await resolveLocalIdentity();
+      if (!isMounted) return;
+
+      if (identity.source === 'error') {
+        // Неопределённость (SQLCipher timeout/IPC error) — не «нет личности».
+        // Остаёмся в /app с тёмным экраном и повтором, не редиректим на /auth.
+        console.warn('[App] local identity unresolved:', identity.error);
+        setInitError(identity.error ?? null);
+        setInitState('uncertain');
+        return;
+      }
+
+      const userId = identity.userId;
+      if (!userId) {
+        // Единственный достоверный случай для /auth — резолвер вернул none.
+        if (identity.source === 'none') {
+          router.replace('/auth');
         } else {
-          console.warn('[App] offline init: no local session available');
+          console.warn('[App] local identity has no userId:', identity.source);
+          setInitError('local identity unavailable');
+          setInitState('uncertain');
         }
         return;
       }
 
-      // Таймаут 5с: если getSession() зависнет на autoRefreshToken,
-      // не оставляем пользователя на чёрном экране.
-      let session: any = null;
-      try {
-        const result = await Promise.race([
-          supabase.auth.getSession(),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('auth timeout')), 5000),
-          ),
-        ]);
-        session = result.data.session;
-      } catch (e) {
-        console.error('App init: auth check failed/timeout:', e);
-        if (isMounted) {
-          router.push('/auth');
+      // 2. Локальный рендер сразу: сессия Supabase (если есть) + кэш профиля.
+      //    Если кэш профиля ещё не прогрет — минимальный объект с id.
+      const sessionUser = identity.session?.session.user;
+      const baseUser: UserProfile = sessionUser
+        ? ({ ...(sessionUser as unknown as UserProfile), id: userId } as UserProfile)
+        : ({ id: userId, user_metadata: {} } as unknown as UserProfile);
+      const cachedOwn = getCachedProfile(userId);
+      const localUser = cachedOwn
+        ? mergeOwnUser(baseUser, cachedOwn as Record<string, any>)
+        : baseUser;
+      setUser(localUser);
+      userRef.current = localUser;
+      setInitError(null);
+      setInitState('ready');
+      setNeedsReauth(false);
+
+      // 3. Список чатов — сразу, cache-first. Не ждём прогрев медиа/профиля,
+      //    refresh токена и сетевые запросы.
+      const kickChats = () => {
+        if (!isMounted) return;
+        void fetchChats(userId).catch((err) =>
+          console.warn('[CHAT-CACHE] fetchChats rejected:', err),
+        );
+      };
+      kickChats();
+
+      // 4. Только после setUser/fetchChats — фоновый прогрев.
+      //    bindMediaCacheAccount идемпотентен по одному userId (повторный
+      //    вызов — no-op), поэтому не конфликтует с эффектом user?.id.
+      void bindMediaCacheAccount(userId).catch((e) =>
+        console.warn('[MEDIA-CACHE] init bind failed:', e),
+      );
+      void primeProfileCache()
+        .then(() => {
+          if (!isMounted || userRef.current?.id !== userId) return;
+          const cached = getCachedProfile(userId);
+          if (cached) applyOwnUserUpdate(cached as Record<string, any>);
+        })
+        .catch((e) => console.warn('[PROFILE-CACHE] init prime failed:', e));
+
+      let hasSession = Boolean(identity.session);
+
+      // SQLCipher-only / activeUserId без локальной Supabase-сессии:
+      // при наличии сети пробуем восстановить сессию из сохранённых токенов.
+      // Никогда не редиректим и не чистим локальные данные.
+      const recovery = async (): Promise<boolean> => {
+        if (hasSession) return true;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return false;
         }
-        return;
-      }
-
-      if (!session) {
-        router.push('/auth');
-        return;
-      }
-
-      // Свежесть access-токена: если истёк/истекает — ручной refresh
-      // (autoRefreshToken отключён в lib/db.ts, чтобы офлайн retry-цикл
-      // gotrue не удалял сессию). Fire-and-forget: init не блокируем.
-      ensureSupabaseSessionFresh().catch(e => console.warn('[SupabaseAuth] init refresh rejected:', e));
-
-      // ═══ CACHE-FIRST: сначала БД, потом сеть ═══
-      // 0) Привязываем кэш аватарок к аккаунту и дожидаемся прогрева
-      //    L0-кэша из SQLCipher до первого рендера списка/профиля.
-      await bindMediaCacheAccount(session.user.id);
-      if (!isMounted) return;
-
-      // 1) Юзер — из локальной сессии + кэша профиля (v2-аватар), мгновенно.
-      await primeProfileCache();
-      if (!isMounted) return;
-      const sessionBase = session.user as UserProfile;
-      const cachedOwn = getCachedProfile(session.user.id);
-      const sessionUser = cachedOwn
-        ? mergeOwnUser(sessionBase, cachedOwn as Record<string, any>)
-        : sessionBase;
-      if (isMounted) {
-        setUser(sessionUser);
-        userRef.current = sessionUser;
-      }
-
-      // 2) Список чатов — из SQLCipher-кэша сразу же. Внутри fetchChats
-      //    сначала рендерится кэш, затем идёт сеть за свежаком (и
-      //    обновляет unread/new при возврате). Раньше список ждал
-      //    сетевые профиль/geo/регистрацию устройства ниже.
-      void fetchChats(session.user.id)
-        .catch(err => console.warn('[CHAT-CACHE] fetchChats rejected:', err));
-
-      // 3) Далее сеть — уточняем профиль и, если пришло, обновляем юзера.
-      //    abort-таймаут: не даём сети повесить инициализацию.
-      let userData: UserProfile = sessionUser;
-      const profileAbort = new AbortController();
-      const profileTimeout = setTimeout(() => profileAbort.abort(), 8000);
-      try {
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', session.user.id)
-          .abortSignal(profileAbort.signal)
-          .maybeSingle();
-        // Свой профиль — в общий кэш (аватар/имя доступны офлайн).
-        if (profile?.id) rememberProfile(profile as UserProfile);
-        const normalizedProfile = profile?.id
-          ? (getCachedProfile(profile.id) ?? profile)
-          : null;
-        userData = normalizedProfile
-          ? mergeOwnUser(sessionUser, normalizedProfile as Record<string, any>)
-          : sessionUser;
-        if (isMounted) {
-          setUser(userData);
-          userRef.current = userData;
-        }
-        if (
-          userData.id &&
-          (avatarVersionOf(userData) !== avatarVersionOf(sessionUser) ||
-            !sameAvatarFields(sessionUser, userData))
-        ) {
-          const nextVer = avatarVersionOf(userData);
-          void invalidateAvatarMediaCache(
-            "profile",
-            userData.id,
-            nextVer > 0 ? nextVer : undefined,
-          );
-        }
-      } catch (e) {
-        console.warn('[App] profile fetch failed, using local session:', e);
-      } finally {
-        clearTimeout(profileTimeout);
-      }
-
-      if (!isMounted) return;
-
-      // Register this device + check quarantine (сеть/geo — уже после кэша)
-      try {
-        const hwid = await generateHWID();
-        localStorage.setItem('echo_device_hwid', hwid); // sync for old code
-        setCurrentHwid(hwid);
-
-        // Определяем устройство и геолокацию (ОС/браузер + IP-локация + таймзона + VPN)
-        let meta: any = null;
-        let geo: any = null;
+        if (sessionRecoveryInFlightRef.current) return false;
+        sessionRecoveryInFlightRef.current = true;
         try {
-          const detected = await detectDevice(true);
-          meta = detected.meta || null;
-          geo = detected.geo || null;
+          const restored = await restoreSupabaseSessionFromPersisted();
+          if (!isMounted) return false;
+          if (restored.status === 'restored' || restored.status === 'already-present') {
+            hasSession = true;
+            setNeedsReauth(false);
+            return true;
+          }
+          if (restored.status === 'needs-reauth') {
+            console.warn('[App] session restore needs re-login:', restored.error);
+            setNeedsReauth(true);
+            return false;
+          }
+          return false;
         } catch (e) {
-          console.warn('[App] detectDevice failed, using fallback:', e);
+          console.warn('[App] session restore failed:', e);
+          return false;
+        } finally {
+          sessionRecoveryInFlightRef.current = false;
+        }
+      };
+      recoverSessionRef.current = recovery;
+
+      // 5. Фоновая сетевая ревалидация: ошибки только логируем/показываем
+      //    статус связи, сессию и кэш не очищаем, на /auth не уводим.
+      const backgroundSync = async () => {
+        if (!hasSession) {
+          const ok = await recovery();
+          if (!isMounted || !ok) return;
+          // Сессия восстановлена — догоняем сетевую ревалидацию списка.
+          kickChats();
         }
 
-        const device_name = meta?.os_name || navigator.userAgent || 'Echo Desktop';
-        const platform = meta?.platform || navigator.platform || 'unknown';
-        const device_type = meta?.device_type || 'desktop';
-        const os_name = meta?.os_name || '';
-        const browser_name = meta?.browser_name || '';
-        const ip_address = geo?.ip || '';
-        const location = geo?.locationLabel || '';
-        const timezone = geo?.tz || '';
-        const is_vpn = !!geo?.isVpn;
+        // Ручной refresh (внутри probe; autoRefreshToken отключён).
+        ensureSupabaseSessionFresh().catch((e) =>
+          console.warn('[SupabaseAuth] init refresh rejected:', e),
+        );
 
-        // Register device in native SQLite
-        const deviceId = `device_${userData.id}_${Date.now()}`;
+        // Профиль из сети — уточняем локального user после рендера.
+        let userData: UserProfile = userRef.current ?? baseUser;
+        const profileAbort = new AbortController();
+        const profileTimeout = setTimeout(() => profileAbort.abort(), 8000);
         try {
-          await saveDevice({
+          const { data: profile } = await supabase
+            .from('profiles')
+            .select('*')
+            .eq('id', userId)
+            .abortSignal(profileAbort.signal)
+            .maybeSingle();
+          if (!isMounted) return;
+          if (profile?.id) rememberProfile(profile as UserProfile);
+          const normalizedProfile = profile?.id
+            ? (getCachedProfile(profile.id) ?? profile)
+            : null;
+          if (normalizedProfile) {
+            const current = userRef.current ?? userData;
+            const merged = mergeOwnUser(current, normalizedProfile as Record<string, any>);
+            userData = merged;
+            setUser(merged);
+            userRef.current = merged;
+            if (
+              avatarVersionOf(merged) !== avatarVersionOf(current) ||
+              !sameAvatarFields(current, merged)
+            ) {
+              const nextVer = avatarVersionOf(merged);
+              void invalidateAvatarMediaCache(
+                'profile',
+                merged.id,
+                nextVer > 0 ? nextVer : undefined,
+              );
+            }
+          } else {
+            userData = userRef.current ?? userData;
+          }
+        } catch (e) {
+          console.warn('[App] profile fetch failed, using local session:', e);
+          userData = userRef.current ?? userData;
+        } finally {
+          clearTimeout(profileTimeout);
+        }
+
+        if (!isMounted) return;
+
+        // Register this device + check quarantine (сеть/geo — уже после кэша)
+        try {
+          const hwid = await generateHWID();
+          localStorage.setItem('echo_device_hwid', hwid); // sync for old code
+          setCurrentHwid(hwid);
+
+          // Определяем устройство и геолокацию (ОС/браузер + IP-локация + таймзона + VPN)
+          let meta: any = null;
+          let geo: any = null;
+          try {
+            const detected = await detectDevice(true);
+            meta = detected.meta || null;
+            geo = detected.geo || null;
+          } catch (e) {
+            console.warn('[App] detectDevice failed, using fallback:', e);
+          }
+
+          const device_name = meta?.os_name || navigator.userAgent || 'Echo Desktop';
+          const platform = meta?.platform || navigator.platform || 'unknown';
+          const device_type = meta?.device_type || 'desktop';
+          const os_name = meta?.os_name || '';
+          const browser_name = meta?.browser_name || '';
+          const ip_address = geo?.ip || '';
+          const location = geo?.locationLabel || '';
+          const timezone = geo?.tz || '';
+          const is_vpn = !!geo?.isVpn;
+
+          // Register device in native SQLite
+          const deviceId = `device_${userData.id}_${Date.now()}`;
+          try {
+            await saveDevice({
+              id: deviceId,
+              user_id: userData.id,
+              hwid,
+              device_name,
+              platform,
+              device_type,
+              os_name,
+              browser_name,
+              ip_address,
+              location,
+              timezone,
+              is_vpn,
+              is_current: true,
+            });
+            console.log('[App] Device registered:', deviceId, { os_name, browser_name, location, is_vpn });
+          } catch (e) {
+            console.warn('[App] Device registration (native) failed:', e);
+          }
+
+          // Убираем фантомные/устаревшие ЛОКАЛЬНЫЕ записи этого устройства.
+          // getDevices() возвращает только строки, записанные на ЭТОЙ машине,
+          // поэтому удаляем все локальные записи с другим hwid (остатки от прежних
+          // версий generateHWID) — это не трогает другие устройства в облаке.
+          try {
+            const localDevices = await getDevices(userData.id);
+            for (const localD of localDevices) {
+              if (localD.hwid && localD.hwid !== hwid) {
+                try { await deleteDevice(localD.id); } catch (e) { console.warn('[App] Local cleanup skip:', e); }
+              }
+            }
+          } catch (e) {
+            console.warn('[App] Local device cleanup failed:', e);
+          }
+
+          // Also register/check in Supabase for cloud sync + quarantine
+          let supabaseDevice: any = null;
+          try {
+            const result = await supabase.from('devices').select('*').eq('user_id', userData.id).eq('hwid', hwid).maybeSingle();
+            supabaseDevice = result.data;
+          } catch (e) {
+            console.warn('[App] Supabase device check failed:', e);
+          }
+
+          const row = {
             id: deviceId,
             user_id: userData.id,
             hwid,
@@ -1233,136 +1321,97 @@ useEffect(() => {
             timezone,
             is_vpn,
             is_current: true,
-          });
-          console.log('[App] Device registered:', deviceId, { os_name, browser_name, location, is_vpn });
-        } catch (e) {
-          console.warn('[App] Device registration (native) failed:', e);
-        }
+            last_active: new Date().toISOString(),
+          };
 
-        // Убираем фантомные/устаревшие ЛОКАЛЬНЫЕ записи этого устройства.
-        // getDevices() возвращает только строки, записанные на ЭТОЙ машине,
-        // поэтому удаляем все локальные записи с другим hwid (остатки от прежних
-        // версий generateHWID) — это не трогает другие устройства в облаке.
-        try {
-          const localDevices = await getDevices(userData.id);
-          for (const localD of localDevices) {
-            if (localD.hwid && localD.hwid !== hwid) {
-              try { await deleteDevice(localD.id); } catch (e) { console.warn('[App] Local cleanup skip:', e); }
+          if (!supabaseDevice) {
+            // Register in Supabase — upsert на уникальный (user_id, hwid)
+            try {
+              const { data: upserted, error: upsertError } = await supabase
+                .from('devices')
+                .upsert(row, { onConflict: 'user_id,hwid', ignoreDuplicates: false })
+                .select()
+                .maybeSingle();
+              if (upsertError) {
+                console.warn('[App] Supabase device upsert error:', upsertError.message);
+                // Fallback: если схема ещё не обновилась (нет новых колонок) —
+                // синхронизируем только базовыми колонками, чтобы устройство
+                // хотя бы зарегистрировалось и карантин работал.
+                const baseRow = {
+                  id: deviceId,
+                  user_id: userData.id,
+                  hwid,
+                  platform,
+                  last_active: new Date().toISOString(),
+                };
+                try {
+                  const { data: fb } = await supabase
+                    .from('devices')
+                    .upsert(baseRow, { onConflict: 'user_id,hwid', ignoreDuplicates: false })
+                    .select()
+                    .maybeSingle();
+                  supabaseDevice = fb || supabaseDevice;
+                } catch (e2) {
+                  console.warn('[App] Supabase device fallback sync failed:', e2);
+                }
+              } else {
+                supabaseDevice = upserted;
+                console.log('[App] Device registered in Supabase:', deviceId);
+              }
+            } catch (e) {
+              console.warn('[App] Supabase device register error:', e);
             }
-          }
-        } catch (e) {
-          console.warn('[App] Local device cleanup failed:', e);
-        }
-
-        // Also register/check in Supabase for cloud sync + quarantine
-        let supabaseDevice: any = null;
-        try {
-          const result = await supabase.from('devices').select('*').eq('user_id', userData.id).eq('hwid', hwid).maybeSingle();
-          supabaseDevice = result.data;
-        } catch (e) {
-          console.warn('[App] Supabase device check failed:', e);
-        }
-
-        const row = {
-          id: deviceId,
-          user_id: userData.id,
-          hwid,
-          device_name,
-          platform,
-          device_type,
-          os_name,
-          browser_name,
-          ip_address,
-          location,
-          timezone,
-          is_vpn,
-          is_current: true,
-          last_active: new Date().toISOString(),
-        };
-
-        if (!supabaseDevice) {
-          // Register in Supabase — upsert на уникальный (user_id, hwid)
-          try {
-            const { data: upserted, error: upsertError } = await supabase
-              .from('devices')
-              .upsert(row, { onConflict: 'user_id,hwid', ignoreDuplicates: false })
-              .select()
-              .maybeSingle();
-            if (upsertError) {
-              console.warn('[App] Supabase device upsert error:', upsertError.message);
-              // Fallback: если схема ещё не обновилась (нет новых колонок) —
-              // синхронизируем только базовыми колонками, чтобы устройство
-              // хотя бы зарегистрировалось и карантин работал.
-              const baseRow = {
-                id: deviceId,
-                user_id: userData.id,
-                hwid,
+          } else {
+            // Уже есть — обновляем метаданные, чтобы не потерять гео/VPN после перерегистрации
+            try {
+              await supabase.from('devices').update({
+                device_name,
                 platform,
+                os_name,
+                browser_name,
+                ip_address,
+                location,
+                timezone,
+                is_vpn,
                 last_active: new Date().toISOString(),
-              };
-              try {
-                const { data: fb } = await supabase
-                  .from('devices')
-                  .upsert(baseRow, { onConflict: 'user_id,hwid', ignoreDuplicates: false })
-                  .select()
-                  .maybeSingle();
-                supabaseDevice = fb || supabaseDevice;
-              } catch (e2) {
-                console.warn('[App] Supabase device fallback sync failed:', e2);
-              }
-            } else {
-              supabaseDevice = upserted;
-              console.log('[App] Device registered in Supabase:', deviceId);
+              }).eq('id', supabaseDevice.id);
+            } catch (e) {
+              console.warn('[App] Supabase device update failed:', e);
             }
-          } catch (e) {
-            console.warn('[App] Supabase device register error:', e);
           }
-        } else {
-          // Уже есть — обновляем метаданные, чтобы не потерять гео/VPN после перерегистрации
-          try {
-            await supabase.from('devices').update({
-              device_name,
-              platform,
-              os_name,
-              browser_name,
-              ip_address,
-              location,
-              timezone,
-              is_vpn,
-              last_active: new Date().toISOString(),
-            }).eq('id', supabaseDevice.id);
-          } catch (e) {
-            console.warn('[App] Supabase device update failed:', e);
+
+          // Quarantine check (use supabaseDevice even for newly inserted)
+          const device = supabaseDevice;
+          if (device?.created_at && isMounted) {
+            const created = new Date(device.created_at).getTime();
+            const diff = (new Date().getTime() - created) / (1000 * 60 * 60);
+            if (diff < QUARANTINE_HOURS) {
+              setIsQuarantined(true);
+              const target = created + (QUARANTINE_HOURS * 60 * 60 * 1000);
+              const interval = setInterval(() => {
+                if (!isMounted) { clearInterval(interval); return; }
+                const rem = target - new Date().getTime();
+                if (rem <= 0) { setIsQuarantined(false); clearInterval(interval); }
+                else {
+                  const h = Math.floor(rem / (1000 * 60 * 60));
+                  const m = Math.floor((rem % (1000 * 60 * 60)) / (1000 * 60));
+                  setQuarantineTime(`${h}h ${m}m`);
+                }
+              }, 60000);
+            }
           }
-        }
+        } catch (err) { console.error('Device init error:', err); }
+      };
 
-        // Quarantine check (use supabaseDevice even for newly inserted)
-        const device = supabaseDevice;
-        if (device?.created_at && isMounted) {
-          const created = new Date(device.created_at).getTime();
-          const diff = (new Date().getTime() - created) / (1000 * 60 * 60);
-          if (diff < QUARANTINE_HOURS) {
-            setIsQuarantined(true);
-            const target = created + (QUARANTINE_HOURS * 60 * 60 * 1000);
-            const interval = setInterval(() => {
-              if (!isMounted) { clearInterval(interval); return; }
-              const rem = target - new Date().getTime();
-              if (rem <= 0) { setIsQuarantined(false); clearInterval(interval); }
-              else {
-                const h = Math.floor(rem / (1000 * 60 * 60));
-                const m = Math.floor((rem % (1000 * 60 * 60)) / (1000 * 60));
-                setQuarantineTime(`${h}h ${m}m`);
-              }
-            }, 60000);
-          }
-        }
-      } catch (err) { console.error('Device init error:', err); }
-
-      // fetchChats уже вызван выше (cache-first) — здесь сеть за свежаком
-      // дополнительно дёрнет realtime/reconnect.
-
+      void backgroundSync().catch((e) =>
+        console.warn('[App] background sync failed:', e),
+      );
     } catch (error) {
       console.error('App init error:', error);
+      if (isMounted) {
+        setInitError(error instanceof Error ? error.message : String(error));
+        setInitState('uncertain');
+      }
     }
   };
 
@@ -1370,8 +1419,9 @@ useEffect(() => {
 
   return () => {
     isMounted = false;
+    recoverSessionRef.current = null;
   };
-}, []);
+}, [initAttempt, router, applyOwnUserUpdate]);
 
 // === Open chat by ?chat=username parameter from initial load ===
 const initialChatHandled = useRef(false);
@@ -1424,6 +1474,40 @@ useEffect(() => {
   }
 }, [selectedChat]);
 
+  // Локально-первый bootstrap: пока личность не разрешена локально —
+  // только тёмная оболочка (без спиннера и без пустого UI). При
+  // неопределённости (SQLCipher timeout/IPC error) — повтор, не /auth.
+  if (initState !== 'ready') {
+    return (
+      <div
+        className="relative flex h-dvh w-full flex-col items-center justify-center overflow-hidden bg-background text-foreground antialiased"
+        style={{ backgroundColor: STARTUP_BG }}
+      >
+        {initState === 'uncertain' && (
+          <div className="flex max-w-sm flex-col items-center gap-4 px-6 text-center">
+            <p className="text-sm text-white/60">
+              Не удалось проверить локальные данные. Попробуйте ещё раз.
+            </p>
+            {initError && (
+              <p className="max-w-full truncate text-xs text-white/35">{initError}</p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setInitState('booting');
+                setInitError(null);
+                setInitAttempt((n) => n + 1);
+              }}
+              className="rounded-full border border-white/15 bg-white/5 px-5 py-2 text-sm text-white/90 transition-colors hover:bg-white/10"
+            >
+              Повторить
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       id="echo-app-root"
@@ -1446,6 +1530,23 @@ useEffect(() => {
         <div className="absolute top-[-10%] left-[-10%] w-[50vw] h-[50vw] bg-primary/10 rounded-full blur-[120px] animate-pulse" />
         <div className="absolute bottom-[-10%] right-[-10%] w-[40vw] h-[40vw] bg-blue-500/10 rounded-full blur-[100px] animate-pulse" style={{ animationDelay: '2s' }} />
       </div>
+
+      {/* SQLCipher-only: сессия не восстановлена из сохранённых токенов.
+          Локальный UI остаётся; для сетевых операций нужен явный повторный вход. */}
+      {needsReauth && (
+        <div className="pointer-events-none fixed inset-x-0 top-3 z-[150] flex justify-center px-4">
+          <div className="pointer-events-auto flex items-center gap-3 rounded-full border border-amber-400/25 bg-black/85 px-4 py-2 text-xs text-amber-100/90 shadow-lg backdrop-blur">
+            <span>Для сетевых операций требуется повторный вход.</span>
+            <button
+              type="button"
+              onClick={() => router.push('/auth')}
+              className="rounded-full bg-white/10 px-3 py-1 font-medium text-white transition-colors hover:bg-white/15"
+            >
+              Войти
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* --- 1. Folder Nav Rail --- */}
       {!isMobile && (
