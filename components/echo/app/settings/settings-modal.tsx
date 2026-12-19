@@ -7,7 +7,7 @@ import { supabase } from "@/lib/supabase";
 import { setGroupInvitePolicy, type GroupInvitePolicy } from "@/lib/groups";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { clearCryptoKeys } from "@/lib/db";
+import { clearCryptoKeys, clearPersistedIdentity } from "@/lib/db";
 import { clearAuthProgress } from "@/lib/auth-storage";
 import { registerNavLayer } from "@/lib/back-nav";
 
@@ -80,6 +80,13 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ user, onClose, isQuaranti
     }
     try {
       await clearCryptoKeys();
+    } catch {
+      // ignore
+    }
+    try {
+      // Убираем activeUserId и SQLCipher-сессии: иначе холодный старт
+      // восстановит личность из SQLCipher и снова откроет /app после logout.
+      await clearPersistedIdentity();
     } catch {
       // ignore
     }

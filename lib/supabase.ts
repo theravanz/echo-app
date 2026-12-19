@@ -8,3 +8,21 @@ export const supabase = _getSupabase()
 
 // Реэкспорт функций
 export { getSupabase, getPersistedSession, persistSession, terminateSession, generateHWID, getDevices, deleteDevice, getLocalAccount, saveLocalAccount, ensureAuth, ensureSupabaseSessionFresh } from './db'
+// Локальный источник личности для холодного старта (без auth.getSession()).
+export {
+  parseLocalSupabaseSession,
+  readLocalSupabaseSession,
+  resolveLocalIdentity,
+  getActiveUserIdSync,
+  setActiveUserId,
+  clearActiveUserId,
+  clearPersistedIdentity,
+  restoreSupabaseSessionFromPersisted,
+} from './db'
+export type {
+  StoredSupabaseSession,
+  LocalSupabaseSession,
+  LocalIdentitySource,
+  LocalIdentityResult,
+  RestoreSupabaseSessionResult,
+} from './db'

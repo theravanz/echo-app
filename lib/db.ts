@@ -174,6 +174,510 @@ export function getSupabase(): SupabaseClient {
 }
 
 // ═══════════════════════════════════════════════════════════════════
+// Local identity — единый локальный источник userId для холодного старта
+//
+// Никаких сетевых вызовов и НИКАКОГО supabase.auth.getSession(): в auth-js
+// 2.108 getSession() сам запускает refresh по сети для истёкшего токена.
+// Личность берём из activeUserId → localStorage Supabase → SQLCipher.
+// ═══════════════════════════════════════════════════════════════════
+
+const ACTIVE_USER_ID_LS_KEY = "echo_active_user_id";
+const ACTIVE_USER_ID_SECURE_KEY = "active_user_id";
+const LOCAL_IDENTITY_IPC_TIMEOUT_MS = 1500;
+const SESSION_RESTORE_TIMEOUT_MS = 10_000;
+
+export interface StoredSupabaseSession {
+  access_token: string;
+  refresh_token?: string;
+  expires_at: number;
+  user: { id: string; [key: string]: unknown };
+  [key: string]: unknown;
+}
+
+export interface LocalSupabaseSession {
+  userId: string;
+  session: StoredSupabaseSession;
+  expiresAt: number;
+}
+
+export type LocalIdentitySource =
+  | "active"
+  | "supabase-storage"
+  | "sqlcipher"
+  | "none"
+  | "error";
+
+export interface LocalIdentityResult {
+  userId: string | null;
+  source: LocalIdentitySource;
+  /** Локальная Supabase-сессия, если она есть и принадлежит userId. */
+  session: LocalSupabaseSession | null;
+  /**
+   * true, если личность найдена без Supabase-сессии в localStorage
+   * (SQLCipher-only или activeUserId без сессии): для сетевых операций
+   * нужен повторный вход либо восстановление сессии из SQLCipher.
+   */
+  needsReauth: boolean;
+  /** Причина неопределённости при source === "error". */
+  error?: string;
+}
+
+type LocalStorageLike = Pick<
+  Storage,
+  "length" | "key" | "getItem" | "setItem" | "removeItem"
+>;
+
+function getBrowserStorage(): LocalStorageLike | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    return localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function hasTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function normalizeUserId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function withTimeoutResult<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.then((value) => ({ ok: true as const, value })),
+    new Promise<{ ok: false; error: string }>((resolve) => {
+      timer = setTimeout(
+        () => resolve({ ok: false, error: `timeout after ${timeoutMs}ms` }),
+        timeoutMs,
+      );
+    }),
+  ]).catch((e) => ({
+    ok: false as const,
+    error: e instanceof Error ? e.message : String(e),
+  })).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+/**
+ * Единственное место, где парсится формат auth-storage Supabase
+ * (`sb-<ref>-auth-token`). Истёкший expires_at — НЕ причина отсутствия
+ * пользователя: для локального рендера он допустим.
+ */
+export function parseLocalSupabaseSession(
+  raw: string | null | undefined,
+): StoredSupabaseSession | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    const accessToken = rec.access_token;
+    const expiresAt = rec.expires_at;
+    const user = rec.user;
+    const userId =
+      user && typeof user === "object" && !Array.isArray(user)
+        ? (user as Record<string, unknown>).id
+        : null;
+
+    if (typeof accessToken !== "string" || accessToken.length === 0) return null;
+    if (typeof userId !== "string" || userId.trim().length === 0) return null;
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
+
+    return rec as unknown as StoredSupabaseSession;
+  } catch {
+    return null;
+  }
+}
+
+/** Чтение значения с поддержкой chunked-формата Supabase (`key.0`, `key.1`, ...). */
+function readStorageItemWithChunks(
+  storage: LocalStorageLike,
+  key: string,
+): string | null {
+  const direct = storage.getItem(key);
+  if (direct !== null) return direct;
+  let combined = "";
+  let hasChunks = false;
+  for (let i = 0; i < 64; i++) {
+    const chunk = storage.getItem(`${key}.${i}`);
+    if (chunk === null) break;
+    combined += chunk;
+    hasChunks = true;
+  }
+  return hasChunks ? combined : null;
+}
+
+interface LocalSessionEntry {
+  storageKey: string;
+  session: LocalSupabaseSession;
+}
+
+function collectLocalSupabaseSessions(
+  storage: LocalStorageLike | null,
+): LocalSessionEntry[] {
+  if (!storage) return [];
+  const keys = new Set<string>();
+  try {
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (!key || !key.startsWith("sb-")) continue;
+      if (key.endsWith("-auth-token")) {
+        keys.add(key);
+      } else if (/\.\d+$/.test(key)) {
+        const base = key.replace(/\.\d+$/, "");
+        if (base.endsWith("-auth-token")) keys.add(base);
+      }
+    }
+  } catch {
+    return [];
+  }
+
+  const entries: LocalSessionEntry[] = [];
+  for (const storageKey of keys) {
+    let raw: string | null = null;
+    try {
+      raw = readStorageItemWithChunks(storage, storageKey);
+    } catch {
+      raw = null;
+    }
+    const session = parseLocalSupabaseSession(raw);
+    if (!session) continue;
+    entries.push({
+      storageKey,
+      session: {
+        userId: session.user.id,
+        session,
+        expiresAt: session.expires_at,
+      },
+    });
+  }
+  return entries;
+}
+
+/** Синхронное чтение activeUserId (localStorage). */
+export function getActiveUserIdSync(): string | null {
+  const storage = getBrowserStorage();
+  if (!storage) return null;
+  try {
+    return normalizeUserId(storage.getItem(ACTIVE_USER_ID_LS_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Запомнить активный аккаунт: синхронно в localStorage (для старта) и
+ * зеркально в SQLCipher secure_store (переживает очистку localStorage).
+ */
+export async function setActiveUserId(userId: string): Promise<void> {
+  const id = normalizeUserId(userId);
+  if (!id) return;
+  const storage = getBrowserStorage();
+  try {
+    storage?.setItem(ACTIVE_USER_ID_LS_KEY, id);
+  } catch (e) {
+    console.warn("[Auth] activeUserId localStorage write failed:", e);
+  }
+  if (!hasTauriRuntime()) return;
+  try {
+    await invoke("save_auth_progress", { key: ACTIVE_USER_ID_SECURE_KEY, value: id });
+  } catch (e) {
+    console.warn("[Auth] activeUserId secure_store write failed:", e);
+  }
+}
+
+export async function clearActiveUserId(): Promise<void> {
+  const storage = getBrowserStorage();
+  try {
+    storage?.removeItem(ACTIVE_USER_ID_LS_KEY);
+  } catch {
+    /* ignore */
+  }
+  if (!hasTauriRuntime()) return;
+  try {
+    await invoke("delete_auth_progress", { key: ACTIVE_USER_ID_SECURE_KEY });
+  } catch (e) {
+    console.warn("[Auth] activeUserId secure_store delete failed:", e);
+  }
+}
+
+/**
+ * Явный logout: убираем activeUserId и SQLCipher-сессии, чтобы холодный
+ * старт не восстановил личность из SQLCipher и не увёл снова в /app.
+ */
+export async function clearPersistedIdentity(): Promise<void> {
+  await clearActiveUserId();
+  if (!hasTauriRuntime()) return;
+  try {
+    // Удаляем все сохранённые SQLCipher-сессии (команды умеют только
+    // перечислять по userId, поэтому идём от самой свежей к более старым).
+    for (let i = 0; i < 20; i++) {
+      const latest = await getPersistedSession();
+      if (!latest?.user_id) break;
+      const sessions = await getAllSessions(latest.user_id);
+      if (!sessions.length) {
+        try {
+          await deleteSession(latest.id);
+        } catch (e) {
+          console.warn("[Auth] deleteSession during logout failed:", e);
+        }
+        continue;
+      }
+      for (const session of sessions) {
+        try {
+          await deleteSession(session.id);
+        } catch (e) {
+          console.warn("[Auth] deleteSession during logout failed:", e);
+        }
+      }
+    }
+  } catch (e) {
+    console.warn("[Auth] clearPersistedIdentity failed:", e);
+  }
+}
+
+/**
+ * Синхронное чтение локальной Supabase-сессии из localStorage без
+ * auth.getSession()/refresh. Если несколько ключей sb-*, без явного
+ * preferredUserId сначала используется activeUserId, иначе — самая
+ * поздняя по expires_at (resolveLocalIdentity в этом случае сверяется
+ * с SQLCipher).
+ */
+export function readLocalSupabaseSession(
+  preferredUserId?: string | null,
+): LocalSupabaseSession | null {
+  const entries = collectLocalSupabaseSessions(getBrowserStorage());
+  if (entries.length === 0) return null;
+
+  const preferred =
+    normalizeUserId(preferredUserId) ?? getActiveUserIdSync();
+  if (preferred) {
+    return entries.find((e) => e.session.userId === preferred)?.session ?? null;
+  }
+  if (entries.length === 1) return entries[0].session;
+
+  console.warn(
+    "[Auth] multiple Supabase sessions without activeUserId; choosing latest expires_at",
+  );
+  return entries
+    .slice()
+    .sort((a, b) => b.session.expiresAt - a.session.expiresAt)[0].session;
+}
+
+/**
+ * Единый локальный резолвер личности для старта.
+ * Порядок: activeUserId → локальная Supabase-сессия → SQLCipher
+ * (active_user_id в secure_store, затем последняя сессия).
+ *
+ * Если локальные данные проверить не удалось (таймаут/ошибка IPC/SQLCipher),
+ * возвращает source === "error", а НЕ "none": вызывающий код не должен
+ * трактовать неопределённость как «точно не авторизован».
+ */
+export async function resolveLocalIdentity(options?: {
+  sqlcipherTimeoutMs?: number;
+}): Promise<LocalIdentityResult> {
+  const timeoutMs = Math.max(
+    50,
+    options?.sqlcipherTimeoutMs ?? LOCAL_IDENTITY_IPC_TIMEOUT_MS,
+  );
+  const entries = collectLocalSupabaseSessions(getBrowserStorage());
+  const activeId = getActiveUserIdSync();
+
+  // 1. Явный activeUserId (localStorage) — он главнее любых sb-* ключей.
+  if (activeId) {
+    const matching =
+      entries.find((e) => e.session.userId === activeId)?.session ?? null;
+    return {
+      userId: activeId,
+      source: "active",
+      session: matching,
+      needsReauth: !matching,
+    };
+  }
+
+  // 2. Единственная локальная Supabase-сессия (в т.ч. с истёкшим токеном).
+  if (entries.length === 1) {
+    const only = entries[0].session;
+    return {
+      userId: only.userId,
+      source: "supabase-storage",
+      session: only,
+      needsReauth: false,
+    };
+  }
+
+  // 3. Несколько sb-* ключей или их нет — проверяем SQLCipher.
+  if (!hasTauriRuntime()) {
+    if (entries.length > 1) {
+      const latest = entries
+        .map((e) => e.session)
+        .sort((a, b) => b.expiresAt - a.expiresAt)[0];
+      console.warn(
+        "[Auth] multiple Supabase sessions without activeUserId; choosing latest expires_at",
+      );
+      return {
+        userId: latest.userId,
+        source: "supabase-storage",
+        session: latest,
+        needsReauth: false,
+      };
+    }
+    return { userId: null, source: "none", session: null, needsReauth: false };
+  }
+
+  const lookup = await withTimeoutResult(
+    (async () => {
+      // Сначала activeUserId из secure_store (переживает очистку localStorage).
+      try {
+        const raw = await invoke<string | null>("get_auth_progress", {
+          key: ACTIVE_USER_ID_SECURE_KEY,
+        });
+        const secureActive = normalizeUserId(raw);
+        if (secureActive) {
+          return { userId: secureActive, fromPersistedSession: false };
+        }
+      } catch (e) {
+        console.warn(
+          "[Auth] activeUserId secure read failed, falling back to SQLCipher session:",
+          e,
+        );
+      }
+      const persisted = await getPersistedSession();
+      return {
+        userId: normalizeUserId(persisted?.user_id),
+        fromPersistedSession: true,
+      };
+    })(),
+    timeoutMs,
+  );
+
+  if (!lookup.ok) {
+    return {
+      userId: null,
+      source: "error",
+      session: null,
+      needsReauth: false,
+      error: lookup.error,
+    };
+  }
+
+  const resolvedId = lookup.value.userId;
+  if (resolvedId) {
+    const matching =
+      entries.find((e) => e.session.userId === resolvedId)?.session ?? null;
+    return {
+      userId: resolvedId,
+      source: lookup.value.fromPersistedSession ? "sqlcipher" : "active",
+      session: matching,
+      needsReauth: !matching,
+    };
+  }
+
+  // SQLCipher пуст, но в localStorage несколько сессий: детерминированно
+  // берём самую позднюю по expires_at, а не первый попавшийся ключ.
+  if (entries.length > 1) {
+    const latest = entries
+      .map((e) => e.session)
+      .sort((a, b) => b.expiresAt - a.expiresAt)[0];
+    return {
+      userId: latest.userId,
+      source: "supabase-storage",
+      session: latest,
+      needsReauth: false,
+    };
+  }
+
+  return { userId: null, source: "none", session: null, needsReauth: false };
+}
+
+export type RestoreSupabaseSessionResult =
+  | { status: "restored"; userId: string }
+  | { status: "already-present"; userId: string }
+  | { status: "offline" }
+  | { status: "no-persisted-session" }
+  | { status: "needs-reauth"; userId?: string; error?: string };
+
+/**
+ * Фоновая попытка восстановить Supabase-сессию из SQLCipher-снимка
+ * (SQLCipher-only случай). Вызывать после локального рендера, когда сеть
+ * есть; внутри — probe и auth.setSession(). При неудаче локальная личность
+ * не трогается: возвращается needs-reauth (для сети нужен повторный вход).
+ */
+export async function restoreSupabaseSessionFromPersisted(options?: {
+  timeoutMs?: number;
+}): Promise<RestoreSupabaseSessionResult> {
+  const existing = readLocalSupabaseSession();
+  if (existing) {
+    return { status: "already-present", userId: existing.userId };
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return { status: "offline" };
+  }
+
+  try {
+    const persisted = await getPersistedSession();
+    const persistedUserId = normalizeUserId(persisted?.user_id);
+    if (!persisted || !persistedUserId) {
+      return { status: "no-persisted-session" };
+    }
+    if (!persisted.access_token || !persisted.refresh_token) {
+      return {
+        status: "needs-reauth",
+        userId: persistedUserId,
+        error: "persisted session has no tokens",
+      };
+    }
+
+    const reachable = await probeSupabaseReachable();
+    if (!reachable) return { status: "offline" };
+
+    const client = getSupabase();
+    const timeoutMs = options?.timeoutMs ?? SESSION_RESTORE_TIMEOUT_MS;
+    const restored = await withTimeoutResult(
+      client.auth.setSession({
+        access_token: persisted.access_token,
+        refresh_token: persisted.refresh_token,
+      }),
+      timeoutMs,
+    );
+    if (!restored.ok) {
+      return {
+        status: "needs-reauth",
+        userId: persistedUserId,
+        error: restored.error,
+      };
+    }
+
+    const session = restored.value?.data?.session ?? null;
+    if (!session?.user?.id || session.user.id !== persistedUserId) {
+      const msg =
+        (restored.value as { error?: { message?: string } } | null)?.error
+          ?.message ?? "session not restored";
+      return { status: "needs-reauth", userId: persistedUserId, error: msg };
+    }
+
+    await persistSession(session).catch((e) =>
+      console.warn("[Auth] restore persistSession failed:", e),
+    );
+    return { status: "restored", userId: session.user.id };
+  } catch (e) {
+    return {
+      status: "needs-reauth",
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
 // DTO (Data Transfer Objects)
 // ═══════════════════════════════════════════════════════════════════
 
@@ -417,6 +921,16 @@ export async function persistSession(
     user?: { id: string };
   }
 ): Promise<void> {
+  // Явный activeUserId: сохраняем при каждом успешном логине/смене
+  // аккаунта, чтобы холодный старт однозначно выбирал нужный sb-* ключ.
+  const activeId =
+    'user' in session && session.user
+      ? normalizeUserId(session.user.id)
+      : normalizeUserId((session as SaveSessionParams).user_id);
+  if (activeId) {
+    await setActiveUserId(activeId);
+  }
+
   await waitForBackend();
   
   // Если это Supabase Session — мапим в наш формат

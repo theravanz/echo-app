@@ -6,7 +6,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { supabase, ensureSupabaseSessionFresh } from "@/lib/supabase";
+import { supabase, ensureSupabaseSessionFresh, readLocalSupabaseSession } from "@/lib/supabase";
 import { useTranslation } from "@/hooks/use-translation";
 import { useNotifications } from "@/hooks/echo/use-notifications";
 import { useNotificationSettings } from "@/hooks/echo/use-notification-settings";
@@ -239,7 +239,6 @@ function EchoAppContent() {
   const [activeTab, setActiveTab] = useState<AppTab>('chats');
   const [activeMode, setActiveMode] = useState<NetworkMode>('direct');
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [accounts, setAccounts] = useState<any[]>([]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   // New Group UI (первый шаг — меню создания, логики групп пока нет).
   const [isGroupCreateOpen, setIsGroupCreateOpen] = useState(false);
@@ -1034,25 +1033,12 @@ useEffect(() => {
   }, [openChatByUsername]);
 // ═══════════════════════════════════════════════════════════════════
 // Offline userId — БЕЗ getSession(). При офлайне supabase-js может
-// зависнуть в refreshSession (fetch без таймаута) — до кэша тогда не
-// дойдём. userId достаём синхронно из локального storage supabase-js
-// (ключ `sb-<ref>-auth-token`) и фолбэка echo_accounts.
+// зависнуть в refreshSession (fetch без таймаута). userId достаём
+// синхронно из локального storage Supabase (`sb-*-auth-token`) с
+// приоритетом activeUserId; мёртвый фолбэк echo_accounts удалён.
 // ═══════════════════════════════════════════════════════════════════
 function getOfflineUserId(): string | null {
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith('sb-') && k.endsWith('-auth-token')) {
-        const rec = JSON.parse(localStorage.getItem(k) || '{}');
-        if (rec?.user?.id) return rec.user.id as string;
-      }
-    }
-  } catch { /* ignore */ }
-  try {
-    const accounts = JSON.parse(localStorage.getItem('echo_accounts') || '[]');
-    if (Array.isArray(accounts) && accounts[0]?.id) return accounts[0].id as string;
-  } catch { /* ignore */ }
-  return null;
+  return readLocalSupabaseSession()?.userId ?? null;
 }
 
 
@@ -1073,15 +1059,9 @@ useEffect(() => {
         isOffline = true;
       }
 
-      // 2. Загружаем кэш аккаунтов из localStorage (синхронно)
-      try {
-        const saved = JSON.parse(localStorage.getItem('echo_accounts') || '[]');
-        if (isMounted) setAccounts(saved);
-      } catch (e) { if (isMounted) setAccounts([]); }
-
-      // 3. Асинхронная инициализация (сессия, профиль, чаты)
+      // 2. Асинхронная инициализация (сессия, профиль, чаты)
       // ОФФЛАЙН (cache-first): userId берём синхронно из локального storage
-      // (sb-*-auth-token / echo_accounts) и сразу рендерим список из
+      // Supabase (sb-*-auth-token / activeUserId) и сразу рендерим список из
       // SQLCipher — сеть не трогаем вообще (статус disconnected + onLine=false),
       // поэтому никаких ожиданий таймаутов.
       if (isOffline) {
@@ -1729,7 +1709,6 @@ useEffect(() => {
           >
             <SettingsModal
               user={user}
-              accounts={accounts}
               onClose={() => setIsSettingsOpen(false)}
               isQuarantined={isQuarantined}
               quarantineTime={quarantineTime}
