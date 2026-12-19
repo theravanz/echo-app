@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2: Rust cryptography and cache-prefix cleanup
+
+- **Shield Media v2 crypto commands** (`src-tauri/src/media.rs`, `src-tauri/src/lib.rs`):
+  - `media_encrypt_v2` generates a random 32-byte DEK per file version, writes a v2 header with canonical fields, encrypts AES-256-GCM using a 12-byte nonce and AAD built from the canonical header plus metadata path, and wraps the DEK for the service wrap key with X25519/XSalsa20-Poly1305 (`WrappedDekV2` with format version and `wrap_key_id`);
+  - `media_decrypt_v2` validates the header and DB metadata (scope, target, mediaId, keyId, version, path, nonce, MIME) before decrypting and rejects any mismatch; returns plaintext, MIME, and SHA-256 of the decrypted bytes;
+  - `media_key_request_create` / `media_key_request_cancel` manage one-time X25519 key pairs for key release; only the public key leaves Rust and the request is consumed by decrypt;
+  - wrap-key rotation is supported through `wrap_key_id` lookup and a public `seal_dek_for_client` helper for rewrap without re-encrypting file bytes.
+- **Account-bound media cache cleanup** (`src-tauri/src/storage.rs`, `src-tauri/src/lib.rs`):
+  - added `delete_auth_progress_prefix(prefix)` to delete SQLCipher secure-store entries by prefix (with LIKE escaping), used when the active account changes to drop the v3 media cache.
+- **Tests**: 12 Rust unit tests cover v2 roundtrip, wrong key/wrap key, header/path/version/AAD tampering, 12-byte nonce randomness, wrap format version, one-time client key sealing, rewrap, and legacy v1 behavior.
+
 ### Added — Shield Media v2: key registration, key release and cleanup Edge Functions
 
 - **`register-media-key`** (`supabase/functions/register-media-key/index.ts`):

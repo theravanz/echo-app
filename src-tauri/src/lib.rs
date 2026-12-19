@@ -209,6 +209,11 @@ pub fn run() {
             media::media_encrypt,
             media::media_decrypt,
             media::media_key_status,
+            // Shield Media v2: random per-file DEK, header+AAD, one-time X25519 release
+            media::media_encrypt_v2,
+            media::media_decrypt_v2,
+            media::media_key_request_create,
+            media::media_key_request_cancel,
             // QR Auth commands (E2EE key exchange: crypto + broadcast via Supabase Realtime)
             qr_auth::qr_send_e2ee_key,
             // Storage commands (rusqlite, AES-256-GCM через vault)
@@ -238,6 +243,7 @@ pub fn run() {
             storage::get_auth_progress,
             storage::delete_auth_progress,
             storage::list_auth_progress_prefix,
+            storage::delete_auth_progress_prefix,
             // Vault commands (AES-256-GCM encryption)
             vault::vault_encrypt,
             vault::vault_decrypt,

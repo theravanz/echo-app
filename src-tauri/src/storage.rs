@@ -1315,6 +1315,33 @@ pub async fn delete_auth_progress(
     Ok(())
 }
 
+/// Удалить все записи secure_store по префиксу (при смене аккаунта / очистке кэша медиа).
+#[tauri::command]
+pub async fn delete_auth_progress_prefix(
+    manager: State<'_, StorageManager>,
+    prefix: String,
+) -> Result<u64, String> {
+    let conn = manager.conn.lock().map_err(|e| e.to_string())?;
+    let mut escaped = String::with_capacity(prefix.len() + 8);
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('%');
+    let deleted = conn
+        .execute(
+            "DELETE FROM secure_store WHERE key LIKE ?1 ESCAPE '\\'",
+            params![escaped],
+        )
+        .map_err(|e| format!("[Auth] delete_progress_prefix: {e}"))?;
+    Ok(deleted as u64)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthProgressEntry {
     pub key: String,
