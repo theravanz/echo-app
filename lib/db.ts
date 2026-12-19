@@ -28,15 +28,61 @@ let supabaseClient: SupabaseClient | null = null;
 const SESSION_REFRESH_MARGIN_SEC = 120;
 const CONNECTIVITY_PROBE_TIMEOUT_MS = 5000;
 const FRESHNESS_CHECK_INTERVAL_MS = 60_000;
+const AUTH_TOKEN_FETCH_TIMEOUT_MS = 10_000;
+const AUTH_TOKEN_ENDPOINT_RE = /\/auth\/v1\/token(?:\?|$)/;
 
 let watchdogStarted = false;
 let refreshInFlight = false;
 
+/**
+ * fetch-обёртка для Supabase: короткий таймаут применяется ТОЛЬКО к
+ * auth-эндпоинту `/auth/v1/token` (refresh/token grant). Аборт на уровне
+ * fetch (а не внешний Promise.race) гарантирует, что зависший запрос
+ * действительно завершается и не сможет позже записать/удалить токены.
+ * Обычные загрузки (REST, storage, медиа) идут без изменений.
+ */
+export function createAuthTimeoutFetch(timeoutMs: number): typeof fetch {
+  return (input, init) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+
+    if (!AUTH_TOKEN_ENDPOINT_RE.test(url)) {
+      return globalThis.fetch(input, init);
+    }
+
+    const externalSignal = init?.signal ?? undefined;
+    if (externalSignal?.aborted) {
+      return Promise.reject(
+        externalSignal.reason ?? new DOMException("Aborted", "AbortError"),
+      );
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      controller.abort(new DOMException("Auth request timed out", "TimeoutError"));
+    }, timeoutMs);
+
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    return globalThis
+      .fetch(input, { ...(init ?? {}), signal: controller.signal })
+      .finally(() => {
+        clearTimeout(timeoutId);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+      });
+  };
+}
+
 /** Живая проверка достижимости Supabase (не navigator.onLine, а реальный probe). */
 async function probeSupabaseReachable(): Promise<boolean> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CONNECTIVITY_PROBE_TIMEOUT_MS);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), CONNECTIVITY_PROBE_TIMEOUT_MS);
     // Health-эндпоинт GoTrue: всегда 200 БЕЗ ключа и БЕЗ авторизации.
     // Раньше probe бил в GET /rest/v1/ С apikey — при битом/усечённом ключе
     // это давало 401 в консоли браузера И warning-записи в Supabase edge-логах
@@ -50,32 +96,53 @@ async function probeSupabaseReachable(): Promise<boolean> {
       cache: "no-store",
       headers: { Accept: "application/json" },
     });
-    clearTimeout(timeoutId);
     // Любой HTTP-ответ (даже 4xx/5xx) = сервер достижим; офлайн — это только
     // сетевое исключение/таймаут (abort).
     void res;
     return true;
   } catch {
     return false;
+  } finally {
+    // Не оставляем висящий таймаут (в т.ч. при мгновенной сетевой ошибке).
+    clearTimeout(timeoutId);
   }
 }
 
 /**
- * Обновить сессию, если access-токен истёк или истекает. Сеть сначала
- * проверяется probe'ом: офлайн gotrue не вызываем ВООБЩЕ — иначе он
- * снова уйдёт в retry-цикл. Никогда не бросает (только warn в консоль).
+ * Обновить сессию, если access-токен истёк или истекает.
+ *
+ * - Локальный снимок читается напрямую из storage (БЕЗ auth.getSession():
+ *   в auth-js 2.108 getSession() сам запускает сетевой refresh для истёкшего
+ *   токена и обходит проверку достижимости).
+ * - navigator.onLine === false → выход без сети; иначе probe, и только при
+ *   успехе вызывается refreshSession() (сам запрос ограничен по времени на
+ *   уровне fetch через createAuthTimeoutFetch).
+ * - Никогда не бросает и не удаляет локальную сессию при сетевых/auth-ошибках.
  */
 async function ensureSessionFresh(client: SupabaseClient, reason: string): Promise<void> {
   if (refreshInFlight) return;
   refreshInFlight = true;
   try {
-    const { data } = await client.auth.getSession();
-    const session = data.session;
-    if (!session) return;
+    const local = readLocalSupabaseSession();
+    if (!local) return;
 
-    const expiresAt = session.expires_at ?? 0;
     const timeNow = Math.floor(Date.now() / 1000);
-    if (timeNow < expiresAt - SESSION_REFRESH_MARGIN_SEC) return;
+    if (
+      !Number.isFinite(local.expiresAt) ||
+      timeNow < local.expiresAt - SESSION_REFRESH_MARGIN_SEC
+    ) {
+      return;
+    }
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      console.warn(`[SupabaseAuth] ${reason}: token stale, offline — skip refresh`);
+      return;
+    }
+
+    if (!local.session.refresh_token) {
+      console.warn(`[SupabaseAuth] ${reason}: token stale, no refresh_token in local session`);
+      return;
+    }
 
     const reachable = await probeSupabaseReachable();
     if (!reachable) {
@@ -83,8 +150,14 @@ async function ensureSessionFresh(client: SupabaseClient, reason: string): Promi
       return;
     }
 
-    const { error } = await client.auth.refreshSession();
+    // Снимок сырого auth-storage до refresh: auth-js при 400/401 на refresh
+    // сам вызывает _removeSession(). Политика Echo — не удалять локальную
+    // сессию по сетевой/refresh-ошибке, поэтому вернём исчезнувшие ключи.
+    const snapshot = captureLocalSupabaseAuthStorage();
+
+    const { data, error } = await client.auth.refreshSession();
     if (error) {
+      restoreMissingLocalSupabaseAuthStorage(snapshot);
       console.warn(`[SupabaseAuth] ${reason}: refresh failed:`, error.message);
       // 400/401 = refresh-токен невалиден (протух/отозван). Отдельный случай —
       // refresh_token_already_used: этот refresh-токен уже погашен ДРУГИМ
@@ -100,9 +173,23 @@ async function ensureSessionFresh(client: SupabaseClient, reason: string): Promi
       if (status === 400 || status === 401 || msg.includes('already_used') || msg.includes('already used') || msg.includes('invalid refresh token')) {
         console.warn(`[SupabaseAuth] ${reason}: refresh token unusable (reuse/expired), keep local session, no sign-out`);
       }
-    } else {
-      console.log(`[SupabaseAuth] ${reason}: session refreshed`);
+      return;
     }
+
+    const refreshed = data?.session;
+    if (!refreshed?.user?.id) {
+      restoreMissingLocalSupabaseAuthStorage(snapshot);
+      console.warn(`[SupabaseAuth] ${reason}: refresh returned no session, keep local session`);
+      return;
+    }
+
+    // Успешный refresh: обновляем SQLCipher-снимок и activeUserId.
+    try {
+      await persistSession(refreshed);
+    } catch (e) {
+      console.warn(`[SupabaseAuth] ${reason}: persist refreshed session failed:`, e);
+    }
+    console.log(`[SupabaseAuth] ${reason}: session refreshed`);
   } catch (e) {
     console.warn(`[SupabaseAuth] ${reason}: refresh error:`, e);
   } finally {
@@ -158,6 +245,11 @@ export function getSupabase(): SupabaseClient {
     // не шуметь ложным INVALID_ANON_KEY.
 
     supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
+      global: {
+        // Таймаут только для /auth/v1/token (refresh и т.п.), не для
+        // обычных REST/storage/медиа-загрузок.
+        fetch: createAuthTimeoutFetch(AUTH_TOKEN_FETCH_TIMEOUT_MS),
+      },
       auth: {
         persistSession: true,
         // Авто-рефреш отключён: именно его retry-цикл удалял сессию при
@@ -361,6 +453,43 @@ function collectLocalSupabaseSessions(
     });
   }
   return entries;
+}
+
+/**
+ * Снимок сырых значений Supabase auth-storage в localStorage. Нужен, чтобы
+ * восстановить локальную сессию, если auth-js удалит её при неуспешном
+ * refresh (400/401). Восстанавливаем только исчезнувшие ключи, не затирая
+ * более свежую сессию, записанную другим табом.
+ */
+function captureLocalSupabaseAuthStorage(): Array<[string, string]> {
+  const storage = getBrowserStorage();
+  if (!storage) return [];
+  const snapshot: Array<[string, string]> = [];
+  try {
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (!key || !key.startsWith("sb-") || !key.includes("-auth-token")) continue;
+      const value = storage.getItem(key);
+      if (value !== null) snapshot.push([key, value]);
+    }
+  } catch {
+    /* ignore */
+  }
+  return snapshot;
+}
+
+function restoreMissingLocalSupabaseAuthStorage(
+  snapshot: Array<[string, string]>,
+): void {
+  const storage = getBrowserStorage();
+  if (!storage) return;
+  for (const [key, value] of snapshot) {
+    try {
+      if (storage.getItem(key) === null) storage.setItem(key, value);
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /** Синхронное чтение activeUserId (localStorage). */
