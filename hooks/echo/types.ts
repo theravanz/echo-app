@@ -1,6 +1,7 @@
 "use client";
 
 import type { ForwardMeta } from "@/lib/forward-meta";
+import type { ShieldMediaV2Meta } from "@/lib/media";
 
 // === Domain Types ===
 
@@ -13,6 +14,11 @@ export interface UserProfile {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
   bio?: string;
   public_key?: string;
   email?: string;
@@ -92,6 +98,11 @@ export interface Chat {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
   bio?: string;
   public_key?: string;
   /** Кто может добавлять этого пользователя в группы (профиль). */
@@ -136,6 +147,11 @@ export interface GroupMember {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
 }
 
 /**
@@ -152,6 +168,11 @@ export interface GroupSenderProfile {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
 }
 
 /** Акцентный цвет ника по id (детерминирован, как в Telegram). */

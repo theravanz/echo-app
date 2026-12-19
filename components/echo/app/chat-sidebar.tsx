@@ -297,8 +297,8 @@ export function ChatSidebar({
                     searchResults.map(profile => (
                       <button key={profile.id} onClick={() => onStartChat(profile)} className="w-full flex items-center gap-3.5 p-3 rounded-xl hover:bg-primary/5 transition-all group">
                         <div className="w-10 h-10 rounded-full bg-primary/20 flex items-center justify-center text-primary font-bold text-sm overflow-hidden shrink-0">
-                          {profile.avatar_url || profile.avatar_storage_path ? (
-                            <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path || undefined} nonce={profile.avatar_nonce} mime={profile.avatar_mime} fallback={safeChar(profile.display_name || profile.username)} className="w-full h-full object-cover" />
+                          {profile.avatar_url || profile.avatar_storage_path || profile.avatar_media ? (
+                            <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path || undefined} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={profile.avatar_media} fallback={safeChar(profile.display_name || profile.username)} className="w-full h-full object-cover" />
                           ) : safeChar(profile.display_name || profile.username)}
                         </div>
                         <div className="text-left min-w-0">
@@ -369,8 +369,8 @@ export function ChatSidebar({
                   className="w-14 h-14 rounded-full flex items-center justify-center text-primary font-bold text-base overflow-hidden shadow-md"
                   style={{ backgroundColor: chat.avatar_color || "oklch(0.2 0.02 280)" }}
                 >
-                  {chat.avatar_url || chat.avatar_storage_path ? (
-                    <SecureAvatar src={chat.avatar_url} bucket="avatars" path={chat.avatar_storage_path || undefined} nonce={chat.avatar_nonce} mime={chat.avatar_mime} fallback={safeChar(chat.display_name || chat.username)} className="w-full h-full object-cover" />
+                  {chat.avatar_url || chat.avatar_storage_path || chat.avatar_media ? (
+                    <SecureAvatar src={chat.avatar_url} bucket="avatars" path={chat.avatar_storage_path || undefined} nonce={chat.avatar_nonce} mime={chat.avatar_mime} media={chat.avatar_media} fallback={safeChar(chat.display_name || chat.username)} className="w-full h-full object-cover" />
                   ) : (
                     safeChar(isGroup || isChannel ? chat.display_name : (chat.display_name || chat.username))
                   )}

@@ -507,6 +507,7 @@ export function ChannelView({
                           path={chat.avatar_storage_path}
                           nonce={chat.avatar_nonce}
                           mime={chat.avatar_mime}
+                          media={chat.avatar_media}
                           className="h-full w-full object-cover"
                           alt={chat.display_name || chat.username || ""}
                           loading="eager"

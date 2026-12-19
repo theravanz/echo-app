@@ -17,6 +17,8 @@ import {
 } from 'react-icons/tb';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { SecureAvatar } from '@/components/echo/app/secure-avatar';
+import { avatarMetaFromProfileRow } from '@/lib/avatar-service';
+import type { ShieldMediaV2Meta } from '@/lib/media';
 
 interface ProfilePublic {
   id: string;
@@ -26,6 +28,11 @@ interface ProfilePublic {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
   avatar_color: string | null;
   bio: string | null;
   background: string | null;
@@ -90,6 +97,11 @@ function PublicProfilePageInner() {
             avatar_storage_path: channel.avatar_path ?? null,
             avatar_nonce: null,
             avatar_mime: channel.avatar_mime ?? null,
+            avatar_version: null,
+            avatar_media_id: null,
+            avatar_key_id: null,
+            avatar_format: null,
+            avatar_media: null,
             avatar_color: null,
             bio: null,
             background: null,
@@ -116,6 +128,11 @@ function PublicProfilePageInner() {
             avatar_storage_path: p.avatar_storage_path ?? null,
             avatar_nonce: p.avatar_nonce ?? null,
             avatar_mime: p.avatar_mime ?? null,
+            avatar_version: p.avatar_version ?? null,
+            avatar_media_id: p.avatar_media_id ?? null,
+            avatar_key_id: p.avatar_key_id ?? null,
+            avatar_format: p.avatar_format ?? null,
+            avatar_media: avatarMetaFromProfileRow(p),
             avatar_color: p.avatar_color,
             bio: p.bio,
             background: p.background,
@@ -241,6 +258,7 @@ function PublicProfilePageInner() {
             path={profile.avatar_storage_path}
             nonce={profile.avatar_nonce}
             mime={profile.avatar_mime}
+            media={profile.avatar_media}
             className="w-full h-full object-cover"
             alt={profile.display_name}
             loading="eager"

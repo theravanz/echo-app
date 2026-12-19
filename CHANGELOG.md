@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2 avatar rendering and legacy v1 isolation
+
+- **`SecureImage` / `SecureAvatar`** (`components/echo/app/secure-image.tsx`, `secure-avatar.tsx`):
+  - `SecureAvatar` accepts v2 `media` metadata and renders it through `useAvatarMediaV2` only, without falling back to a legacy path or URL; exposes `data-media-status`/`title` for loading, denied, offline, and corrupted states;
+  - legacy v1 avatars (`path` + `nonce`) require explicit `allowLegacyV1` (own profile/migration); a foreign v1 avatar immediately shows the fallback and never tries to decrypt with the viewer's key;
+  - unencrypted legacy avatars from the private bucket continue to load through signed URLs; expired signed URLs invalidate the cache and retry once.
+- **Avatar metadata propagation** (`hooks/echo/types.ts`, `components/echo/app/chat-header.tsx`, `chat-sidebar.tsx`, `forward-chat-picker.tsx`, `channel-view.tsx`, `message-bubble.tsx`, `chat-area.tsx`, `profile-view-panel.tsx`, `app/p/PublicProfilePage.tsx`):
+  - `UserProfile`, `Chat`, `GroupMember`, and `GroupSenderProfile` carry `avatar_version`, `avatar_media_id`, `avatar_key_id`, `avatar_format`, and derived `avatar_media`;
+  - chat header/sidebar, forward picker, mention cards, profile panels, public profile, and channel views pass `media` to `SecureAvatar`;
+  - `ProfileViewPanel` receives `isOwn` so only the owner can decrypt their own legacy v1 avatar;
+  - `SecureAvatar` bucket defaults to `avatars`, removing repeated bucket plumbing.
+
 ### Added — Unified Shield Media v2 avatar upload service
 
 - **`lib/avatar-service.ts`**:

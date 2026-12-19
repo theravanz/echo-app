@@ -36,6 +36,7 @@ import {
 } from "@/lib/audio-tracks";
 import { SecureImage } from "./secure-image";
 import { SecureAvatar } from "./secure-avatar";
+import type { ShieldMediaV2Meta } from "@/lib/media";
 import { useAudioPlayer } from "./audio-player-provider";
 import {
   DropdownMenu,
@@ -79,6 +80,11 @@ export interface ViewedProfile {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
   bio: string | null;
   background: string | null;
   status_emoji: string | null;
@@ -175,9 +181,12 @@ export function ProfileViewPanel({
   contactBusy,
   onToggleContact,
   chatId,
+  isOwn = false,
 }: {
   profile: ViewedProfile;
   onClose: () => void;
+  /** Это собственный профиль (владельцу можно расшифровать свой legacy v1). */
+  isOwn?: boolean;
   /** Чат, из которого открыт профиль: нужен для возврата из мини-плеера. */
   chatId?: string | null;
   onMuteToggle?: () => void;
@@ -328,7 +337,7 @@ export function ProfileViewPanel({
                     }}
                     className="group relative w-[92px] h-[92px] rounded-full overflow-hidden bg-muted border-4 border-[#0a0a0d] flex items-center justify-center font-bold text-4xl text-primary"
                   >
-                    <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} className="w-full h-full object-cover" fallback={safeChar(profile.display_name || profile.username)} />
+                    <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={profile.avatar_media} allowLegacyV1={isOwn} className="w-full h-full object-cover" fallback={safeChar(profile.display_name || profile.username)} />
                     <div className="absolute inset-0 bg-background/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                       <TbShare2 className="w-5 h-5" />
                     </div>
@@ -367,7 +376,7 @@ export function ProfileViewPanel({
                 className="absolute inset-0 z-40 bg-background"
               >
                 <div className="absolute inset-0">
-                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} className="w-full h-full object-cover" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-6xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
+                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={profile.avatar_media} allowLegacyV1={isOwn} className="w-full h-full object-cover" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-6xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
                 </div>
                 {/* Блюр-градиент снизу */}
                 <div className="absolute inset-x-0 bottom-0 h-40 bg-gradient-to-t from-[#0a0a0d] via-[#0a0a0d]/60 to-transparent backdrop-blur-sm" />
@@ -419,7 +428,7 @@ export function ProfileViewPanel({
                   transition={{ type: "spring", damping: 25 }}
                   className="relative w-full h-full"
                 >
-                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} className="w-full h-full object-contain" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-8xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
+                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={profile.avatar_media} allowLegacyV1={isOwn} className="w-full h-full object-contain" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-8xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
                   <div className="absolute top-0 inset-x-0 p-4 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent">
                     <motion.button
                       whileTap={{ scale: 0.9 }}

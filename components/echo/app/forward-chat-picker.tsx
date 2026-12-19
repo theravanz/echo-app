@@ -95,13 +95,14 @@ export function ForwardChatPicker({
                       "bg-primary/15 text-primary",
                     )}
                   >
-                    {chat.avatar_url || chat.avatar_storage_path ? (
+                    {chat.avatar_url || chat.avatar_storage_path || chat.avatar_media ? (
                       <SecureAvatar
                         src={chat.avatar_url}
                         bucket="avatars"
                         path={chat.avatar_storage_path}
                         nonce={chat.avatar_nonce}
                         mime={chat.avatar_mime}
+                        media={chat.avatar_media}
                         fallback={safeChar(name)}
                         className="h-full w-full object-cover"
                       />

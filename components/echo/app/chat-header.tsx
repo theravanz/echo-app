@@ -102,13 +102,14 @@ export const ChatHeader = memo(function ChatHeader({
           color: selectedChat.avatar_color ? "white" : "#a1a1aa",
         }}
       >
-        {selectedChat.avatar_url || selectedChat.avatar_storage_path ? (
+        {selectedChat.avatar_url || selectedChat.avatar_storage_path || selectedChat.avatar_media ? (
           <SecureAvatar
             src={selectedChat.avatar_url}
             bucket="avatars"
             path={selectedChat.avatar_storage_path || undefined}
             nonce={selectedChat.avatar_nonce}
             mime={selectedChat.avatar_mime}
+            media={selectedChat.avatar_media}
             className="w-full h-full object-cover"
           />
         ) : (

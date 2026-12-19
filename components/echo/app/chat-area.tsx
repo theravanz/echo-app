@@ -1006,6 +1006,7 @@ export function ChatArea({
         prev.path === p.avatar_storage_path &&
         prev.nonce === p.avatar_nonce &&
         prev.mime === p.avatar_mime &&
+        JSON.stringify(prev.media ?? null) === JSON.stringify(p.avatar_media ?? null) &&
         prev.color === p.avatar_color &&
         prev.fallback === (p.display_name || p.username || "?").slice(0, 1).toUpperCase()
       ) {
@@ -1017,6 +1018,7 @@ export function ChatArea({
         path: p.avatar_storage_path,
         nonce: p.avatar_nonce,
         mime: p.avatar_mime,
+        media: p.avatar_media ?? null,
         color: p.avatar_color,
         fallback: (p.display_name || p.username || "?").slice(0, 1).toUpperCase(),
       };
@@ -1874,6 +1876,7 @@ export function ChatArea({
                   is_online: onlineUsers.has(profileViewUserId),
                   last_seen_label: formatRelativeTime(selectedChat.lastMessageTime || new Date().toISOString()),
                 }}
+                isOwn={profileViewUserId === user?.id}
                 onClose={() => { setProfileViewUserId(null); setIsRightPanelOpen(false); }}
                 chatId={selectedChat.id}
                 onMuteToggle={() => {}}
@@ -1941,6 +1944,7 @@ export function ChatArea({
                 is_online: onlineUsers.has(selectedChat.id),
                 last_seen_label: formatRelativeTime(selectedChat.lastMessageTime || new Date().toISOString()),
               }}
+              isOwn={selectedChat.id === user?.id}
               onClose={() => setIsRightPanelOpen(false)}
               chatId={selectedChat.id}
               onMuteToggle={() => {}}

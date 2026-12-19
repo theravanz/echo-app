@@ -1,9 +1,11 @@
 "use client";
 
 import { useState } from "react";
+import type { ShieldMediaV2Meta } from "@/lib/media";
 import {
   invalidateSignedStorageUrl,
   publicUrlToStoragePath,
+  useAvatarMediaV2,
   useSecureMediaUrl,
   useSignedStorageUrl,
 } from "@/hooks/echo/use-secure-media";
@@ -46,17 +48,25 @@ function isOurBucketStorageUrl(bucket: string, url: string): boolean {
   return false;
 }
 
+const STATUS_TITLE: Record<string, string> = {
+  loading: "Загрузка изображения…",
+  offline: "Нет сети — изображение загрузится после подключения",
+  denied: "Нет доступа к изображению",
+  corrupted: "Файл повреждён — попробуйте открыть позже",
+};
+
 /**
  * SecureImage — универсальный <img> для медиа из ПРИВАТНЫХ bucket'ов.
  *
  * Логика:
- *   - если есть `path + nonce` (новый зашифрованный формат) — резолвим blob:
- *     URL через приватный bucket (signed-URL + расшифровка в Rust);
- *   - если `src` — ПУБЛИЧНАЯ ссылка на наш (теперь приватный) bucket — достаём
- *     из неё путь и открываем через signed-URL/object-URL (legacy-медиа, без
- *     шифрования). Пока blob не готов — показываем fallback и НИКОГДА не
- *     рендерим публичный URL приватного bucket (он отдаёт 400);
- *   - если `src` — внешняя ссылка (giphy и т.п.) — показываем её как есть;
+ *   - если переданы v2-метаданные (`media`) — резолвим blob: URL через
+ *     Shield Media v2 (release-media-key → decrypt в Rust) и НИКОГДА не
+ *     откатываемся на старый путь/URL для той же версии;
+ *   - legacy v1 (`path + nonce`) расшифровываем только если `legacyV1`
+ *     разрешён (не-аватарные медиа или СВОЙ старый аватар владельца);
+ *   - если `src` — незашифрованная ссылка на наш приватный bucket —
+ *     достаём путь и открываем через короткоживущий signed-URL;
+ *   - внешние URL рендерим как есть;
  *   - иначе рендерим `fallback`.
  *
  * Это компонент (не хук напрямую), поэтому безопасен внутри `.map()`
@@ -68,6 +78,8 @@ export function SecureImage({
   path,
   nonce,
   mime,
+  media,
+  legacyV1 = true,
   fallback,
   className,
   alt,
@@ -79,6 +91,10 @@ export function SecureImage({
   path?: string | null;
   nonce?: string | null;
   mime?: string | null;
+  /** v2-метаданные аватара (приоритетнее legacy-полей). */
+  media?: ShieldMediaV2Meta | null;
+  /** Разрешить расшифровку legacy v1 (по умолчанию да; SecureAvatar — нет). */
+  legacyV1?: boolean;
   fallback?: React.ReactNode;
   className?: string;
   alt?: string;
@@ -86,11 +102,17 @@ export function SecureImage({
   decoding?: "async" | "sync" | "auto";
 }) {
   const isPublicBucket = PUBLIC_BUCKETS.has(bucket);
-  const hasSecure = Boolean(path && nonce);
+  const hasV2 = Boolean(media && !isPublicBucket);
+  const v2 = useAvatarMediaV2(media ?? null, hasV2);
+  const hasPathNonce = Boolean(path && nonce) && !hasV2 && !isPublicBucket;
+  const hasSecure = hasPathNonce && legacyV1;
+  // Чужой legacy v1-аватар (path+nonce) НЕ расшифровываем ключом зрителя и
+  // НЕ пытаемся грузить как обычный файл по src: сразу показываем fallback.
+  const hasBlockedLegacyV1 = hasPathNonce && !legacyV1;
   const [refreshTick, setRefreshTick] = useState(0);
   const [refreshedKey, setRefreshedKey] = useState<string | null>(null);
 
-  // Зашифрованное медиа (path + nonce) резолвим в blob:
+  // Зашифрованное legacy-медиа (path + nonce) резолвим в blob:
   const secure = useSecureMediaUrl(
     bucket,
     path,
@@ -103,7 +125,13 @@ export function SecureImage({
   const legacySigned = useSignedStorageUrl(
     bucket,
     src,
-    Boolean(src && !hasSecure && !isPublicBucket),
+    Boolean(
+      src &&
+        !hasV2 &&
+        !hasSecure &&
+        !hasBlockedLegacyV1 &&
+        !isPublicBucket,
+    ),
     refreshTick,
   );
 
@@ -115,12 +143,25 @@ export function SecureImage({
     (Boolean(publicUrlToStoragePath(bucket, src)) ||
       isOurBucketStorageUrl(bucket, src as string));
 
-  const effectiveSrc =
-    secure || legacySigned || (srcIsOurPrivateStorage ? null : src);
+  // v2-метаданные — единственный источник для версионированного аватара.
+  const v2Status = hasV2 ? v2.status : null;
+  const effectiveSrc = hasV2
+    ? v2.url
+    : hasBlockedLegacyV1
+      ? null
+      : secure || legacySigned || (srcIsOurPrivateStorage ? null : src);
 
   const handleImageError = () => {
     if (!effectiveSrc) return;
-    if (effectiveSrc.startsWith("blob:") || effectiveSrc.startsWith("data:")) return;
+    if (effectiveSrc.startsWith("blob:") || effectiveSrc.startsWith("data:")) {
+      if (!hasV2) return;
+      // blob: для v2 не должен ломаться; одна повторная попытка загрузки.
+      const key = `${bucket}|${media?.mediaId ?? ""}|${media?.keyId ?? ""}`;
+      if (refreshedKey === key) return;
+      setRefreshedKey(key);
+      v2.refresh();
+      return;
+    }
     // Refresh имеет смысл только для удалённого signed-URL.
     if (
       !effectiveSrc.includes("/storage/v1/object/") &&
@@ -147,6 +188,18 @@ export function SecureImage({
         decoding={decoding}
         onError={handleImageError}
       />
+    );
+  }
+
+  if (hasV2 && v2Status) {
+    return (
+      <span
+        style={{ display: "contents" }}
+        data-media-status={v2Status}
+        title={STATUS_TITLE[v2Status]}
+      >
+        {fallback}
+      </span>
     );
   }
   return <>{fallback}</>;

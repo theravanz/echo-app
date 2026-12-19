@@ -27,6 +27,7 @@ import { ForwardedHeader } from "./forwarded-header";
 import { messagePreview } from "@/lib/utils";
 import { fetchProfileByUsername, getCachedProfileByUsername } from "@/hooks/echo/profile-cache";
 import type { ForwardMeta } from "@/lib/forward-meta";
+import type { ShieldMediaV2Meta } from "@/lib/media";
 
 interface MessageBubbleProps {
   msg: any;
@@ -52,6 +53,7 @@ interface MessageBubbleProps {
     path?: string | null;
     nonce?: string | null;
     mime?: string | null;
+    media?: ShieldMediaV2Meta | null;
     color?: string | null;
     fallback?: string;
   } | null;
@@ -141,6 +143,7 @@ function MentionMiniCard({ username, onClick }: { username: string; onClick?: (u
     avatar_storage_path?: string | null;
     avatar_nonce?: string | null;
     avatar_mime?: string | null;
+    avatar_media?: ShieldMediaV2Meta | null;
     bio?: string | null;
   } | null>(() => getCachedProfileByUsername(username));
   const [loading, setLoading] = useState(() => !getCachedProfileByUsername(username));
@@ -168,8 +171,8 @@ function MentionMiniCard({ username, onClick }: { username: string; onClick?: (u
 
   return (
     <button onClick={() => onClick?.(username)} className="flex w-full max-w-[320px] items-start gap-3 rounded-2xl border border-white/10 bg-zinc-900/80 backdrop-blur-md p-3.5 text-left transition hover:border-primary/50 hover:bg-zinc-800">
-      {loading ? <div className="h-11 w-11 shrink-0 rounded-full bg-white/10 animate-pulse" /> : (profile?.avatar_url || profile?.avatar_storage_path) ? (
-        <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path || undefined} nonce={profile.avatar_nonce} mime={profile.avatar_mime} className="h-11 w-11 shrink-0 rounded-full object-cover border border-white/5" />
+      {loading ? <div className="h-11 w-11 shrink-0 rounded-full bg-white/10 animate-pulse" /> : (profile?.avatar_url || profile?.avatar_storage_path || profile?.avatar_media) ? (
+        <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path || undefined} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={profile.avatar_media} className="h-11 w-11 shrink-0 rounded-full object-cover border border-white/5" />
       ) : (
         <div className="h-11 w-11 shrink-0 rounded-full bg-primary/20 flex items-center justify-center text-primary font-bold text-sm border border-primary/20">{username[0].toUpperCase()}</div>
       )}
@@ -506,13 +509,14 @@ function GroupSenderAvatarButton({
       style={{ backgroundColor: avatar?.color || "#27272a", color: "#fff" }}
       title={name || undefined}
     >
-      {avatar && (avatar.src || avatar.path) ? (
+      {avatar && (avatar.src || avatar.path || avatar.media) ? (
         <SecureAvatar
           src={avatar.src}
           bucket="avatars"
           path={avatar.path || undefined}
           nonce={avatar.nonce}
           mime={avatar.mime}
+          media={avatar.media}
           fallback={avatar.fallback || name?.[0]?.toUpperCase()}
           className="w-full h-full object-cover"
         />
