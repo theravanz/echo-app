@@ -5,10 +5,10 @@ import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { AnimatePresence } from 'framer-motion';
 import { supabase } from '@/lib/supabase';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import WelcomeScreen from './components/WelcomeScreen';
+import { STARTUP_BG } from '@/lib/startup-bg';
 
 export default function Home() {
   const router = useRouter();
@@ -18,18 +18,6 @@ export default function Home() {
   useEffect(() => {
     const init = async () => {
       let shouldShowWelcome = true;
-
-      // 0. Показываем окно Taurи СРАЗУ — до любых async-вызовов,
-      //    чтобы пользователь не видел чёрный экран, если init зависнет
-      //    на supabase.getSession() или deep-link IPC.
-      requestAnimationFrame(async () => {
-        try {
-          const window = getCurrentWindow();
-          await window.show();
-        } catch {
-          // Не в Tauri-окружении (dev-режим в браузере)
-        }
-      });
 
       // 1. Проверка сессии. В supabase-js v2.108+ getSession() читает
       //    localStorage синхронно — быстро. Но если токен истёк и
@@ -68,16 +56,17 @@ export default function Home() {
         // Плагин недоступен, cold start без ссылки, или таймаут
       }
 
-      // 3. Маршрутизация: deep-link имеет приоритет
+      // 3. Маршрутизация: deep-link имеет приоритет.
+      //    replace — чтобы кнопка «Назад» не возвращала на стартовый `/`.
       if (deepLinkUsername && isMountedRef.current) {
         if (hasSession) {
-          router.push('/app?chat=' + deepLinkUsername);
+          router.replace('/app?chat=' + deepLinkUsername);
         } else {
-          router.push('/auth?returnTo=/app?chat=' + deepLinkUsername);
+          router.replace('/auth?returnTo=/app?chat=' + deepLinkUsername);
         }
         shouldShowWelcome = false;
       } else if (hasSession && isMountedRef.current) {
-        router.push('/app');
+        router.replace('/app');
         shouldShowWelcome = false;
       }
 
@@ -123,13 +112,14 @@ export default function Home() {
   }, [router]);
 
   return (
-    <main className="relative h-screen w-full overflow-hidden bg-[#0a0a0c] flex items-center justify-center">
-      {showWelcome ? (
+    <main
+      className="relative h-screen w-full overflow-hidden flex items-center justify-center"
+      style={{ backgroundColor: STARTUP_BG }}
+    >
+      {showWelcome && (
         <AnimatePresence>
-          <WelcomeScreen onComplete={() => router.push('/auth')} />
+          <WelcomeScreen onComplete={() => router.replace('/auth')} />
         </AnimatePresence>
-      ) : (
-        <div className="w-10 h-10 border-2 border-white/10 border-t-white/50 rounded-full animate-spin" />
       )}
     </main>
   );

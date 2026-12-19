@@ -35,6 +35,7 @@ import {
   TbShieldCheck as ShieldCheck
 } from 'react-icons/tb';
 import { cn } from '@/lib/utils';
+import { STARTUP_BG } from '@/lib/startup-bg';
 
 // ── E2EE key exchange helpers (Web Crypto / btoa — без внешних либ) ────
 /** Uint8Array → URL-safe base64 (без padding) — компактнее hex для QR. */
@@ -1276,13 +1277,10 @@ function AuthPageContent() {
 export default function AuthPage() {
   return (
     <Suspense fallback={
-      <div className="min-h-screen bg-background flex items-center justify-center noise-overlay">
-        <div className="relative w-24 h-24">
-           <div className="absolute inset-0 border-4 border-primary/10 rounded-full" />
-           <div className="absolute inset-0 border-4 border-primary border-t-transparent rounded-full animate-spin shadow-[0_0_15px_rgba(var(--primary),0.3)]" />
-           <Shield className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-8 text-primary/40" />
-        </div>
-      </div>
+      <div
+        className="min-h-screen"
+        style={{ backgroundColor: STARTUP_BG }}
+      />
     }>
       <AuthPageContent />
     </Suspense>

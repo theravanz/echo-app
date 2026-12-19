@@ -18,6 +18,8 @@
       "resizable": true,
       "fullscreen": false,
       "visible": true,
+      "backgroundColor": "#010105",
+      "theme": "Dark",
       "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --use-fake-ui-for-media-stream"
     }
   ],

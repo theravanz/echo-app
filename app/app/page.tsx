@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback, useMemo, Suspense } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { supabase, ensureSupabaseSessionFresh } from "@/lib/supabase";
@@ -213,9 +213,24 @@ function mergeOwnUser(
 
 // --- Main Application Content ---
 
+/**
+ * Читает ?chat= из window.location.search после mount.
+ * Заменяет useSearchParams(), из-за которого Next требовал <Suspense>
+ * вокруг всего приложения и показывал полноэкранный фоллбэк при переходе
+ * на /app. Начальное значение — null, чтобы разметка совпадала с SSR.
+ */
+function useInitialChatParam(): string | null {
+  const [chat, setChat] = useState<string | null>(null);
+  useEffect(() => {
+    const value = new URLSearchParams(window.location.search).get('chat');
+    if (value) setChat(value);
+  }, []);
+  return chat;
+}
+
 function EchoAppContent() {
   const router = useRouter();
-  const searchParams = useSearchParams();
+  const deepLinkChat = useInitialChatParam();
   const isMobile = useIsMobile();
   const mobileViewport = useMobileViewport(isMobile);
   const { language } = useTranslation();
@@ -1064,18 +1079,7 @@ useEffect(() => {
         if (isMounted) setAccounts(saved);
       } catch (e) { if (isMounted) setAccounts([]); }
 
-      // 3. Показываем окно Tauri после того, как первый кадр отрисован
-      //    и данные из localStorage уже вставлены в стейт
-      requestAnimationFrame(async () => {
-        try {
-          const window = getCurrentWindow();
-          await window.show();
-        } catch {
-          // Не в Tauri-окружении (браузерный dev-режим)
-        }
-      });
-
-      // 4. Асинхронная инициализация (сессия, профиль, чаты)
+      // 3. Асинхронная инициализация (сессия, профиль, чаты)
       // ОФФЛАЙН (cache-first): userId берём синхронно из локального storage
       // (sb-*-auth-token / echo_accounts) и сразу рендерим список из
       // SQLCipher — сеть не трогаем вообще (статус disconnected + onLine=false),
@@ -1390,7 +1394,6 @@ useEffect(() => {
 }, []);
 
 // === Open chat by ?chat=username parameter from initial load ===
-const deepLinkChat = searchParams.get('chat');
 const initialChatHandled = useRef(false);
 useEffect(() => {
   if (user && deepLinkChat && !initialChatHandled.current) {
@@ -1822,14 +1825,8 @@ useEffect(() => {
 
 export default function EchoApp() {
   return (
-    <Suspense fallback={
-      <div className="h-dvh bg-background flex items-center justify-center noise-overlay">
-        <div className="w-12 h-12 border-4 border-primary/20 border-t-primary rounded-full animate-spin" />
-      </div>
-    }>
-      <AudioPlayerProvider>
-        <EchoAppContent />
-      </AudioPlayerProvider>
-    </Suspense>
+    <AudioPlayerProvider>
+      <EchoAppContent />
+    </AudioPlayerProvider>
   );
 }

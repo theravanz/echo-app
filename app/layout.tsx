@@ -9,6 +9,7 @@ import { LogBridge } from "@/components/echo/app/log-bridge";
 import { UpdateManager } from "@/components/echo/app/update-manager";
 import { Toaster } from "@/components/ui/sonner";
 import { APP_DOMAIN } from "@/lib/app-url";
+import { STARTUP_BG } from "@/lib/startup-bg";
 
 export const viewport = {
   width: "device-width",
@@ -42,6 +43,15 @@ export default function RootLayout({
       className={`${GeistSans.variable} ${GeistMono.variable} h-full antialiased`}
       data-scroll-behavior="smooth"
     >
+      <head>
+        {/* Критический фон первого кадра: красит html/body до загрузки внешнего CSS,
+            чтобы WebView не показал системный серый/белый кадр. */}
+        <style
+          dangerouslySetInnerHTML={{
+            __html: `html, body { background: var(--background, ${STARTUP_BG}); color-scheme: dark; }`,
+          }}
+        />
+      </head>
       <body className="min-h-full flex flex-col">
         {/* OTA: ловим CSP/hydration-ошибки до того, как React вызовет эффекты.
             Обычный same-origin <script> (не next/script): next/script вставляет
