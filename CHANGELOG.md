@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2: database contract and rollout controls
+
+- **Versioned media schema and RPCs** (`supabase/migrations/0028_shield_media_v2.sql`):
+  - `profiles` and `groups` gain `avatar_version`, `avatar_media_id`, `avatar_key_id`, and `avatar_format`; v1 avatar columns are kept;
+  - added monotonic `media_version_counters`, private `media_keys` (wrapped DEK, owner/scope, immutable path, version, algorithm, key status and revocation deadline), `media_wrap_keys`, and `media_rollout`;
+  - `begin_avatar_update` reserves a version, media id and immutable path under a row lock and returns the upload descriptor; `register_media_key` stores the wrapped DEK for a draft; `commit_avatar_update` atomically verifies ownership/object/key and publishes the new pointer, moving the previous key to `revoking` with a grace period;
+  - `release_media_key` returns the wrapped DEK only for the active version and allowed scope/member; `get_avatar_media_meta`, `media_set_rollout`, `media_cleanup_claim_keys`, and `media_cleanup_finish_keys` complete the lifecycle;
+  - `group_update_metadata` accepts `p_v2` and `p_expected_avatar_version` and atomically switches encrypted metadata for group commits;
+  - `guard_avatar_write_v2` blocks direct avatar writes, blocks v1 writes after cutover, and returns an explicit "update required" error to old clients;
+  - `commit_avatar_update` broadcasts only `{ scope, id, version }` on the `media:avatars` topic after commit.
+- **Access control**: `media_keys` has RLS without client policies and `REVOKE ALL` from `anon`/`authenticated`; access is restricted to `SECURITY DEFINER` RPCs and `service_role`.
+
 ### Исправлено — Закрытие профиля участника группы
 
 - **Профиль участника больше не «переключается» на профиль группы** (`components/echo/app/chat-area.tsx`):
