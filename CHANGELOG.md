@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2 automated test suite
+
+- **Node test runner** (`package.json` `npm test`, `tests/`):
+  - `tests/media-v2.test.mjs`: v2 client encryption/decryption calls, one-time key release and one-refresh 401 handling, 403 denial, stale release responses, AAD/header mismatch → `stale`, corrupted ciphertext/SHA-256 → `corrupted`, and legacy v1 independence;
+  - `tests/avatar-service.test.mjs`: metadata normalization/row mapping, full profile and group upload flows (including group sealed metadata), immutable no-upsert uploads and cache-control, error mapping, commit mismatch rejection, encryption failure short-circuit, and legacy recovery without ciphertext URL fallback;
+  - `tests/secure-media-cache.test.mjs`: v3 cache keying and record fields, SHA-256/version/path validation, old-prefix isolation, version-scoped and full invalidation with blob URL revocation, account switch cleanup, offline behavior, corrupted single retry, expired signed-URL retry, and 403 denial;
+  - `tests/secure-media-hook.test.mjs`: `useAvatarMediaV2` state reset/reload on invalidation and account switch, offline → online retry, and dropping stale in-flight results;
+  - `tests/profile-cache-version.test.mjs`: profile cache version monotonicity and atomic `avatar_media` derivation;
+  - `tests/helpers` and `tests/stubs` provide Node-only stubs for Tauri IPC, Supabase, SQLCipher cache, and a minimal React hook runtime.
+- **Rust tests** remain in `src-tauri/src/media.rs` (`cargo test --lib media::tests`).
+
 ### Added — Version-safe avatar synchronization across caches and Realtime
 
 - **Profile cache** (`hooks/echo/profile-cache.ts`):
