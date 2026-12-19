@@ -161,12 +161,27 @@ export function GroupProfilePanel({
   /** Новые метаданные — в чат (список/выбранный чат) и в локальный черновик. */
   const applyMetadata = (result: GroupMetadataResult) => {
     patchDraft({ name: result.name, description: result.bio });
+    const prevVer = Number((chat as any)?.avatar_version ?? 0) || 0;
+    const nextVer = Number(result.avatar_version ?? 0) || 0;
+    // Legacy/более старая версия не должна затирать уже известные v2-поля.
+    if (nextVer < prevVer) {
+      onGroupUpdated?.({
+        display_name: result.name,
+        bio: result.bio,
+      });
+      return;
+    }
     onGroupUpdated?.({
       display_name: result.name,
       bio: result.bio,
       avatar_storage_path: result.avatar_url || null,
       avatar_nonce: result.avatar_nonce || null,
-      avatar_mime: result.avatar_url ? "image/webp" : null,
+      avatar_mime: result.avatar_mime ?? (result.avatar_url ? "image/webp" : null),
+      avatar_version: result.avatar_version,
+      avatar_media_id: result.avatar_media_id,
+      avatar_key_id: result.avatar_key_id,
+      avatar_format: result.avatar_format,
+      avatar_media: result.avatar_media,
       avatar_url: undefined,
     });
   };
@@ -181,8 +196,12 @@ export function GroupProfilePanel({
     const result = await updateGroupMetadata(myId, meta.id, {
       name: patch.name ?? draft.name,
       bio: patch.description ?? draft.description,
+      nameExplicit: patch.name !== undefined,
+      bioExplicit: patch.description !== undefined,
       avatarUrl: meta.avatar.path,
       avatarNonce: meta.avatar.nonce,
+      avatarMime: meta.avatar.mime,
+      avatarMedia: meta.avatar.media ?? null,
       avatarFile: patch.avatarFile ?? null,
     });
     applyMetadata(result);

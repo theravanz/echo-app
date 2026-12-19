@@ -213,13 +213,14 @@ export function AddMembersScreen({
                   className="flex h-6 w-6 items-center justify-center overflow-hidden rounded-full text-[10px] font-bold"
                   style={{ backgroundColor: c.avatar_color || "oklch(0.2 0.02 280)" }}
                 >
-                  {c.avatar_url || c.avatar_storage_path ? (
+                  {c.avatar_url || c.avatar_storage_path || c.avatar_media ? (
                     <SecureAvatar
                       src={c.avatar_url}
                       bucket="avatars"
                       path={c.avatar_storage_path || undefined}
                       nonce={c.avatar_nonce}
                       mime={c.avatar_mime}
+                      media={c.avatar_media}
                       fallback={safeChar(c.display_name || c.username)}
                       className="h-full w-full object-cover"
                     />
@@ -270,13 +271,14 @@ export function AddMembersScreen({
                 className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full text-xs font-bold"
                 style={{ backgroundColor: c.avatar_color || "oklch(0.2 0.02 280)" }}
               >
-                {c.avatar_url || c.avatar_storage_path ? (
+                {c.avatar_url || c.avatar_storage_path || c.avatar_media ? (
                   <SecureAvatar
                     src={c.avatar_url}
                     bucket="avatars"
                     path={c.avatar_storage_path || undefined}
                     nonce={c.avatar_nonce}
                     mime={c.avatar_mime}
+                    media={c.avatar_media}
                     fallback={safeChar(c.display_name || c.username)}
                     className="h-full w-full object-cover"
                   />

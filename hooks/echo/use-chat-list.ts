@@ -5,6 +5,7 @@ import { supabase } from "@/lib/supabase";
 import { useE2EE } from "./use-e2ee";
 import { cacheGetBounded, cacheSetBounded } from "./chat-cache";
 import { fetchProfiles, rememberProfiles } from "./profile-cache";
+import { avatarMetaFromGroupRow } from "@/lib/avatar-service";
 import {
   openGroupKeyPacket,
   openGroupMetadata,
@@ -171,7 +172,15 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Gro
       const metadataSenderPub = (g.metadata_sender_pub as string | null) || creatorPublicKey;
       if (!metadataSenderPub) return null;
 
-      let meta: { name?: string; bio?: string; avatar_url?: string; avatar_nonce?: string };
+      let meta: {
+        name?: string;
+        bio?: string;
+        avatar_url?: string;
+        avatar_nonce?: string;
+        avatar_mime?: string | null;
+        avatar_format?: number;
+        avatar_version?: number;
+      };
       try {
         meta = await openGroupMetadata(keys.info_key, metadataSenderPub, g.encrypted_metadata, g.metadata_nonce);
       } catch (e) {
@@ -187,7 +196,12 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Gro
         bio: meta.bio || "",
         avatar_storage_path: meta.avatar_url || null,
         avatar_nonce: meta.avatar_nonce || null,
-        avatar_mime: meta.avatar_url ? "image/webp" : null,
+        avatar_mime: meta.avatar_url ? (meta.avatar_mime || "image/webp") : null,
+        avatar_version: g.avatar_version ?? null,
+        avatar_media_id: g.avatar_media_id ?? null,
+        avatar_key_id: g.avatar_key_id ?? null,
+        avatar_format: g.avatar_format ?? null,
+        avatar_media: avatarMetaFromGroupRow(g, meta),
         group_seed: keys.seed,
         msg_key_0: keys.msg_key_0, // ← Сохраняем msg_key_0
         member_count: memberCountMap.get(g.id) || 1,
@@ -202,6 +216,19 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Gro
   );
 
   return { chats: chats.filter((c): c is Chat => c !== null), memberGroupIds };
+}
+
+/** Записать снимок списка чатов/групп в SQLCipher (локальный commit-патч). */
+export async function persistChatsSnapshot(
+  userId: string,
+  allChats: Chat[],
+): Promise<void> {
+  if (!userId) return;
+  const groups = allChats.filter((c) => c.type === "group");
+  await Promise.all([
+    cacheSetBounded(`echo_chats_cache_${userId}`, JSON.stringify({ chats: allChats })),
+    cacheSetBounded(`echo_groups_cache_${userId}`, JSON.stringify({ v: 1, groups })),
+  ]);
 }
 
 export function useChatList(
@@ -320,6 +347,11 @@ export function useChatList(
               avatar_storage_path: c.avatar_storage_path,
               avatar_nonce: c.avatar_nonce,
               avatar_mime: c.avatar_mime,
+              avatar_version: c.avatar_version,
+              avatar_media_id: c.avatar_media_id,
+              avatar_key_id: c.avatar_key_id,
+              avatar_format: c.avatar_format,
+              avatar_media: c.avatar_media,
               bio: c.bio,
               public_key: c.public_key,
             })),

@@ -95,6 +95,11 @@ export function useGroupMembers(
           avatar_storage_path: p?.avatar_storage_path ?? null,
           avatar_nonce: p?.avatar_nonce ?? null,
           avatar_mime: p?.avatar_mime ?? null,
+          avatar_version: p?.avatar_version ?? null,
+          avatar_media_id: p?.avatar_media_id ?? null,
+          avatar_key_id: p?.avatar_key_id ?? null,
+          avatar_format: p?.avatar_format ?? null,
+          avatar_media: p?.avatar_media ?? null,
         };
       });
       setMembers(merged);

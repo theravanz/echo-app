@@ -2,7 +2,14 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { supabase } from "@/lib/supabase";
-import { bytesToBase64, base64ToBytes, compressAvatar, encryptBlob } from "@/lib/media";
+import { bytesToBase64, type ShieldMediaV2Meta } from "@/lib/media";
+import {
+  avatarErrorMessage,
+  avatarMetaFromGroupRow,
+  recoverLegacyAvatarBlob,
+  uploadAvatarV2,
+} from "@/lib/avatar-service";
+import { fetchProfiles } from "@/hooks/echo/profile-cache";
 
 /**
  * Группы (Zero-Knowledge): клиентский криптопайплайн + вызов Edge Function.
@@ -72,6 +79,31 @@ function utf8ToB64(s: string): string {
   return bytesToBase64(bytes);
 }
 
+interface GroupMetaPlain {
+  name: string;
+  bio: string;
+  avatar_url: string;
+  avatar_nonce: string;
+  avatar_mime?: string | null;
+  avatar_format?: number;
+  avatar_version?: number;
+}
+
+/** Запечатать метаданные группы (name/bio/avatar) ключом info_key. */
+async function sealGroupMetadata(
+  infoKeyB64: string,
+  payload: GroupMetaPlain,
+): Promise<GroupSealedBox> {
+  try {
+    return await invoke<GroupSealedBox>("group_seal_metadata", {
+      infoKeyB64,
+      metadataB64: utf8ToB64(JSON.stringify(payload)),
+    });
+  } catch (e) {
+    throw new Error(`Не удалось зашифровать метаданные: ${(e as Error)?.message ?? e}`);
+  }
+}
+
 /**
  * Достать HTTP-статус и текст ошибки Edge Function.
  * У supabase-js тело ответа лежит в error.context (Response), а не в message.
@@ -92,35 +124,6 @@ async function readFunctionError(error: unknown): Promise<{ status?: number; mes
   }
   return { status: err?.status ?? err?.context?.status, message };
 }
-
-/** Загрузить аватара группы: compressAvatar → encryptBlob → приватный bucket.
- *
- * ВАЖНО (RLS storage.objects, 0007): INSERT требует первый сегмент пути =
- * auth.uid() создателя, поэтому путь "<creatorId>/g_<groupId>/avatar-…enc".
- * Возвращает path + nonce — оба уходят в зашифрованные метаданные группы,
- * иначе SecureAvatar не расшифрует (AES-GCM конверт требует nonce).
- */
-async function uploadGroupAvatar(
-  creatorId: string,
-  groupId: string,
-  file: File,
-): Promise<{ path: string; nonce: string }> {
-  const compressed = await compressAvatar(file);
-  const env = await encryptBlob(compressed);
-  const path = `${creatorId}/g_${groupId}/avatar-${Date.now()}.enc`;
-  const { error } = await supabase.storage
-    .from("avatars")
-    .upload(
-      path,
-      new Blob([base64ToBytes(env.data) as unknown as BlobPart], { type: "application/octet-stream" }),
-      { upsert: true, contentType: "application/octet-stream" },
-    );
-  if (error) throw error;
-  // Тот же формат ссылки, что у аватаров профиля: расшифровка через
-  // SecureAvatar/SecureImage по (bucket, path, nonce, mime).
-  return { path, nonce: env.nonce };
-}
-
 
 /**
  * Полный пайплайн создания обычной группы (is_ultra_private = false).
@@ -147,22 +150,7 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
   const members = Array.from(new Set(input.memberIds));
   if (!members.includes(input.creatorId)) members.unshift(input.creatorId);
 
-  // 1. Аватар → приватный bucket (тот же конвейер, что у аватаров профиля:
-  //    compressAvatar → encryptBlob/AES-256-GCM → upload .enc).
-  //    nonce сохраняется в метаданные — без него SecureAvatar не расшифрует.
-  let avatarPath = "";
-  let avatarNonce = "";
-  if (input.avatarFile) {
-    try {
-      const av = await uploadGroupAvatar(input.creatorId, groupId, input.avatarFile);
-      avatarPath = av.path;
-      avatarNonce = av.nonce;
-    } catch (e) {
-      throw new Error(`Не удалось загрузить фото группы: ${(e as Error)?.message ?? e}`);
-    }
-  }
-
-  // 2. Group Master Seed + KDF (Rust, OsRng + HKDF-SHA256).
+  // 1. Group Master Seed + KDF (Rust, OsRng + HKDF-SHA256).
   let seed: GroupSeedBundle;
   try {
     seed = await invoke<GroupSeedBundle>("group_gen_seed");
@@ -173,22 +161,16 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
     throw new Error("group_gen_seed вернул пустой бандл (E2EE-ключ не загружен?)");
   }
 
-  // 3. Метаданные { name, bio, avatar_url, avatar_nonce } → Info_Key (XSalsa20-Poly1305).
-  const metadataJson = JSON.stringify({
+  // 2. Метаданные { name, bio } → Info_Key (XSalsa20-Poly1305).
+  //    Аватар (Shield Media v2) публикуется после создания группы: draft →
+  //    upload → register key → commit, который атомарно перезаписывает
+  //    запечатанный blob метаданных с новым immutable path/nonce.
+  const sealedMeta = await sealGroupMetadata(seed.info_key, {
     name,
     bio: input.bio.trim(),
-    avatar_url: avatarPath,
-    avatar_nonce: avatarNonce,
+    avatar_url: "",
+    avatar_nonce: "",
   });
-  let sealedMeta: GroupSealedBox;
-  try {
-    sealedMeta = await invoke<GroupSealedBox>("group_seal_metadata", {
-      infoKeyB64: seed.info_key,
-      metadataB64: utf8ToB64(metadataJson),
-    });
-  } catch (e) {
-    throw new Error(`Не удалось зашифровать метаданные: ${(e as Error)?.message ?? e}`);
-  }
 
   // 4. Пакеты ключей участникам (X25519 DH + SalsaBox, Rust KeyStore).
   //    Создателю тоже кладём self-packet: сид нужен всем устройствам
@@ -286,7 +268,42 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
     throw new Error(`Не удалось создать группу${status ? ` (${status})` : ""}: ${msg || "ошибка сервера"}`);
   }
 
-  return { group_id: (data as { group_id?: string } | null)?.group_id ?? groupId, seed };
+  const createdId = (data as { group_id?: string } | null)?.group_id ?? groupId;
+
+  // 3. Аватар группы (если выбран) — единый сервис Shield Media v2.
+  if (input.avatarFile) {
+    try {
+      await uploadAvatarV2({
+        scope: "group",
+        targetId: createdId,
+        file: input.avatarFile,
+        prepareGroupCommit: async (info) => {
+          const sealed = await sealGroupMetadata(seed.info_key, {
+            name,
+            bio: input.bio.trim(),
+            avatar_url: info.path,
+            avatar_nonce: info.nonce,
+            avatar_mime: info.mime,
+            avatar_format: 2,
+            avatar_version: info.version,
+          });
+          return {
+            encryptedMetadata: sealed.ciphertext,
+            metadataNonce: sealed.nonce,
+            senderPub: sealed.eph_pub,
+          };
+        },
+      });
+    } catch (e) {
+      throw new Error(
+        `Группа создана, но не удалось загрузить фото группы: ${
+          avatarErrorMessage(e, (e as Error)?.message ?? String(e))
+        }`,
+      );
+    }
+  }
+
+  return { group_id: createdId, seed };
 }
 
 // ── Управление группой (метаданные / выход / передача / удаление) ────
@@ -294,6 +311,10 @@ export async function createStandardGroup(input: GroupCreateInput): Promise<Grou
 /** Человекочитаемые ошибки RPC групп (PostgREST отдаёт текст исключения). */
 function groupRpcError(error: unknown, fallback: string): Error {
   const msg = String((error as { message?: string })?.message ?? error ?? "").trim();
+  if (/Требуется обновление/i.test(msg)) return new Error("Требуется обновление приложения");
+  if (/group avatar changed/i.test(msg)) {
+    return new Error("Аватар группы уже изменён на другом устройстве — попробуйте снова");
+  }
   if (/not authenticated/i.test(msg)) return new Error("Нужно войти в аккаунт");
   if (/not a group member/i.test(msg)) return new Error("Ты не участник этой группы");
   if (/owner must transfer/i.test(msg)) {
@@ -498,10 +519,22 @@ export async function addGroupMembers(input: GroupAddMembersInput): Promise<numb
 export interface GroupMetadataInput {
   name: string;
   bio: string;
+  /**
+   * Явно ли пользователь менял текст в этой операции. Если false, при
+   * коммите аватара берётся актуальное значение из свежих метаданных группы,
+   * чтобы не перезаписать параллельную правку с другого устройства.
+   * По умолчанию true (обратная совместимость).
+   */
+  nameExplicit?: boolean;
+  bioExplicit?: boolean;
   /** Текущий путь аватара в bucket avatars (если фото не меняем). */
   avatarUrl?: string | null;
   /** Nonce текущего аватара (нужен для расшифровки SecureAvatar). */
   avatarNonce?: string | null;
+  /** MIME текущего аватара (legacy-метаданные). */
+  avatarMime?: string | null;
+  /** Текущие v2-метаданные аватара (если уже опубликован v2). */
+  avatarMedia?: ShieldMediaV2Meta | null;
   /** Новое фото: сжимается, шифруется и загружается перед сохранением. */
   avatarFile?: File | null;
 }
@@ -511,14 +544,24 @@ export interface GroupMetadataResult {
   bio: string;
   avatar_url: string;
   avatar_nonce: string;
+  avatar_mime?: string | null;
+  avatar_version: number;
+  avatar_media_id: string | null;
+  avatar_key_id: string | null;
+  avatar_format: number;
+  avatar_media: ShieldMediaV2Meta | null;
 }
 
 /**
  * Обновить зашифрованные метаданные группы (название / описание / аватар).
  *
- * Ключи берём из локального кэша (loadGroupKeys): info_key уже раскрыт при
- * загрузке списка чатов. Сервер получает только шифротекст + nonce + публичный
- * ключ автора — по нему получатели восстановят общий секрет SalsaBox.
+ * Текстовые поля и аватар разделены:
+ *   • без нового фото — перешифровываем метаданные с текущим аватаром и
+ *     вызываем group_update_metadata(p_v2=true) (старый клиент после cutover
+ *     получит «Требуется обновление»);
+ *   • с новым фото — единый сервис Shield Media v2 (begin → upload →
+ *     register key → commit); commit атомарно переключает запечатанный blob
+ *     метаданных на новый immutable path/nonce.
  */
 export async function updateGroupMetadata(
   userId: string,
@@ -528,6 +571,10 @@ export async function updateGroupMetadata(
   const name = input.name.trim();
   if (!name) throw new Error("Введите название группы");
   const bio = input.bio.trim();
+  const nameExplicit = input.nameExplicit !== false;
+  const bioExplicit = input.bioExplicit !== false;
+  let finalName = name;
+  let finalBio = bio;
 
   const cached = await loadGroupKeys(userId);
   const keys = cached[groupId];
@@ -537,42 +584,257 @@ export async function updateGroupMetadata(
 
   let avatarUrl = input.avatarUrl ?? "";
   let avatarNonce = input.avatarNonce ?? "";
+  let avatarMime = input.avatarMime ?? (avatarUrl ? "image/webp" : null);
+  let media: ShieldMediaV2Meta | null = input.avatarMedia ?? null;
+
+  /**
+   * Свежие name/bio из БД для полей, которые пользователь не менял в этой
+   * операции. Защищает от перезаписи параллельного переименования на другом
+   * устройстве во время загрузки нового аватара (серверного version-контроля
+   * для текстовых метаданных нет).
+   */
+  const resolveLatestText = async (): Promise<{ name: string; bio: string }> => {
+    if (nameExplicit && bioExplicit) return { name, bio };
+    try {
+      const { data: row, error: rowError } = await supabase
+        .from("groups")
+        .select(
+          "created_at, creator_id, metadata_sender_pub, encrypted_metadata, metadata_nonce",
+        )
+        .eq("id", groupId)
+        .maybeSingle();
+      if (rowError || !row) return { name, bio };
+      const r = row as any;
+      if (!r.encrypted_metadata || !r.metadata_nonce) return { name, bio };
+      let senderPub = (r.metadata_sender_pub as string | null) || "";
+      if (!senderPub) {
+        const creatorId = (r.creator_id as string | null) || "";
+        if (creatorId) {
+          try {
+            const senderMap = await fetchProfiles([creatorId]);
+            senderPub = senderMap.get(creatorId)?.public_key ?? "";
+          } catch {
+            senderPub = "";
+          }
+        }
+      }
+      if (!senderPub) return { name, bio };
+      const fresh = await openGroupMetadata(
+        keys.info_key,
+        senderPub,
+        String(r.encrypted_metadata),
+        String(r.metadata_nonce),
+      );
+      const freshName =
+        typeof fresh.name === "string" ? fresh.name.trim() : "";
+      return {
+        name: nameExplicit || !freshName ? name : freshName,
+        bio:
+          bioExplicit || typeof fresh.bio !== "string"
+            ? bio
+            : fresh.bio.trim(),
+      };
+    } catch (e) {
+      console.warn("[Groups] fresh metadata merge failed:", e);
+      return { name, bio };
+    }
+  };
+
+  const commitAvatar = async (file: Blob): Promise<ShieldMediaV2Meta> => {
+    return uploadAvatarV2({
+      scope: "group",
+      targetId: groupId,
+      file,
+      prepareGroupCommit: async (info) => {
+        const text = await resolveLatestText();
+        finalName = text.name;
+        finalBio = text.bio;
+        const sealed = await sealGroupMetadata(keys.info_key, {
+          name: text.name,
+          bio: text.bio,
+          avatar_url: info.path,
+          avatar_nonce: info.nonce,
+          avatar_mime: info.mime,
+          avatar_format: 2,
+          avatar_version: info.version,
+        });
+        return {
+          encryptedMetadata: sealed.ciphertext,
+          metadataNonce: sealed.nonce,
+          senderPub: sealed.eph_pub,
+        };
+      },
+    });
+  };
+
+  let committedV2 = false;
   if (input.avatarFile) {
     try {
-      const av = await uploadGroupAvatar(userId, groupId, input.avatarFile);
-      avatarUrl = av.path;
-      avatarNonce = av.nonce;
+      media = await commitAvatar(input.avatarFile);
+      avatarUrl = media.path;
+      avatarNonce = media.nonce;
+      avatarMime = media.mime;
+      committedV2 = true;
     } catch (e) {
-      throw new Error(`Не удалось загрузить фото группы: ${(e as Error)?.message ?? e}`);
+      throw new Error(
+        `Не удалось загрузить фото группы: ${
+          avatarErrorMessage(e, (e as Error)?.message ?? String(e))
+        }`,
+      );
+    }
+  } else {
+    // Текстовая правка / ленивая миграция: берём актуальный аватар из
+    // свежей строки groups + расшифрованного blob, чтобы не перезаписать
+    // аватар, обновлённый параллельно на другом устройстве.
+    const { data: row, error: rowErr } = await supabase
+      .from("groups")
+      .select(
+        "id, avatar_version, avatar_media_id, avatar_key_id, avatar_format, encrypted_metadata, metadata_nonce, created_at, creator_id, metadata_sender_pub",
+      )
+      .eq("id", groupId)
+      .maybeSingle();
+    if (rowErr) throw new Error("Не удалось прочитать настройки группы");
+    if (!row) throw new Error("Группа не найдена");
+
+    const rowVer = Number((row as any).avatar_version ?? 0) || 0;
+    // metadata_sender_pub — это X25519-публичный ключ того, кто запечатал
+    // metadata (eph_pub из group_seal_metadata), а не user id. Для старых
+    // строк колонка NULL — тогда автором был создатель группы.
+    let senderPub = ((row as any).metadata_sender_pub as string | null) || "";
+    if (!senderPub) {
+      const creatorId = ((row as any).creator_id as string | null) || "";
+      if (creatorId) {
+        try {
+          const senderMap = await fetchProfiles([creatorId]);
+          senderPub = senderMap.get(creatorId)?.public_key ?? "";
+        } catch {
+          senderPub = "";
+        }
+      }
+    }
+    let freshMeta: {
+      name?: string;
+      bio?: string;
+      avatar_url?: string;
+      avatar_nonce?: string;
+      avatar_mime?: string | null;
+    } | null = null;
+    if ((row as any).encrypted_metadata && (row as any).metadata_nonce && senderPub) {
+      try {
+        freshMeta = await openGroupMetadata(
+          keys.info_key,
+          senderPub,
+          (row as any).encrypted_metadata,
+          (row as any).metadata_nonce,
+        );
+      } catch (e) {
+        console.warn("[Groups] fresh metadata open failed:", e);
+      }
+    }
+    if (!freshMeta) {
+      throw new Error(
+        "Не удалось прочитать метаданные группы — откройте группу заново",
+      );
+    }
+
+    // Поля, которые пользователь не менял, берём из свежих метаданных.
+    finalName = nameExplicit
+      ? name
+      : typeof freshMeta.name === "string" && freshMeta.name.trim()
+        ? freshMeta.name.trim()
+        : name;
+    finalBio = bioExplicit
+      ? bio
+      : typeof freshMeta.bio === "string"
+        ? freshMeta.bio.trim()
+        : bio;
+
+    const rowFormat = Number((row as any).avatar_format ?? 1) || 1;
+    if (rowFormat === 2) {
+      const freshMedia = avatarMetaFromGroupRow(row as any, freshMeta);
+      if (!freshMedia) {
+        throw new Error(
+          "Не удалось прочитать фото группы — откройте группу заново",
+        );
+      }
+      media = freshMedia;
+      avatarUrl = freshMedia.path;
+      avatarNonce = freshMedia.nonce;
+      avatarMime = freshMedia.mime;
+    } else {
+      media = null;
+      avatarUrl = freshMeta.avatar_url ?? "";
+      avatarNonce = freshMeta.avatar_nonce ?? "";
+      avatarMime =
+        freshMeta.avatar_mime ?? (avatarUrl ? "image/webp" : null);
+    }
+
+    if (!media && (avatarNonce || avatarUrl)) {
+      // Ленивый перевод старого v1-аватара владельцем/админом: если старый
+      // ключ доступен — расшифровываем и переопубликовываем как v2. Если
+      // нет — сохраняем текстовые поля с текущим legacy-аватаром.
+      try {
+        const legacyBlob = await recoverLegacyAvatarBlob({
+          bucket: "avatars",
+          path: avatarUrl,
+          nonce: avatarNonce || null,
+          mime: avatarMime || "image/webp",
+          src: null,
+        });
+        if (legacyBlob) {
+          media = await commitAvatar(legacyBlob);
+          avatarUrl = media.path;
+          avatarNonce = media.nonce;
+          avatarMime = media.mime;
+          committedV2 = true;
+        }
+      } catch (e) {
+        console.warn("[Groups] legacy avatar migration skipped:", e);
+      }
+    }
+
+    if (!committedV2) {
+      // Сохраняем только текстовые поля; v2-указатели при этом не меняются.
+      // expected-версия защищает от гонки с параллельной сменой аватара.
+      const sealed = await sealGroupMetadata(keys.info_key, {
+        name: finalName,
+        bio: finalBio,
+        avatar_url: avatarUrl,
+        avatar_nonce: avatarNonce,
+        avatar_mime: avatarMime,
+        avatar_format: media?.format ?? (avatarNonce ? 1 : undefined),
+        avatar_version: media?.version,
+      });
+      const { error } = await supabase.rpc("group_update_metadata", {
+        p_group_id: groupId,
+        p_encrypted_metadata: sealed.ciphertext,
+        p_metadata_nonce: sealed.nonce,
+        p_sender_pub: sealed.eph_pub,
+        p_v2: true,
+        p_expected_avatar_version: rowVer,
+      });
+      if (error) throw groupRpcError(error, "Не удалось сохранить настройки группы");
     }
   }
 
-  const metadataJson = JSON.stringify({
-    name,
-    bio,
-    avatar_url: avatarUrl,
-    avatar_nonce: avatarNonce,
-  });
-
-  let sealed: GroupSealedBox;
-  try {
-    sealed = await invoke<GroupSealedBox>("group_seal_metadata", {
-      infoKeyB64: keys.info_key,
-      metadataB64: utf8ToB64(metadataJson),
-    });
-  } catch (e) {
-    throw new Error(`Не удалось зашифровать метаданные: ${(e as Error)?.message ?? e}`);
+  if (committedV2) {
+    avatarUrl = media?.path ?? avatarUrl;
+    avatarNonce = media?.nonce ?? avatarNonce;
+    avatarMime = media?.mime ?? avatarMime;
   }
 
-  const { error } = await supabase.rpc("group_update_metadata", {
-    p_group_id: groupId,
-    p_encrypted_metadata: sealed.ciphertext,
-    p_metadata_nonce: sealed.nonce,
-    p_sender_pub: sealed.eph_pub,
-  });
-  if (error) throw groupRpcError(error, "Не удалось сохранить настройки группы");
-
-  return { name, bio, avatar_url: avatarUrl, avatar_nonce: avatarNonce };
+  return {
+    name: finalName,
+    bio: finalBio,
+    avatar_url: avatarUrl,
+    avatar_nonce: avatarNonce,
+    avatar_mime: avatarMime,
+    avatar_version: media?.version ?? 0,
+    avatar_media_id: media?.mediaId ?? null,
+    avatar_key_id: media?.keyId ?? null,
+    avatar_format: media?.format ?? (avatarNonce ? 1 : 0),
+    avatar_media: media,
+  };
 }
 
 /** Выйти из группы (owner должен сначала передать права или удалить её). */
@@ -618,7 +880,13 @@ export async function openGroupMetadata(
   senderPubB64: string,
   metadataCtB64: string,
   nonceB64: string,
-): Promise<{ name: string; bio: string; avatar_url: string; avatar_nonce?: string }> {
+): Promise<{
+  name: string;
+  bio: string;
+  avatar_url: string;
+  avatar_nonce?: string;
+  avatar_mime?: string;
+}> {
   const json = await invoke<string>("group_open_metadata", {
     infoKeyB64,
     senderPubB64,

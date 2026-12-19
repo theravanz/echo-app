@@ -664,8 +664,8 @@ export function GroupCreateModal({ open, chats, onClose, onSubmit, onCreated }: 
         >
           <span className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold overflow-hidden"
             style={{ backgroundColor: m.avatar_color || "oklch(0.2 0.02 280)" }}>
-            {m.avatar_url || m.avatar_storage_path ? (
-              <SecureAvatar src={m.avatar_url} bucket="avatars" path={m.avatar_storage_path || undefined} nonce={m.avatar_nonce} mime={m.avatar_mime} fallback={safeChar(m.display_name || m.username)} className="w-full h-full object-cover" />
+            {m.avatar_url || m.avatar_storage_path || m.avatar_media ? (
+              <SecureAvatar src={m.avatar_url} bucket="avatars" path={m.avatar_storage_path || undefined} nonce={m.avatar_nonce} mime={m.avatar_mime} media={m.avatar_media} fallback={safeChar(m.display_name || m.username)} className="w-full h-full object-cover" />
             ) : safeChar(m.display_name || m.username)}
           </span>
           <span className="max-w-[120px] truncate">{m.display_name || m.username}</span>
@@ -868,8 +868,8 @@ function MemberRow({
       </span>
       <span className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold overflow-hidden shrink-0"
         style={{ backgroundColor: c.avatar_color || "oklch(0.2 0.02 280)" }}>
-        {c.avatar_url || c.avatar_storage_path ? (
-          <SecureAvatar src={c.avatar_url} bucket="avatars" path={c.avatar_storage_path || undefined} nonce={c.avatar_nonce} mime={c.avatar_mime} fallback={safeChar(c.display_name || c.username)} className="w-full h-full object-cover" />
+        {c.avatar_url || c.avatar_storage_path || c.avatar_media ? (
+          <SecureAvatar src={c.avatar_url} bucket="avatars" path={c.avatar_storage_path || undefined} nonce={c.avatar_nonce} mime={c.avatar_mime} media={c.avatar_media} fallback={safeChar(c.display_name || c.username)} className="w-full h-full object-cover" />
         ) : safeChar(c.display_name || c.username)}
       </span>
       <span className="flex-1 min-w-0">

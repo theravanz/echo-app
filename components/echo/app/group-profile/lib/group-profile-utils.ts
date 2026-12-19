@@ -3,6 +3,8 @@
  * Все экраны импортируют отсюда — правишь в одном месте.
  */
 import type { Chat, GroupMember, GroupRole } from "@/hooks/echo/types";
+import type { ShieldMediaV2Meta } from "@/lib/media";
+import { avatarMetaFromGroupRow } from "@/lib/avatar-service";
 
 /* ─────────── Навигация и черновик правок ─────────── */
 
@@ -34,6 +36,16 @@ export interface GroupDraftState {
  */
 export function readGroupMeta(chat: Chat) {
   const c = chat as any;
+  const avatarPath = (c.avatar_storage_path ?? c.avatar_url ?? null) as string | null;
+  const avatarNonce = (c.avatar_nonce ?? null) as string | null;
+  const avatarMime = (c.avatar_mime ?? null) as string | null;
+  const media =
+    ((c.avatar_media ?? null) as ShieldMediaV2Meta | null) ??
+    avatarMetaFromGroupRow(c, {
+      avatar_url: avatarPath,
+      avatar_nonce: avatarNonce,
+      avatar_mime: avatarMime,
+    });
   return {
     id: String(c.id ?? ""),
     name: (c.display_name ?? c.name ?? c.title ?? "Группа") as string,
@@ -42,9 +54,10 @@ export function readGroupMeta(chat: Chat) {
     avatar: {
       url: (c.avatar_url ?? null) as string | null,
       bucket: "avatars" as string,
-      path: (c.avatar_storage_path ?? null) as string | null,
-      nonce: (c.avatar_nonce ?? null) as string | null,
-      mime: (c.avatar_mime ?? null) as string | null,
+      path: avatarPath,
+      nonce: avatarNonce,
+      mime: avatarMime,
+      media,
       color: (c.avatar_color ?? null) as string | null,
     },
     membersCount: (c.member_count ?? c.memberCount ?? null) as number | null,

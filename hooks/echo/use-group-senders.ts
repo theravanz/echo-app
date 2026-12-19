@@ -3,6 +3,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { fetchProfiles, getCachedProfile } from "./profile-cache";
 import type { Message, GroupSenderProfile } from "./types";
+import type { ShieldMediaV2Meta } from "@/lib/media";
 
 function toSender(p: {
   id: string;
@@ -13,6 +14,11 @@ function toSender(p: {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
 }): GroupSenderProfile {
   return {
     id: p.id,
@@ -23,6 +29,11 @@ function toSender(p: {
     avatar_storage_path: p.avatar_storage_path ?? null,
     avatar_nonce: p.avatar_nonce ?? null,
     avatar_mime: p.avatar_mime ?? null,
+    avatar_version: p.avatar_version ?? null,
+    avatar_media_id: p.avatar_media_id ?? null,
+    avatar_key_id: p.avatar_key_id ?? null,
+    avatar_format: p.avatar_format ?? null,
+    avatar_media: p.avatar_media ?? null,
   };
 }
 

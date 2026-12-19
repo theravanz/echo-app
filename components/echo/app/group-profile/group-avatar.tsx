@@ -45,6 +45,7 @@ export function GroupAvatar({ chat, preview, size = 40, className }: GroupAvatar
           path={a.path}
           nonce={a.nonce}
           mime={a.mime}
+          media={a.media}
           fallback={<span style={{ fontSize: Math.max(10, size * 0.4) }}>{letter}</span>}
           className="h-full w-full object-cover"
         />
@@ -66,7 +67,7 @@ interface MemberAvatarProps {
  */
 export function MemberAvatar({ member, size = 38, className }: MemberAvatarProps) {
   const name = getMemberName(member);
-  const hasPhoto = Boolean(member.avatar_url || member.avatar_storage_path);
+  const hasPhoto = Boolean(member.avatar_url || member.avatar_storage_path || member.avatar_media);
   // Стандарт аватара приложения: если у профиля есть свой цвет — берём его,
   // иначе фиолетовый (bg-primary/20 + text-primary), как в пузырях сообщений.
   const bg = member.avatar_color || "oklch(0.2 0.02 280)";
@@ -86,6 +87,7 @@ export function MemberAvatar({ member, size = 38, className }: MemberAvatarProps
           path={member.avatar_storage_path || undefined}
           nonce={member.avatar_nonce}
           mime={member.avatar_mime}
+          media={member.avatar_media}
           fallback={safeChar(name)}
           className="h-full w-full object-cover"
         />

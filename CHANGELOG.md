@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2 for group avatars and encrypted metadata
+
+- **Group crypto and metadata** (`lib/groups.ts`):
+  - group creation now publishes the initial avatar through `uploadAvatarV2` after creation (the signed metadata blob is sealed in `prepareGroupCommit`);
+  - `updateGroupMetadata` separates plain text edits from avatar commits: changing an avatar runs begin → v2 encrypt → upload → register key → commit, while `commit_avatar_update` atomically swaps the group's encrypted metadata blob with the new immutable path/nonce/MIME/format/version;
+  - text-only edits re-read the latest `groups` row and decrypt fresh metadata before writing, merge only fields not explicitly changed (`nameExplicit`/`bioExplicit`), and pass `p_expected_avatar_version` so parallel avatar changes fail with a clear "avatar changed on another device" message;
+  - old v1 group avatars are lazily migrated by an owner/admin when the old key is available; otherwise text edits preserve the legacy avatar without overwriting newer v2 pointers;
+  - `group_update_metadata` now supports `p_v2` and returns explicit "update required" errors to old clients after cutover.
+- **Group UI and metadata propagation** (`components/echo/app/group-profile/group-profile-panel.tsx`, `group-profile-utils.ts`, `group-avatar.tsx`, `screens/add-members-screen.tsx`, `group-create-modal.tsx`, `hooks/echo/use-chat-list.ts`, `use-group-members.ts`, `use-group-senders.ts`):
+  - group profile panel passes explicit-field flags and avatar MIME/media to `updateGroupMetadata`, applies version-safe server results (ignoring older versions), and hydrates draft avatar from v2 metadata;
+  - `readGroupMeta` and group chat loading derive `avatar_media` from group rows with `avatarMetaFromGroupRow`;
+  - member/sender lists and group avatars forward v2 `media` to `SecureAvatar`;
+  - added `persistChatsSnapshot` to persist local chat/group updates into SQLCipher.
+
 ### Changed — Profile editor separates text saving from v2 avatar publishing
 
 - **`components/echo/app/profile-edit-panel.tsx`**:
