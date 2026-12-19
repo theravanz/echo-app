@@ -2,6 +2,7 @@
 
 import { ProfileEditPanel } from "@/components/echo/app/profile-edit-panel";
 import type { UserProfile } from "@/hooks/echo/types";
+import { avatarMetaFromProfileRow } from "@/lib/avatar-service";
 
 interface ProfileViewProps {
   user: UserProfile | null;
@@ -11,6 +12,17 @@ interface ProfileViewProps {
 
 const ProfileView: React.FC<ProfileViewProps> = ({ user, onUpdateUser, onBack }) => {
   if (!user) return null;
+  const meta = user.user_metadata ?? {};
+  const avatarRow = {
+    id: user.id,
+    avatar_version: meta.avatar_version ?? user.avatar_version ?? null,
+    avatar_media_id: meta.avatar_media_id ?? user.avatar_media_id ?? null,
+    avatar_key_id: meta.avatar_key_id ?? user.avatar_key_id ?? null,
+    avatar_format: meta.avatar_format ?? user.avatar_format ?? null,
+    avatar_storage_path: meta.avatar_storage_path ?? user.avatar_storage_path ?? null,
+    avatar_nonce: meta.avatar_nonce ?? user.avatar_nonce ?? null,
+    avatar_mime: meta.avatar_mime ?? user.avatar_mime ?? null,
+  };
 
   return (
     <ProfileEditPanel
@@ -23,6 +35,11 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, onUpdateUser, onBack })
       avatar_storage_path: user.user_metadata?.avatar_storage_path ?? null,
       avatar_nonce: user.user_metadata?.avatar_nonce ?? null,
       avatar_mime: user.user_metadata?.avatar_mime ?? null,
+      avatar_version: avatarRow.avatar_version,
+      avatar_media_id: avatarRow.avatar_media_id,
+      avatar_key_id: avatarRow.avatar_key_id,
+      avatar_format: avatarRow.avatar_format,
+      avatar_media: user.avatar_media ?? meta.avatar_media ?? avatarMetaFromProfileRow(avatarRow),
       bio: user.user_metadata?.bio ?? null,
       background: user.user_metadata?.background ?? null,
       status_emoji: user.user_metadata?.status_emoji ?? null,
@@ -43,7 +60,10 @@ const ProfileView: React.FC<ProfileViewProps> = ({ user, onUpdateUser, onBack })
     }}
     onClose={onBack}
     onSaved={(patch) => {
-      onUpdateUser?.({ user_metadata: { ...user.user_metadata, ...patch } });
+      onUpdateUser?.({
+        ...patch,
+        user_metadata: { ...user.user_metadata, ...patch },
+      });
     }}
   />
 );

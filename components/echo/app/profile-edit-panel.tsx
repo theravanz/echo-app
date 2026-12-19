@@ -38,7 +38,13 @@ import { registerNavLayer } from "@/lib/back-nav";
 import { toast } from "sonner";
 import { supabase } from "@/lib/supabase";
 import * as mm from "music-metadata";
-import { base64ToBytes, compressAvatar, compressImage, encryptBlob } from "@/lib/media";
+import { base64ToBytes, compressImage, encryptBlob, type ShieldMediaV2Meta } from "@/lib/media";
+import {
+  avatarErrorMessage,
+  avatarMetaFromProfileRow,
+  recoverLegacyAvatarBlob,
+  uploadAvatarV2,
+} from "@/lib/avatar-service";
 import { SecureImage } from "./secure-image";
 import { SecureAvatar } from "./secure-avatar";
 import {
@@ -62,6 +68,11 @@ export interface EditableProfile {
   avatar_storage_path?: string | null;
   avatar_nonce?: string | null;
   avatar_mime?: string | null;
+  avatar_version?: number | null;
+  avatar_media_id?: string | null;
+  avatar_key_id?: string | null;
+  avatar_format?: number | null;
+  avatar_media?: ShieldMediaV2Meta | null;
   bio: string | null;
   background: string | null;
   status_emoji: string | null;
@@ -1031,6 +1042,7 @@ function ProfileViewer({
   const [stories, setStories] = useState<UserStory[]>([]);
   const publicationInputRef = useRef<HTMLInputElement>(null);
   const storyInputRef = useRef<HTMLInputElement>(null);
+  const avatarMedia = profile.avatar_media ?? avatarMetaFromProfileRow(profile);
 
   useEffect(() => {
     (async () => {
@@ -1220,7 +1232,7 @@ function ProfileViewer({
                     }}
                     className="group relative w-[92px] h-[92px] rounded-full overflow-hidden bg-muted border-4 border-[#0a0a0d] flex items-center justify-center font-bold text-4xl text-primary"
                   >
-                    <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} className="w-full h-full object-cover" fallback={safeChar(profile.display_name || profile.username)} />
+                    <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={avatarMedia} allowLegacyV1={isOwn} className="w-full h-full object-cover" fallback={safeChar(profile.display_name || profile.username)} />
                     <div className="absolute inset-0 bg-background/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                       <Camera className="w-5 h-5" />
                     </div>
@@ -1262,7 +1274,7 @@ function ProfileViewer({
                 className="absolute inset-0 z-40 bg-background"
               >
                 <div className="absolute inset-0">
-                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} className="w-full h-full object-cover" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-6xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
+                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={avatarMedia} allowLegacyV1={isOwn} className="w-full h-full object-cover" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-6xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
                 </div>
                 {/* Блюр-градиент снизу */}
                 <div className="absolute inset-x-0 bottom-0 h-40 bg-gradient-to-t from-[#0a0a0d] via-[#0a0a0d]/60 to-transparent backdrop-blur-sm" />
@@ -1315,7 +1327,7 @@ function ProfileViewer({
                   transition={{ type: "spring", damping: 25 }}
                   className="relative w-full h-full"
                 >
-                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} className="w-full h-full object-contain" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-8xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
+                  <SecureAvatar src={profile.avatar_url} bucket="avatars" path={profile.avatar_storage_path} nonce={profile.avatar_nonce} mime={profile.avatar_mime} media={avatarMedia} allowLegacyV1={isOwn} className="w-full h-full object-contain" fallback={<div className="w-full h-full bg-muted flex items-center justify-center text-8xl font-bold text-primary">{safeChar(profile.display_name || profile.username)}</div>} />
                   {/* Header как в Telegram */}
                   <div className="absolute top-0 inset-x-0 p-4 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent">
                     <motion.button
@@ -1557,10 +1569,79 @@ function ProfileEditor({
   const [channelPickerOpen, setChannelPickerOpen] = useState(false);
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [legacyHint, setLegacyHint] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const legacyMigrationRef = useRef<string | null>(null);
+  const legacyKey = `${profile.id}:${profile.avatar_format ?? 1}:${
+    profile.avatar_storage_path ?? ""
+  }:${profile.avatar_nonce ?? ""}:${profile.avatar_url ?? ""}:${
+    profile.avatar_mime ?? ""
+  }`;
+  // Стабильный ref на onSaved: родитель передаёт inline-колбэк, и без этого
+  // любой его ререндер отменял ленивую миграцию до завершения.
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
 
   const usernameValidation = useMemo(() => validateUsername(draft.username), [draft.username]);
   const isDirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(profile) || avatarFile !== null, [draft, profile, avatarFile]);
+
+  // Ленивый перевод старого v1/незашифрованного аватара владельцем в v2:
+  // если старый ключ доступен, переопубликовываем как v2; иначе предлагаем
+  // выбрать файл заново (SecureAvatar покажет fallback).
+  useEffect(() => {
+    const isLegacy =
+      Number(profile.avatar_format ?? 1) !== 2 &&
+      Boolean(profile.avatar_storage_path || profile.avatar_url);
+    if (!isLegacy) {
+      setLegacyHint(false);
+      return;
+    }
+    if (legacyMigrationRef.current === legacyKey) return;
+    legacyMigrationRef.current = legacyKey;
+    let cancelled = false;
+    (async () => {
+      try {
+        const blob = await recoverLegacyAvatarBlob({
+          bucket: "avatars",
+          path: profile.avatar_storage_path,
+          nonce: profile.avatar_nonce,
+          mime: profile.avatar_mime,
+          src: profile.avatar_url,
+        });
+        if (!blob) {
+          if (!cancelled) setLegacyHint(true);
+          return;
+        }
+        const media = await uploadAvatarV2({
+          scope: "profile",
+          targetId: profile.id,
+          file: blob,
+        });
+        if (cancelled) return;
+        const patch: Partial<EditableProfile> = {
+          avatar_url: null,
+          avatar_storage_path: media.path,
+          avatar_nonce: media.nonce,
+          avatar_mime: media.mime,
+          avatar_version: media.version,
+          avatar_media_id: media.mediaId,
+          avatar_key_id: media.keyId,
+          avatar_format: 2,
+          avatar_media: media,
+        };
+        setDraft((d) => ({ ...d, ...patch }));
+        setLegacyHint(false);
+        onSavedRef.current?.(patch);
+      } catch (e) {
+        console.warn("[ProfileEditor] legacy avatar migration skipped:", e);
+        if (!cancelled) setLegacyHint(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile.id, profile.avatar_format, profile.avatar_storage_path, profile.avatar_url, profile.avatar_nonce, profile.avatar_mime]);
 
   const anySheetOpen = trackPickerOpen || channelPickerOpen || datePickerOpen;
 
@@ -1624,30 +1705,8 @@ function ProfileEditor({
     }
     setSaving(true);
     try {
-      let avatar_url = draft.avatar_url;
-      let avatar_storage_path = draft.avatar_storage_path;
-      let avatar_nonce = draft.avatar_nonce;
-      let avatar_mime = draft.avatar_mime;
-      if (avatarFile) {
-        // 1) Лёгкое сжатие "как в Telegram" (WebP Q82, ≤512px).
-        const compressed = await compressAvatar(avatarFile);
-        // 2) Шифрование до загрузки (AES-256-GCM, ключ в Rust).
-        const env = await encryptBlob(compressed);
-        const path = `${draft.id}/avatar-${Date.now()}.enc`;
-        const { error: uploadError } = await supabase.storage
-          .from("avatars")
-          .upload(
-            path,
-            new Blob([base64ToBytes(env.data) as unknown as BlobPart], { type: "application/octet-stream" }),
-            { upsert: true, contentType: "application/octet-stream" },
-          );
-        if (uploadError) throw uploadError;
-        avatar_storage_path = path;
-        avatar_nonce = env.nonce;
-        avatar_mime = compressed.type || "image/webp";
-        avatar_url = null;
-      }
-
+      // 1) Текстовые/настроечные поля сохраняем ОТДЕЛЬНО от аватара:
+      //    avatar-колонки управляются только commit_avatar_update (v2).
       const profilePatch = {
         username: draft.username,
         display_name: draft.display_name,
@@ -1668,10 +1727,6 @@ function ProfileEditor({
         activity_gradient: draft.share_listening_activity ? draft.activity_gradient : null,
         share_listening_activity: draft.share_listening_activity,
         channel_id: draft.channel_id ?? null,
-        avatar_url,
-        avatar_storage_path,
-        avatar_nonce,
-        avatar_mime,
       };
 
       let { error } = await supabase
@@ -1693,15 +1748,57 @@ function ProfileEditor({
 
       if (error) throw error;
 
-      toast.success("Профиль обновлён");
-      onSaved?.({
-        ...draft,
-        avatar_url,
-        avatar_storage_path,
-        avatar_nonce,
-        avatar_mime,
-      });
-      onClose();
+      // Текст уже сохранён. Если аватар не загрузится — откатывать имя/био
+      // нельзя: сообщаем об ошибке аватара и оставляем панель для повтора.
+      if (!avatarFile) {
+        toast.success("Профиль обновлён");
+        onSaved?.({
+          ...draft,
+          avatar_media: draft.avatar_media ?? avatarMetaFromProfileRow(draft),
+        });
+        onClose();
+        return;
+      }
+
+      try {
+        // 2) Аватар: единый сервис Shield Media v2
+        //    (сжатие → draft → encrypt v2 → upload → register key → commit).
+        const media = await uploadAvatarV2({
+          scope: "profile",
+          targetId: draft.id,
+          file: avatarFile,
+        });
+        const serverPatch: Partial<EditableProfile> = {
+          avatar_url: null,
+          avatar_storage_path: media.path,
+          avatar_nonce: media.nonce,
+          avatar_mime: media.mime,
+          avatar_version: media.version,
+          avatar_media_id: media.mediaId,
+          avatar_key_id: media.keyId,
+          avatar_format: 2,
+          avatar_media: media,
+        };
+        setAvatarFile(null);
+        setAvatarPreview((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return null;
+        });
+        setDraft((d) => ({ ...d, ...serverPatch }));
+        onSaved?.({ ...draft, ...serverPatch });
+        toast.success("Профиль и аватар обновлены");
+        onClose();
+      } catch (avatarErr) {
+        console.error("Avatar upload error:", avatarErr);
+        // Сохраняем текст в UI и даём повторить загрузку аватара.
+        onSaved?.({ ...draft });
+        toast.error(
+          `Профиль сохранён, но аватар не обновлён: ${avatarErrorMessage(
+            avatarErr,
+            avatarErr instanceof Error && avatarErr.message ? avatarErr.message : "ошибка загрузки",
+          )}`,
+        );
+      }
     } catch (err) {
       console.error("Profile save error:", err);
       console.error("Full error:", JSON.stringify(err, null, 2));
@@ -1753,7 +1850,7 @@ function ProfileEditor({
                 onClick={() => fileInputRef.current?.click()}
                 className="group relative w-[92px] h-[92px] rounded-full overflow-hidden bg-muted border-4 border-[#0a0a0d] flex items-center justify-center font-bold text-4xl text-primary"
               >
-                {avatarPreview ? <img src={avatarPreview} className="w-full h-full object-cover" alt="" /> : <SecureAvatar src={profile.avatar_url} bucket="avatars" path={draft.avatar_storage_path} nonce={draft.avatar_nonce} mime={draft.avatar_mime} className="w-full h-full object-cover" fallback={safeChar(draft.display_name)} />}
+                {avatarPreview ? <img src={avatarPreview} className="w-full h-full object-cover" alt="" /> : <SecureAvatar src={draft.avatar_url} bucket="avatars" path={draft.avatar_storage_path} nonce={draft.avatar_nonce} mime={draft.avatar_mime} media={draft.avatar_media ?? avatarMetaFromProfileRow(draft)} allowLegacyV1 className="w-full h-full object-cover" fallback={safeChar(draft.display_name)} />}
                 <div className="absolute inset-0 bg-background/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                   <Camera className="w-5 h-5" />
                 </div>
@@ -1762,6 +1859,12 @@ function ProfileEditor({
 
             <input ref={fileInputRef} type="file" accept="image/*" hidden onChange={handleAvatarPick} />
           </div>
+
+          {legacyHint && !avatarPreview && (
+            <div className="mx-5 mt-3 rounded-2xl border border-amber-400/20 bg-amber-400/10 px-3 py-2 text-[12px] text-amber-200/90">
+              Старый аватар не удалось перенести автоматически — выберите файл заново.
+            </div>
+          )}
 
           <AnimatePresence>
             {bgPickerOpen && (

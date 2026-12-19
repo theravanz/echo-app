@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed — Profile editor separates text saving from v2 avatar publishing
+
+- **`components/echo/app/profile-edit-panel.tsx`**:
+  - text/profile fields are saved to `profiles` independently from the avatar, so an avatar upload failure no longer reverts a successful name/bio/username change, and a successful upload cannot remain uncommitted;
+  - avatar changes run through the unified `uploadAvatarV2` pipeline (compress → draft → v2 encrypt → immutable upload → register key → commit) and apply only authoritative server metadata to the draft and parent (`onSaved`);
+  - on avatar failure the editor keeps the saved text, shows a distinct toast, and stays open so the user can retry the avatar;
+  - added lazy owner migration for legacy v1/unencrypted avatars: when the old key is available the image is recovered, republished as v2, and the draft/cache are updated; otherwise the editor shows a hint to pick a new file;
+  - `ProfileViewer` and avatar picker render v2 `media` (and own legacy v1 via `allowLegacyV1`), including draft metadata while editing;
+  - `settings/views/profile-view.tsx` maps row/`user_metadata` avatar fields into `EditableProfile` and forwards the full patch (including v2 fields) to `onUpdateUser`.
+
 ### Added — Shield Media v2 avatar rendering and legacy v1 isolation
 
 - **`SecureImage` / `SecureAvatar`** (`components/echo/app/secure-image.tsx`, `secure-avatar.tsx`):
