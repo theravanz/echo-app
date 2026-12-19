@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added — Unified Shield Media v2 avatar upload service
+
+- **`lib/avatar-service.ts`**:
+  - single upload pipeline for profiles and groups: normalize meta → `begin_avatar_update` → v2 encrypt → put ciphertext as a new immutable object (`cacheControl: 31536000`, no upsert; signed upload URL with direct-upload fallback) → `register-media-key` → `commit_avatar_update`;
+  - group commits accept a `prepareGroupCommit` callback that seals fresh group metadata with the new immutable path/nonce before the transactional RPC;
+  - validates authoritative commit metadata (version/mediaId/keyId/path/nonce) and only then invalidates older cached versions via `invalidateAvatarMediaCache(scope, target, version)`;
+  - `normalizeAvatarMediaMeta`, `avatarMetaFromProfileRow`, `avatarMetaFromGroupRow` derive v2 metadata from server rows and keep v1/legacy rows distinct;
+  - `fetchAvatarMediaMeta` refreshes metadata on demand; `avatarErrorMessage` maps permission, cutover, stale-draft, wrap-key, and storage failures to user-facing messages;
+  - `recoverLegacyAvatarBlob` reads own legacy v1 avatars only through secure decryption and unencrypted legacy objects through signed URLs fetched with `no-store`; encrypted v1 never falls back to the raw `src` URL.
+
 ### Added — Shield Media v2: client media API and per-account v3 cache
 
 - **Client media layer** (`lib/media.ts`):
