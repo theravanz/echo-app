@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added — Version-safe avatar synchronization across caches and Realtime
+
+- **Profile cache** (`hooks/echo/profile-cache.ts`):
+  - profiles persist and derive `avatar_media` from v2 row columns; `rememberProfile` and hydration never roll back avatar fields when an incoming response/event has a lower `avatar_version` (other fields still merge);
+  - equal/newer versions replace all avatar fields atomically so stale derived `avatar_media` from a previous version cannot survive; added `getKnownProfileIds` for version reconciliation.
+- **Shared/viewed profile sync** (`hooks/echo/use-profile-details.ts`):
+  - always synchronizes the shared profile cache with the viewed-profile cache and adopts newer avatar metadata from the shared cache;
+  - listens for stale-avatar events, force-rechecks the DB row, and ignores network responses with an older avatar version.
+- **Realtime synchronization** (`hooks/echo/use-realtime.ts`):
+  - subscribes to the `media:avatars` broadcast channel; the `version` event carries only `{ scope, id, version }` and triggers cache invalidation plus a fresh RLS-scoped row read for profiles (and group metadata refresh for groups);
+  - reconciles avatar versions on window focus, network reconnect, Realtime `SUBSCRIBED`, and periodic force-reconnect; skips stale versions and avoids duplicate loops via `notifiedOnly` stale events;
+  - handles `profiles` updates, `groups` updates/deletes, and `group_members`/`group_key_mailbox` changes by invalidating stale group/profile media caches; access tokens are read through refs to avoid stale closures.
+- **App shell integration** (`app/app/page.tsx`):
+  - own profile updates merge avatar fields version-safely, mirror them into `user_metadata`, update the shared cache, and invalidate old media versions;
+  - binds the media cache to the signed-in account on startup/offline boot and primes profile/cache before first render;
+  - `mergeChatPatch` protects chat avatar fields from stale/legacy rollback and clears inherited v2 fields on version transitions; chat/profile list updates propagate v2 metadata into selected chat, call payloads, and FCM/PeerAvatar inputs;
+  - local group/profile commits persist chat snapshots via `persistChatsSnapshot` and update all screens from authoritative server metadata.
+
 ### Added — Shield Media v2 avatar metadata in call signaling
 
 - **Call signaling and incoming-call UI** (`hooks/echo/use-webrtc-call.ts`, `components/echo/app/CallOverlay.tsx`):

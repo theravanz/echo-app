@@ -12,7 +12,7 @@ import { useNotifications } from "@/hooks/echo/use-notifications";
 import { useNotificationSettings } from "@/hooks/echo/use-notification-settings";
 import { useFcm } from "@/hooks/echo/use-fcm";
 import { getFcmToken } from "@/lib/fcm";
-import { useChatList } from "@/hooks/echo/use-chat-list";
+import { useChatList, persistChatsSnapshot } from "@/hooks/echo/use-chat-list";
 import { useChannels } from "@/hooks/echo/use-channels";
 import { useChannelRealtime } from "@/hooks/echo/use-channel-realtime";
 import { useE2EE } from "@/hooks/echo/use-e2ee";
@@ -23,8 +23,9 @@ import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
 import { messageMemoryCache, clearDecryptedMessageCache } from "@/lib/message-memory-cache";
 import { useConnection } from "@/hooks/echo/use-connection";
 import { useProfiles } from "@/hooks/echo/use-profiles";
-import { fetchProfileByUsername, primeProfileCache, rememberProfile } from "@/hooks/echo/profile-cache";
-import { primeMediaCache } from "@/hooks/echo/use-secure-media";
+import { fetchProfileByUsername, getCachedProfile, primeProfileCache, rememberProfile } from "@/hooks/echo/profile-cache";
+import { bindMediaCacheAccount, invalidateAvatarMediaCache } from "@/hooks/echo/use-secure-media";
+import { avatarMetaFromProfileRow } from "@/lib/avatar-service";
 import { saveDevice, generateHWID, getDevices, deleteDevice } from "@/lib/db";
 import { detectDevice } from "@/lib/device-info";
 import dynamic from "next/dynamic";
@@ -61,6 +62,155 @@ const SettingsModal = dynamic(
 
 const QUARANTINE_HOURS = 32;
 
+const OWN_AVATAR_FIELDS = [
+  "avatar_url",
+  "avatar_storage_path",
+  "avatar_nonce",
+  "avatar_mime",
+  "avatar_version",
+  "avatar_media_id",
+  "avatar_key_id",
+  "avatar_format",
+  "avatar_media",
+] as const;
+
+const CHAT_SELECTED_SYNC_FIELDS = [
+  "display_name",
+  ...OWN_AVATAR_FIELDS,
+] as const;
+
+function avatarVersionOf(v: { avatar_version?: number | null } | null | undefined): number {
+  const n = Number(v?.avatar_version ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Совпадают ли все avatar-поля (включая v2-метаданные) у двух объектов. */
+function sameAvatarFields(
+  a: object | null | undefined,
+  b: object | null | undefined,
+): boolean {
+  const ar = a as Record<string, any> | null | undefined;
+  const br = b as Record<string, any> | null | undefined;
+  for (const k of OWN_AVATAR_FIELDS) {
+    if (JSON.stringify(ar?.[k] ?? null) !== JSON.stringify(br?.[k] ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Патч чата с защитой версии аватара: старая/legacy-версия не откатывает
+ * v2-поля, а новая версия без производных полей не оставляет старые
+ * avatar_media/path от предыдущей версии.
+ */
+function mergeChatPatch<T extends Chat>(
+  prev: T,
+  patch: Partial<Chat>,
+): T {
+  const prevVer = avatarVersionOf(prev);
+  const patchVer = Number(patch.avatar_version ?? NaN);
+  const hasVer = Number.isFinite(patchVer);
+  const clean: Record<string, any> = { ...(patch as Record<string, any>) };
+  const hasAvatarPatch = OWN_AVATAR_FIELDS.some((k) =>
+    Object.prototype.hasOwnProperty.call(patch, k),
+  );
+  if (hasAvatarPatch && hasVer && patchVer < prevVer) {
+    for (const k of OWN_AVATAR_FIELDS) delete clean[k];
+  } else if (hasAvatarPatch && hasVer && patchVer > prevVer) {
+    // Новая версия: поля, не пришедшие в патче, не должны унаследоваться
+    // от прошлой версии (иначе release-media-key получит чужие метаданные).
+    for (const k of OWN_AVATAR_FIELDS) {
+      if (k === "avatar_version") continue;
+      if (!Object.prototype.hasOwnProperty.call(patch, k)) clean[k] = null;
+    }
+  } else if (
+    hasAvatarPatch &&
+    !hasVer &&
+    prevVer > 0 &&
+    patch.avatar_format != null &&
+    Number(patch.avatar_format) !== 2
+  ) {
+    for (const k of OWN_AVATAR_FIELDS) delete clean[k];
+  }
+  return { ...prev, ...clean } as T;
+}
+
+/**
+ * Слить обновление своего профиля (из настроек или realtime) в `user`.
+ * Аватар-поля держим и top-level, и в user_metadata (его читают настройки),
+ * а версию аватара не откатываем назад.
+ */
+function mergeOwnUser(
+  prev: UserProfile,
+  patch: Record<string, any>,
+): UserProfile {
+  const prevMeta = (prev.user_metadata ?? {}) as Record<string, any>;
+  const hasMetaPatch =
+    !!patch.user_metadata && typeof patch.user_metadata === "object";
+  const patchMeta = hasMetaPatch
+    ? (patch.user_metadata as Record<string, any>)
+    : null;
+  const prevVer =
+    Math.max(
+      Number(prev.avatar_version ?? 0),
+      Number(prevMeta.avatar_version ?? 0),
+    ) || 0;
+
+  const topPatch: Record<string, any> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === "user_metadata" || v === undefined) continue;
+    topPatch[k] = v;
+  }
+
+  const avatarCandidate: Record<string, any> = {};
+  for (const k of OWN_AVATAR_FIELDS) {
+    if (patchMeta && patchMeta[k] !== undefined) avatarCandidate[k] = patchMeta[k];
+    if (topPatch[k] !== undefined) avatarCandidate[k] = topPatch[k];
+  }
+  const hasAvatarPatch = Object.keys(avatarCandidate).length > 0;
+  const incomingVer = Number(avatarCandidate.avatar_version ?? NaN);
+  const acceptAvatar =
+    !hasAvatarPatch || !Number.isFinite(incomingVer) || incomingVer >= prevVer;
+
+  const cleanTop = { ...topPatch };
+  const cleanMeta: Record<string, any> = patchMeta ? { ...patchMeta } : {};
+  if (!acceptAvatar) {
+    for (const k of OWN_AVATAR_FIELDS) {
+      delete cleanTop[k];
+      delete cleanMeta[k];
+    }
+  } else if (hasAvatarPatch) {
+    for (const k of OWN_AVATAR_FIELDS) {
+      if (avatarCandidate[k] !== undefined) {
+        cleanTop[k] = avatarCandidate[k];
+        cleanMeta[k] = avatarCandidate[k];
+      }
+    }
+  }
+
+  // Полная строка profiles (без user_metadata) зеркалится в user_metadata —
+  // так же, как при инициализации приложения.
+  if (!hasMetaPatch) {
+    for (const [k, v] of Object.entries(cleanTop)) {
+      if (v !== undefined) cleanMeta[k] = v;
+    }
+  }
+
+  const nextMeta = { ...prevMeta, ...cleanMeta };
+  const next = {
+    ...prev,
+    ...cleanTop,
+    user_metadata: nextMeta,
+  } as UserProfile & Record<string, any>;
+  for (const k of OWN_AVATAR_FIELDS) {
+    if (next[k] === undefined && nextMeta[k] !== undefined) {
+      next[k] = nextMeta[k];
+    }
+  }
+  return next as UserProfile;
+}
+
 // --- Main Application Content ---
 
 function EchoAppContent() {
@@ -84,7 +234,46 @@ function EchoAppContent() {
   const [quarantineTime, setQuarantineTime] = useState("");
   const [currentHwid, setCurrentHwid] = useState("");
   const userRef = useRef<UserProfile | null>(null);
+  userRef.current = user;
   const originalChatRef = useRef<Chat | null>(null);
+
+  // Применить авторитетное обновление своего профиля (локальный commit,
+  // realtime-событие, настройки): обновляем user + общий кэш и освобождаем
+  // кэш старых версий аватара.
+  const applyOwnUserUpdate = useCallback((patch: Record<string, any>) => {
+    if (!patch) return;
+    const prev = userRef.current;
+    if (!prev) {
+      if (patch.id) {
+        const next = patch as UserProfile;
+        userRef.current = next;
+        setUser(next);
+      }
+      return;
+    }
+    const merged = mergeOwnUser(prev, patch);
+    const avatarChanged =
+      avatarVersionOf(prev) !== avatarVersionOf(merged) ||
+      !sameAvatarFields(prev, merged);
+    userRef.current = merged;
+    setUser(merged);
+    if (merged.id) {
+      rememberProfile(merged);
+      if (avatarChanged) {
+        const avatarVer = avatarVersionOf(merged);
+        void invalidateAvatarMediaCache(
+          "profile",
+          merged.id,
+          avatarVer > 0 ? avatarVer : undefined,
+        );
+      }
+    }
+  }, []);
+
+  // Привязка медиа-кэша к аккаунту (при смене пользователя — очистка).
+  useEffect(() => {
+    void bindMediaCacheAccount(user?.id ?? null);
+  }, [user?.id]);
 
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(false); 
 
@@ -95,6 +284,8 @@ function EchoAppContent() {
   const { connectionStatus, setConnectionStatus } = useConnection(() => reconnectRef.current());
 
   const { chats, setChats, chatsFetchError, fetchChats, selectedChat, setSelectedChat, selectedChatRef, drafts, saveDraft, onlineUsers } = useChatList(user, connectionStatus);
+  const chatsRef = useRef<Chat[]>(chats);
+  chatsRef.current = chats;
 
   // ─── Публичные каналы (Phase 5) ───
   // Каналы живут отдельно от E2E-списка: свой источник (echo-channel-service),
@@ -203,6 +394,11 @@ function EchoAppContent() {
         avatar_storage_path: profile.avatar_storage_path ?? null,
         avatar_nonce: profile.avatar_nonce ?? null,
         avatar_mime: profile.avatar_mime ?? null,
+        avatar_version: profile.avatar_version ?? null,
+        avatar_media_id: profile.avatar_media_id ?? null,
+        avatar_key_id: profile.avatar_key_id ?? null,
+        avatar_format: profile.avatar_format ?? null,
+        avatar_media: profile.avatar_media ?? null,
         bio: profile.bio,
         public_key: profile.public_key,
         lastMessage: null,
@@ -536,6 +732,11 @@ const setEditingMessageSafe = (msg: any) => {
             avatar_storage_path: profile.avatar_storage_path ?? null,
             avatar_nonce: profile.avatar_nonce ?? null,
             avatar_mime: profile.avatar_mime ?? null,
+            avatar_version: profile.avatar_version ?? null,
+            avatar_media_id: profile.avatar_media_id ?? null,
+            avatar_key_id: profile.avatar_key_id ?? null,
+            avatar_format: profile.avatar_format ?? null,
+            avatar_media: profile.avatar_media ?? null,
             last_seen: (profile as any).last_seen || null,
             bio: profile.bio || undefined,
             public_key: profile.public_key || undefined,
@@ -670,6 +871,7 @@ const setEditingMessageSafe = (msg: any) => {
         peerAvatarPath: selectedChat.avatar_storage_path ?? null,
         peerAvatarNonce: selectedChat.avatar_nonce ?? null,
         peerAvatarMime: selectedChat.avatar_mime ?? null,
+        peerAvatarMedia: selectedChat.avatar_media ?? null,
         peerAccent: selectedChat.avatar_color || null,
         withVideo,
       });
@@ -679,6 +881,8 @@ const setEditingMessageSafe = (msg: any) => {
       // Edge-функция сама находит токен получателя в device_tokens (RLS-обход).
       try {
         const roomId = deriveRoomId(user.id, selectedChat.id);
+        const ownAvatarMedia =
+          user.avatar_media ?? avatarMetaFromProfileRow(user);
         supabase.functions
           .invoke("send-call-push", {
             body: {
@@ -690,6 +894,9 @@ const setEditingMessageSafe = (msg: any) => {
               caller_avatar_path: user.avatar_storage_path || "",
               caller_avatar_nonce: user.avatar_nonce || "",
               caller_avatar_mime: user.avatar_mime || "",
+              caller_avatar_media: ownAvatarMedia
+                ? JSON.stringify(ownAvatarMedia)
+                : "",
             },
           })
           .then((res) => {
@@ -843,7 +1050,6 @@ useEffect(() => {
       // Кэш профилей и медиа (SQLCipher) — прогреваем параллельно с сессией,
       // чтобы панели/упоминания/аватарки были готовы к первому рендеру.
       void primeProfileCache();
-      const mediaPrime = primeMediaCache();
 
       // 1. Мгновенно читаем localStorage до проверки сессии
       let isOffline = false;
@@ -877,14 +1083,20 @@ useEffect(() => {
       if (isOffline) {
         const offlineUserId = getOfflineUserId();
         if (offlineUserId && isMounted) {
-          // Прогрев L0-кэша аватарок из SQLCipher до рендера списка чатов:
-          // офлайн-аватарки появляются сразу, без сети и мигания заглушкой.
-          await mediaPrime;
+          // Привязываем медиа-кэш к аккаунту и прогреваем L0-кэш аватарок из
+          // SQLCipher до рендера списка чатов: офлайн-аватарки появляются
+          // сразу, без сети и мигания заглушкой.
+          await bindMediaCacheAccount(offlineUserId);
           if (!isMounted) return;
-          const offlineUser: UserProfile = {
-            id: offlineUserId,
-            user_metadata: {},
-          } as unknown as UserProfile;
+          await primeProfileCache();
+          if (!isMounted) return;
+          const cachedOwn = getCachedProfile(offlineUserId);
+          const offlineUser: UserProfile =
+            cachedOwn ??
+            ({
+              id: offlineUserId,
+              user_metadata: {},
+            } as unknown as UserProfile);
           setUser(offlineUser);
           userRef.current = offlineUser;
           await fetchChats(offlineUserId);
@@ -924,13 +1136,19 @@ useEffect(() => {
       ensureSupabaseSessionFresh().catch(e => console.warn('[SupabaseAuth] init refresh rejected:', e));
 
       // ═══ CACHE-FIRST: сначала БД, потом сеть ═══
-      // 0) Дожидаемся прогрева L0-кэша аватарок из SQLCipher до первого
-      //    рендера списка/профиля — аватарки появляются синхронно без мигания.
-      await mediaPrime;
+      // 0) Привязываем кэш аватарок к аккаунту и дожидаемся прогрева
+      //    L0-кэша из SQLCipher до первого рендера списка/профиля.
+      await bindMediaCacheAccount(session.user.id);
       if (!isMounted) return;
 
-      // 1) Юзер — из локальной сессии, мгновенно (без сетевого запроса профиля).
-      const sessionUser = session.user as UserProfile;
+      // 1) Юзер — из локальной сессии + кэша профиля (v2-аватар), мгновенно.
+      await primeProfileCache();
+      if (!isMounted) return;
+      const sessionBase = session.user as UserProfile;
+      const cachedOwn = getCachedProfile(session.user.id);
+      const sessionUser = cachedOwn
+        ? mergeOwnUser(sessionBase, cachedOwn as Record<string, any>)
+        : sessionBase;
       if (isMounted) {
         setUser(sessionUser);
         userRef.current = sessionUser;
@@ -955,12 +1173,29 @@ useEffect(() => {
           .eq('id', session.user.id)
           .abortSignal(profileAbort.signal)
           .maybeSingle();
-        userData = { ...session.user, user_metadata: { ...session.user.user_metadata, ...(profile || {}) } } as UserProfile;
         // Свой профиль — в общий кэш (аватар/имя доступны офлайн).
         if (profile?.id) rememberProfile(profile as UserProfile);
+        const normalizedProfile = profile?.id
+          ? (getCachedProfile(profile.id) ?? profile)
+          : null;
+        userData = normalizedProfile
+          ? mergeOwnUser(sessionUser, normalizedProfile as Record<string, any>)
+          : sessionUser;
         if (isMounted) {
           setUser(userData);
           userRef.current = userData;
+        }
+        if (
+          userData.id &&
+          (avatarVersionOf(userData) !== avatarVersionOf(sessionUser) ||
+            !sameAvatarFields(sessionUser, userData))
+        ) {
+          const nextVer = avatarVersionOf(userData);
+          void invalidateAvatarMediaCache(
+            "profile",
+            userData.id,
+            nextVer > 0 ? nextVer : undefined,
+          );
         }
       } catch (e) {
         console.warn('[App] profile fetch failed, using local session:', e);
@@ -1179,7 +1414,25 @@ useRealtime({
       : m)),
   onFetchChats: () => { if (user) fetchChats(user.id); },
   onNotifyMessage: (senderId, content, currentChatId) => notifyNewMessage(senderId, content, currentChatId),
+  onOwnProfileUpdated: (fresh) => {
+    applyOwnUserUpdate(fresh as Record<string, any>);
+  },
 });
+
+useEffect(() => {
+  setSelectedChat((prev) => {
+    if (!prev) return prev;
+    const updated = chats.find((c) => c.id === prev.id && c.type === prev.type);
+    if (!updated) return prev;
+    const merged = mergeChatPatch(prev, updated);
+    const same = CHAT_SELECTED_SYNC_FIELDS.every((k) => {
+      const a = (prev as unknown as Record<string, unknown>)[k] ?? null;
+      const b = (merged as unknown as Record<string, unknown>)[k] ?? null;
+      return JSON.stringify(a) === JSON.stringify(b);
+    });
+    return same ? prev : merged;
+  });
+}, [chats, setSelectedChat]);
 
 // === Fetch messages when switching chats ===
 useEffect(() => {
@@ -1257,6 +1510,11 @@ useEffect(() => {
             avatar_storage_path: prof.avatar_storage_path ?? null,
             avatar_nonce: prof.avatar_nonce ?? null,
             avatar_mime: prof.avatar_mime ?? null,
+            avatar_version: prof.avatar_version ?? null,
+            avatar_media_id: prof.avatar_media_id ?? null,
+            avatar_key_id: prof.avatar_key_id ?? null,
+            avatar_format: prof.avatar_format ?? null,
+            avatar_media: prof.avatar_media ?? null,
           } as Chat]))}
           onSelectChat={(chat) => {
             if (chat.type === "channel" && chat.channel) {
@@ -1397,8 +1655,42 @@ useEffect(() => {
             if (chat) setSelectedChat(chat);
           }}
           onChatUpdated={(chatId, patch) => {
-            setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, ...patch } : c)));
-            setSelectedChat((prev) => (prev && prev.id === chatId ? { ...prev, ...patch } : prev));
+            if (!chatId || !patch) return;
+            const prevChats = chatsRef.current;
+            const prevChat =
+              prevChats.find((c) => c.id === chatId) ??
+              (selectedChatRef.current?.id === chatId
+                ? selectedChatRef.current
+                : null);
+            if (!prevChat) return;
+            const nextChat = mergeChatPatch(prevChat, patch);
+            const avatarChanged =
+              avatarVersionOf(prevChat) !== avatarVersionOf(nextChat) ||
+              !sameAvatarFields(prevChat, nextChat);
+            if (avatarChanged) {
+              const nextVer = avatarVersionOf(nextChat);
+              void invalidateAvatarMediaCache(
+                nextChat.type === "group" ? "group" : "profile",
+                chatId,
+                nextVer > 0 ? nextVer : undefined,
+              );
+            }
+            const inList = prevChats.some((c) => c.id === chatId);
+            const nextChats = inList
+              ? prevChats.map((c) => (c.id === chatId ? nextChat : c))
+              : prevChats;
+            if (inList) {
+              chatsRef.current = nextChats;
+              setChats(nextChats);
+              if (userRef.current?.id) {
+                void persistChatsSnapshot(userRef.current.id, nextChats).catch(
+                  (e) => console.warn("[CHAT-CACHE] persist chat update failed:", e),
+                );
+              }
+            }
+            setSelectedChat((prev) =>
+              prev && prev.id === chatId ? mergeChatPatch(prev, patch) : prev,
+            );
           }}
           onChatRemoved={(chatId) => {
             messageMemoryCache.delete(chatId);
@@ -1438,7 +1730,7 @@ useEffect(() => {
               onClose={() => setIsSettingsOpen(false)}
               isQuarantined={isQuarantined}
               quarantineTime={quarantineTime}
-              onUpdateUser={(patch) => setUser(prev => prev ? { ...prev, ...patch } : prev)}
+              onUpdateUser={applyOwnUserUpdate}
             />
           </motion.div>
         )}
@@ -1516,11 +1808,13 @@ useEffect(() => {
         selectedChatPeerAvatarPath={selectedChat?.avatar_storage_path ?? null}
         selectedChatPeerAvatarNonce={selectedChat?.avatar_nonce ?? null}
         selectedChatPeerAvatarMime={selectedChat?.avatar_mime ?? null}
+        selectedChatPeerAvatarMedia={selectedChat?.avatar_media ?? null}
         currentUserName={user?.display_name || user?.username || null}
         currentUserAvatar={user?.avatar_url || null}
         currentUserAvatarPath={user?.avatar_storage_path ?? null}
         currentUserAvatarNonce={user?.avatar_nonce ?? null}
         currentUserAvatarMime={user?.avatar_mime ?? null}
+        currentUserAvatarMedia={user?.avatar_media ?? null}
       />
     </div>
   );

@@ -1,6 +1,8 @@
 // hooks/echo/use-profile-details.ts
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { supabase } from "@/lib/supabase";
+import { avatarMetaFromProfileRow } from "@/lib/avatar-service";
+import { AVATAR_META_STALE_EVENT } from "./use-secure-media";
 import { cacheGetBounded, cacheSetBounded } from "./chat-cache";
 import { getCachedProfile, primeProfileCache, rememberProfile } from "./profile-cache";
 import type { ViewedProfile } from "@/components/echo/app/profile-view-panel";
@@ -20,6 +22,11 @@ function toViewedProfile(p: any, channel: any, gifts: any[], pubs: any[]): Viewe
     avatar_storage_path: p.avatar_storage_path,
     avatar_nonce: p.avatar_nonce,
     avatar_mime: p.avatar_mime,
+    avatar_version: p.avatar_version ?? null,
+    avatar_media_id: p.avatar_media_id ?? null,
+    avatar_key_id: p.avatar_key_id ?? null,
+    avatar_format: p.avatar_format ?? null,
+    avatar_media: p.avatar_media ?? avatarMetaFromProfileRow(p),
     avatar_color: p.avatar_color,
     bio: p.bio,
     background: p.background,
@@ -58,8 +65,30 @@ async function loadProfileDetails(userId: string): Promise<ViewedProfile | null>
   if (!p) return null;
   // Профиль дублируем в общий кэш: тот же человек в списке чатов,
   // упоминаниях и групповых отправителях больше не будет запрашиваться.
+  // rememberProfile сам защищает от отката avatar_version и нормализует media.
   rememberProfile(p);
-  return toViewedProfile(p, channel, gifts ?? [], pubs ?? []);
+  const merged = getCachedProfile(p.id) ?? p;
+  return toViewedProfile(merged, channel, gifts ?? [], pubs ?? []);
+}
+
+function avatarVer(p: { avatar_version?: number | null } | null | undefined): number {
+  const n = Number(p?.avatar_version ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function mergeSharedProfile(prev: ViewedProfile, next: any): ViewedProfile {
+  const base = toViewedProfile(next, null, prev.gifts, prev.publications);
+  return {
+    ...base,
+    is_online: prev.is_online,
+    last_seen_label: prev.last_seen_label,
+    channel_name: prev.channel_name,
+    channel_username: prev.channel_username,
+    channel_subscribers: prev.channel_subscribers,
+    gifts: prev.gifts,
+    publications: prev.publications,
+    stories: prev.stories,
+  };
 }
 
 /**
@@ -72,6 +101,29 @@ async function loadProfileDetails(userId: string): Promise<ViewedProfile | null>
 export function useProfileDetails(userId: string | null) {
   const [profile, setProfile] = useState<ViewedProfile | null>(null);
   const [loading, setLoading] = useState(false);
+  const [tick, setTick] = useState(0);
+  const forceNextRef = useRef(false);
+
+  // Событие «метаданные аватара устарели» (403/новая версия): сверяем
+  // общий кэш профилей и перечитываем строку, не откатывая версию.
+  useEffect(() => {
+    if (!userId) return;
+    const onStale = (event: Event) => {
+      const detail = (event as CustomEvent<{ scope?: string; targetId?: string }>).detail;
+      if (detail?.scope !== "profile" || detail?.targetId !== userId) return;
+      const shared = getCachedProfile(userId);
+      const current = memoryCache.get(userId)?.profile ?? null;
+      if (shared && avatarVer(shared) >= avatarVer(current)) {
+        const next = current ? mergeSharedProfile(current, shared) : toViewedProfile(shared, null, [], []);
+        memoryCache.set(userId, { profile: next, at: memoryCache.get(userId)?.at ?? 0 });
+        setProfile(next);
+      }
+      forceNextRef.current = true;
+      setTick((t) => t + 1);
+    };
+    window.addEventListener(AVATAR_META_STALE_EVENT, onStale);
+    return () => window.removeEventListener(AVATAR_META_STALE_EVENT, onStale);
+  }, [userId]);
 
   useEffect(() => {
     if (!userId) {
@@ -81,6 +133,8 @@ export function useProfileDetails(userId: string | null) {
     }
     let cancelled = false;
     const cacheKey = `${VIEWED_PROFILE_PREFIX}${userId}`;
+    const forceNetwork = forceNextRef.current;
+    forceNextRef.current = false;
 
     (async () => {
       // 1. Память — отдаём сразу, без мигания пустой панелью.
@@ -115,30 +169,55 @@ export function useProfileDetails(userId: string | null) {
 
       if (cancelled) return;
 
-      // 2.5. Общий кэш профилей: если человек есть в списке чатов, его
-      // профиль уже сохранён (в т.ч. в SQLCipher) — показываем базовые
-      // данные сразу, даже офлайн, не дожидаясь сети.
-      if (!memoryCache.has(userId)) {
-        try {
-          await primeProfileCache();
-          if (cancelled) return;
-          const shared = getCachedProfile(userId);
-          if (shared) {
+      // 2.5. Общий кэш профилей: синхронизируем ВСЕГДА, даже если в памяти
+      // уже есть просмотренный профиль. Иначе после смены аватара на другом
+      // устройстве старый viewed-кэш с свежим TTL перекрывал бы более новую
+      // версию из profile-cache (list/realtime обновили только его).
+      try {
+        await primeProfileCache();
+        if (cancelled) return;
+        const shared = getCachedProfile(userId);
+        if (shared) {
+          const current = memoryCache.get(userId)?.profile ?? null;
+          if (!current) {
             const seeded = toViewedProfile(shared, null, [], []);
             memoryCache.set(userId, { profile: seeded, at: 0 });
             setProfile(seeded);
             setLoading(false);
+          } else if (avatarVer(shared) > avatarVer(current)) {
+            // Берём только avatar-поля (остальные поля viewed-профиля могут
+            // быть свежее, чем частичный/старый снимок из общего кэша).
+            const next: ViewedProfile = {
+              ...current,
+              avatar_url: shared.avatar_url ?? null,
+              avatar_storage_path: shared.avatar_storage_path ?? null,
+              avatar_nonce: shared.avatar_nonce ?? null,
+              avatar_mime: shared.avatar_mime ?? null,
+              avatar_version: shared.avatar_version ?? null,
+              avatar_media_id: shared.avatar_media_id ?? null,
+              avatar_key_id: shared.avatar_key_id ?? null,
+              avatar_format: shared.avatar_format ?? null,
+              avatar_media:
+                shared.avatar_media ?? avatarMetaFromProfileRow(shared),
+            };
+            const at = Date.now();
+            memoryCache.set(userId, { profile: next, at });
+            setProfile(next);
+            void cacheSetBounded(
+              cacheKey,
+              JSON.stringify({ profile: next, at }),
+            ).catch(() => {});
           }
-        } catch {
-          /* ignore — ниже попробуем сеть */
         }
+      } catch {
+        /* ignore — ниже попробуем сеть */
       }
 
       if (cancelled) return;
 
-      // 3. Свежесть: моложе TTL — сеть не трогаем.
+      // 3. Свежесть: моложе TTL — сеть не трогаем (кроме force-сверки).
       const at = memoryCache.get(userId)?.at ?? 0;
-      const hasFresh = Date.now() - at < VIEWED_TTL_MS;
+      const hasFresh = !forceNetwork && Date.now() - at < VIEWED_TTL_MS;
       if (hasFresh) {
         setLoading(false);
         return;
@@ -171,6 +250,16 @@ export function useProfileDetails(userId: string | null) {
         return;
       }
 
+      // Не применяем ответ с версией аватара меньше уже известной.
+      const knownVer = Math.max(
+        avatarVer(memoryCache.get(userId)?.profile),
+        avatarVer(getCachedProfile(userId)),
+      );
+      if (avatarVer(fresh) < knownVer) {
+        setLoading(false);
+        return;
+      }
+
       memoryCache.set(userId, { profile: fresh, at: Date.now() });
       setProfile(fresh);
       setLoading(false);
@@ -183,7 +272,7 @@ export function useProfileDetails(userId: string | null) {
     return () => {
       cancelled = true;
     };
-  }, [userId]);
+  }, [userId, tick]);
 
   return { profile, loading };
 }

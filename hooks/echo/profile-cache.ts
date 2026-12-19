@@ -23,12 +23,56 @@
 import { supabase } from "@/lib/supabase";
 import { cacheGetBounded, cacheSet } from "./chat-cache";
 import type { UserProfile } from "./types";
+import { avatarMetaFromProfileRow } from "@/lib/avatar-service";
 
 const STORE_KEY = "echo_profiles_cache_v1";
 const DEFAULT_MAX_AGE_MS = 30 * 60 * 1000; // 30 минут
 const MAX_ENTRIES = 500;
 
 type Entry = { p: UserProfile; at: number };
+
+const AVATAR_VERSION_FIELDS = [
+  "avatar_url",
+  "avatar_storage_path",
+  "avatar_nonce",
+  "avatar_mime",
+  "avatar_version",
+  "avatar_media_id",
+  "avatar_key_id",
+  "avatar_format",
+  "avatar_media",
+] as const;
+
+function avatarVersionOf(p?: UserProfile | null): number {
+  const n = Number(p?.avatar_version ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+const AVATAR_ROW_FIELDS = [
+  "avatar_format",
+  "avatar_version",
+  "avatar_media_id",
+  "avatar_key_id",
+  "avatar_storage_path",
+  "avatar_nonce",
+  "avatar_mime",
+] as const;
+
+/** Нормализуем v2-производные поля профиля (avatar_media строится из строки). */
+function normalizeProfile(profile: UserProfile): UserProfile {
+  const next: UserProfile = { ...profile };
+  // Частичный/слитый профиль без колонок строки аватара не должен
+  // обнулять уже известные v2-метаданные.
+  const hasRowFields = AVATAR_ROW_FIELDS.some(
+    (k) => (next as unknown as Record<string, unknown>)[k] !== undefined,
+  );
+  if (hasRowFields) {
+    next.avatar_media = avatarMetaFromProfileRow(next);
+  } else if (next.avatar_media === undefined) {
+    next.avatar_media = null;
+  }
+  return next;
+}
 
 const memory = new Map<string, Entry>();
 const usernameIndex = new Map<string, string>();
@@ -63,7 +107,33 @@ async function hydrate(): Promise<void> {
           // читала SQLCipher: свежие поля важнее, но сохранённые extras
           // (bio/status/activity) не теряем.
           const existing = memory.get(id);
-          const merged = existing ? { ...entry.p, ...existing.p } : entry.p;
+          const incoming = normalizeProfile(entry.p);
+          let merged: UserProfile;
+          if (existing) {
+            const exVer = avatarVersionOf(existing.p);
+            const inVer = avatarVersionOf(incoming);
+            if (exVer > inVer) {
+              // Из SQLCipher пришла старая версия — не откатываем аватар.
+              const { avatar_url: _u, avatar_storage_path: _p, avatar_nonce: _n,
+                avatar_mime: _m, avatar_version: _v, avatar_media_id: _mi,
+                avatar_key_id: _k, avatar_format: _f, avatar_media: _am,
+                ...incomingRest } = incoming;
+              void _u; void _p; void _n; void _m; void _v; void _mi; void _k; void _f; void _am;
+              merged = { ...incomingRest, ...existing.p };
+            } else {
+              merged = { ...incoming, ...existing.p, avatar_media: incoming.avatar_media };
+              // Для равной/более новой версии из персиста берём аватар из incoming
+              // (existing мог быть заполнен только что устаревшим частичным ответом).
+              if (inVer > exVer) {
+                for (const k of AVATAR_VERSION_FIELDS) {
+                  (merged as unknown as Record<string, unknown>)[k] = (incoming as unknown as Record<string, unknown>)[k];
+                }
+              }
+            }
+          } else {
+            merged = incoming;
+          }
+          merged = normalizeProfile(merged);
           const at = Math.max(existing?.at ?? 0, Number(entry.at) || 0);
           memory.set(id, { p: merged, at });
           const uname = normalizeUsername(merged.username);
@@ -137,12 +207,24 @@ export function rememberProfile(profile?: UserProfile | null, opts: RememberOpti
   for (const [k, v] of Object.entries(profile)) {
     if (v !== undefined) incoming[k] = v;
   }
-  const merged = { ...(prevEntry?.p ?? {}), ...incoming } as UserProfile;
+  // Защита от отката версии аватара: ответ/событие со старой версией
+  // не могут перезаписать уже известный v2-аватар (или его v1-указатели).
+  if (prevEntry) {
+    const prevVer = avatarVersionOf(prevEntry.p);
+    const inVer = avatarVersionOf(profile);
+    if (inVer < prevVer) {
+      for (const k of AVATAR_VERSION_FIELDS) delete incoming[k];
+      // Если это было чисто аватарное событие — выходим без обновления at.
+      if (Object.keys(incoming).length === 0) return;
+    }
+  }
+  const merged = normalizeProfile({ ...(prevEntry?.p ?? {}), ...incoming } as UserProfile);
   const changed =
     !prevEntry ||
     Object.entries(incoming).some(
       ([k, v]) => (prevEntry.p as unknown as Record<string, unknown>)[k] !== v,
-    );
+    ) ||
+    JSON.stringify(prevEntry.p.avatar_media ?? null) !== JSON.stringify(merged.avatar_media ?? null);
 
   const at = opts.touch === false ? (prevEntry?.at ?? 0) : Date.now();
   memory.set(merged.id, { p: merged, at });
@@ -167,6 +249,11 @@ export function getCachedProfile(id?: string | null): UserProfile | null {
   return memory.get(id)?.p ?? null;
 }
 
+/** id всех профилей, известных кэшу (для сверки avatar_version). */
+export function getKnownProfileIds(): string[] {
+  return Array.from(memory.keys());
+}
+
 /** Синхронно по username (без @, case-insensitive). */
 export function getCachedProfileByUsername(username?: string | null): UserProfile | null {
   const uname = normalizeUsername(username);
@@ -185,8 +272,9 @@ async function loadProfilesByIds(
     const base = supabase.from("profiles").select("*").in("id", ids);
     const { data, error } = signal ? await base.abortSignal(signal) : await base;
     if (error) throw error;
-    rememberProfiles((data ?? []) as UserProfile[]);
-    for (const p of (data ?? []) as UserProfile[]) out.set(p.id, p);
+    const normalized = ((data ?? []) as UserProfile[]).map(normalizeProfile);
+    rememberProfiles(normalized);
+    for (const p of normalized) out.set(p.id, p);
   } catch (e) {
     // Офлайн/таймаут: отдаём то, что уже лежит в кэше.
     console.warn("[PROFILE-CACHE] batch fetch failed:", e);
@@ -322,8 +410,9 @@ export async function fetchProfileByUsername(
       let found = await lookup(uname);
       if (!found && raw !== uname) found = await lookup(raw);
       if (found) {
-        rememberProfile(found);
-        return found;
+        const normalized = normalizeProfile(found);
+        rememberProfile(normalized);
+        return getCachedProfile(normalized.id) ?? normalized;
       }
       return null;
     } catch (e) {
