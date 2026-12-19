@@ -4,82 +4,106 @@
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { AnimatePresence } from 'framer-motion';
-import { supabase } from '@/lib/supabase';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import WelcomeScreen from './components/WelcomeScreen';
 import { STARTUP_BG } from '@/lib/startup-bg';
+import { resolveLocalIdentity } from '@/lib/db';
+
+/** Небольшой таймаут get_current, чтобы D-Bus-зависание не держало старт. */
+const DEEP_LINK_BOOTSTRAP_TIMEOUT_MS = 1500;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function getInitialDeepLinkUsername(): Promise<string | null> {
+  try {
+    const deepLinkUrls = await withTimeout(
+      invoke<string[]>('plugin:deep-link|get_current'),
+      DEEP_LINK_BOOTSTRAP_TIMEOUT_MS,
+    );
+    if (deepLinkUrls && deepLinkUrls.length > 0) {
+      const match = deepLinkUrls[0].match(/echomes:\/\/(?:@)?(.+)$/);
+      if (match && match[1]) return match[1];
+    }
+  } catch {
+    // Плагин недоступен, cold start без ссылки, или таймаут
+  }
+  return null;
+}
+
+type BootstrapState =
+  | { kind: 'booting' }
+  | { kind: 'welcome' }
+  | { kind: 'uncertain'; error?: string };
 
 export default function Home() {
   const router = useRouter();
-  const [showWelcome, setShowWelcome] = useState(false);
+  const [bootstrap, setBootstrap] = useState<BootstrapState>({ kind: 'booting' });
+  const [attempt, setAttempt] = useState(0);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    let cancelled = false;
+
     const init = async () => {
-      let shouldShowWelcome = true;
+      // Deep-link и локальная личность определяются параллельно.
+      // resolveLocalIdentity() не ходит в сеть и не вызывает auth.getSession().
+      const [deepLinkUsername, identity] = await Promise.all([
+        getInitialDeepLinkUsername(),
+        resolveLocalIdentity(),
+      ]);
+      if (cancelled || !isMountedRef.current) return;
 
-      // 1. Проверка сессии. В supabase-js v2.108+ getSession() читает
-      //    localStorage синхронно — быстро. Но если токен истёк и
-      //    autoRefreshToken пытается его обновить, сетевой запрос
-      //    может подвиснуть. Оборачиваем в таймаут 5с.
-      let hasSession = false;
-      try {
-        const result = await Promise.race([
-          supabase.auth.getSession(),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('auth timeout')), 5000),
-          ),
-        ]);
-        hasSession = !!result.data?.session;
-      } catch (error) {
-        console.error('Auth check error:', error);
+      // Неопределённость (SQLCipher timeout/IPC error) — не «нет сессии»:
+      // остаёмся на тёмном экране с повтором, не уводим на /auth.
+      if (identity.source === 'error') {
+        console.warn('[Bootstrap] local identity unresolved:', identity.error);
+        setBootstrap({ kind: 'uncertain', error: identity.error });
+        return;
       }
 
-      // 2. ВСЕГДА проверяем deep-link (до решения о роутинге).
-      //    На Linux invoke('plugin:deep-link|get_current') может
-      //    зависнуть на D-Bus — таймаут 3с спасает от вечного чёрного экрана.
-      let deepLinkUsername: string | null = null;
-      try {
-        const deepLinkUrls = await Promise.race([
-          invoke<string[]>('plugin:deep-link|get_current'),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('deep-link timeout')), 3000),
-          ),
-        ]);
-        if (deepLinkUrls && deepLinkUrls.length > 0) {
-          const url = deepLinkUrls[0];
-          const match = url.match(/echomes:\/\/(?:@)?(.+)$/);
-          if (match && match[1]) deepLinkUsername = match[1];
-        }
-      } catch {
-        // Плагин недоступен, cold start без ссылки, или таймаут
-      }
+      const userId = identity.userId;
 
-      // 3. Маршрутизация: deep-link имеет приоритет.
-      //    replace — чтобы кнопка «Назад» не возвращала на стартовый `/`.
-      if (deepLinkUsername && isMountedRef.current) {
-        if (hasSession) {
+      // Маршрутизация: deep-link имеет приоритет.
+      // replace — чтобы кнопка «Назад» не возвращала на стартовый `/`.
+      if (deepLinkUsername) {
+        if (userId) {
           router.replace('/app?chat=' + deepLinkUsername);
         } else {
           router.replace('/auth?returnTo=/app?chat=' + deepLinkUsername);
         }
-        shouldShowWelcome = false;
-      } else if (hasSession && isMountedRef.current) {
+        return;
+      }
+      if (userId) {
         router.replace('/app');
-        shouldShowWelcome = false;
+        return;
       }
 
-      // 4. Разрешаем показ WelcomeScreen если нет сессии и нет deep-link
-      if (isMountedRef.current && shouldShowWelcome) {
-        setShowWelcome(true);
-      }
+      // Нет личности и нет deep-link — WelcomeScreen (офлайн без личности
+      // не пускает в /app, но и не редиректит молча на /auth).
+      setBootstrap({ kind: 'welcome' });
     };
 
     init();
 
-    return () => { isMountedRef.current = false; };
-  }, [router]);
+    return () => {
+      cancelled = true;
+      isMountedRef.current = false;
+    };
+  }, [router, attempt]);
 
   // Deep link listener — warm start (echomes://...): приложение уже открыто
   useEffect(() => {
@@ -97,7 +121,7 @@ export default function Home() {
 
           const match = url.match(/echomes:\/\/(?:@)?([^/?#\s]+)/);
           if (match && match[1] && isMountedRef.current) {
-            router.push('/app?chat=' + match[1]);
+            router.replace('/app?chat=' + match[1]);
           }
         });
         unlisten = fn;
@@ -116,10 +140,27 @@ export default function Home() {
       className="relative h-screen w-full overflow-hidden flex items-center justify-center"
       style={{ backgroundColor: STARTUP_BG }}
     >
-      {showWelcome && (
+      {bootstrap.kind === 'welcome' && (
         <AnimatePresence>
           <WelcomeScreen onComplete={() => router.replace('/auth')} />
         </AnimatePresence>
+      )}
+      {bootstrap.kind === 'uncertain' && (
+        <div className="flex flex-col items-center gap-4 px-6 text-center">
+          <p className="text-sm text-white/60">
+            Не удалось проверить локальные данные. Попробуйте ещё раз.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setBootstrap({ kind: 'booting' });
+              setAttempt((n) => n + 1);
+            }}
+            className="rounded-full border border-white/15 bg-white/5 px-5 py-2 text-sm text-white/90 transition-colors hover:bg-white/10"
+          >
+            Повторить
+          </button>
+        </div>
       )}
     </main>
   );
