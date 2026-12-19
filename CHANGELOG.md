@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2 avatar metadata in call signaling
+
+- **Call signaling and incoming-call UI** (`hooks/echo/use-webrtc-call.ts`, `components/echo/app/CallOverlay.tsx`):
+  - SDP offers/restarts and call payloads now carry optional `caller_avatar_media` / `peerAvatarMedia` alongside legacy avatar fields;
+  - incoming calls parse v2 metadata from the payload, fall back to the selected chat's metadata when the caller matches, and otherwise fetch the caller's current media metadata once by profile id (ignoring older versions);
+  - `PeerAvatar` renders v2 avatars through `SecureAvatar` using the `media` prop, so foreign legacy v1 avatars are not decrypted with the callee's key.
+- **Push and Android bridge** (`supabase/functions/send-call-push/index.ts`, `src-tauri/gen/android/.../EchoFirebaseService.kt`, `MainActivity.kt`):
+  - the push Edge Function serializes `caller_avatar_media` to a JSON string for FCM data payloads;
+  - Android forwards `caller_avatar_media` from FCM intents to the WebView alongside existing legacy avatar fields.
+
 ### Added — Shield Media v2 for group avatars and encrypted metadata
 
 - **Group crypto and metadata** (`lib/groups.ts`):

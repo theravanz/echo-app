@@ -35,6 +35,8 @@ import { cn } from "@/lib/utils";
 import { supabase } from "@/lib/supabase";
 import { useWebRtcCall, type CallStatus, type SdpPayload, SIGNAL_EVENT } from "@/hooks/echo/use-webrtc-call";
 import { SecureAvatar } from "./secure-avatar";
+import type { ShieldMediaV2Meta } from "@/lib/media";
+import { fetchAvatarMediaMeta, normalizeAvatarMediaMeta } from "@/lib/avatar-service";
 
 /* ═══════════════════════════════════════════════════════════════════ */
 /*  Типы                                                               */
@@ -47,6 +49,7 @@ export interface CallPeerInfo {
   peerAvatarPath?: string | null;
   peerAvatarNonce?: string | null;
   peerAvatarMime?: string | null;
+  peerAvatarMedia?: ShieldMediaV2Meta | null;
   peerAccent?: string | null;
 }
 
@@ -76,6 +79,7 @@ export interface BackgroundCallPayload {
   caller_avatar_path?: string | null;
   caller_avatar_nonce?: string | null;
   caller_avatar_mime?: string | null;
+  caller_avatar_media?: ShieldMediaV2Meta | null;
   peer_id?: string;
   [key: string]: unknown;
 }
@@ -103,12 +107,37 @@ interface CallOverlayProps {
   selectedChatPeerAvatarPath?: string | null;
   selectedChatPeerAvatarNonce?: string | null;
   selectedChatPeerAvatarMime?: string | null;
+  selectedChatPeerAvatarMedia?: ShieldMediaV2Meta | null;
   /** Данные текущего пользователя — для передачи caller metadata. */
   currentUserName?: string | null;
   currentUserAvatar?: string | null;
   currentUserAvatarPath?: string | null;
   currentUserAvatarNonce?: string | null;
   currentUserAvatarMime?: string | null;
+  currentUserAvatarMedia?: ShieldMediaV2Meta | null;
+}
+
+/** Разобрать v2-метаданные аватара звонящего из SDP/native/FCM payload. */
+function parseCallerAvatarMedia(
+  raw: unknown,
+  callerId: string,
+): ShieldMediaV2Meta | null {
+  if (!raw) return null;
+  try {
+    const obj = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!obj || typeof obj !== "object") return null;
+    const rec = obj as Record<string, unknown>;
+    if (rec.target_id == null && rec.targetId == null) {
+      return normalizeAvatarMediaMeta({
+        ...rec,
+        scope: "profile",
+        target_id: callerId,
+      });
+    }
+    return normalizeAvatarMediaMeta(rec);
+  } catch {
+    return null;
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════════════ */
@@ -323,6 +352,7 @@ function PeerAvatar({
         path={peer.peerAvatarPath}
         nonce={peer.peerAvatarNonce}
         mime={peer.peerAvatarMime}
+        media={peer.peerAvatarMedia}
         className="w-full h-full object-cover"
         alt={peer.peerName}
         loading="eager"
@@ -347,16 +377,27 @@ export function CallOverlay({
   selectedChatPeerAvatarPath,
   selectedChatPeerAvatarNonce,
   selectedChatPeerAvatarMime,
+  selectedChatPeerAvatarMedia,
   currentUserName,
   currentUserAvatar,
   currentUserAvatarPath,
   currentUserAvatarNonce,
   currentUserAvatarMime,
+  currentUserAvatarMedia,
 }: CallOverlayProps) {
   /* ── Активный звонок (исходящий + входящий в одном состоянии) ── */
   const [call, setCall] = useState<ActiveCall | null>(null);
   const callRef = useRef<ActiveCall | null>(null);
   callRef.current = call;
+
+  // Актуальные метаданные выбранного чата для входящих offer'ов — без
+  // пересоздания подписки на персональный канал при переключении чата.
+  const selectedChatIdRef = useRef<string | null>(selectedChatId ?? null);
+  selectedChatIdRef.current = selectedChatId ?? null;
+  const selectedChatMediaRef = useRef<ShieldMediaV2Meta | null>(
+    selectedChatPeerAvatarMedia ?? null,
+  );
+  selectedChatMediaRef.current = selectedChatPeerAvatarMedia ?? null;
 
   const connectTimeRef = useRef<number | null>(null);
   const logEmittedRef = useRef(false);
@@ -378,6 +419,7 @@ export function CallOverlay({
           callerAvatarPath: currentUserAvatarPath ?? null,
           callerAvatarNonce: currentUserAvatarNonce ?? null,
           callerAvatarMime: currentUserAvatarMime ?? null,
+          callerAvatarMedia: currentUserAvatarMedia ?? null,
           calleeId: call.peer.peerId,
         }
       : {}),
@@ -396,6 +438,7 @@ export function CallOverlay({
         peerAvatarPath: outgoingCall.peerAvatarPath ?? null,
         peerAvatarNonce: outgoingCall.peerAvatarNonce ?? null,
         peerAvatarMime: outgoingCall.peerAvatarMime ?? null,
+        peerAvatarMedia: outgoingCall.peerAvatarMedia ?? null,
         peerAccent: outgoingCall.peerAccent,
       },
       direction: "outgoing",
@@ -438,6 +481,11 @@ export function CallOverlay({
           peerAvatarPath: typeof payload.caller_avatar_path === "string" ? payload.caller_avatar_path : null,
           peerAvatarNonce: typeof payload.caller_avatar_nonce === "string" ? payload.caller_avatar_nonce : null,
           peerAvatarMime: typeof payload.caller_avatar_mime === "string" ? payload.caller_avatar_mime : null,
+          peerAvatarMedia:
+            parseCallerAvatarMedia(payload.caller_avatar_media, callerId) ??
+            (callerId === selectedChatIdRef.current
+              ? selectedChatMediaRef.current
+              : null),
         },
         direction: "incoming",
         withVideo: payload.with_video !== false,
@@ -478,6 +526,11 @@ export function CallOverlay({
           peerAvatarPath: typeof detail.caller_avatar_path === "string" ? detail.caller_avatar_path : null,
           peerAvatarNonce: typeof detail.caller_avatar_nonce === "string" ? detail.caller_avatar_nonce : null,
           peerAvatarMime: typeof detail.caller_avatar_mime === "string" ? detail.caller_avatar_mime : null,
+          peerAvatarMedia:
+            parseCallerAvatarMedia(detail.caller_avatar_media, callerId) ??
+            (callerId === selectedChatIdRef.current
+              ? selectedChatMediaRef.current
+              : null),
         },
         direction: "incoming",
         withVideo: false,
@@ -520,6 +573,11 @@ export function CallOverlay({
                   typeof p.caller_avatar_nonce === "string" ? p.caller_avatar_nonce : null,
                 peerAvatarMime:
                   typeof p.caller_avatar_mime === "string" ? p.caller_avatar_mime : null,
+                peerAvatarMedia:
+                  parseCallerAvatarMedia(p.caller_avatar_media, callerId) ??
+                  (callerId === selectedChatIdRef.current
+                    ? selectedChatMediaRef.current
+                    : null),
               },
               direction: "incoming",
               withVideo: false,
@@ -539,6 +597,50 @@ export function CallOverlay({
       unlisten?.();
     };
   }, []);
+
+  /* ── 2.5 Метаданные аватара входящего звонящего (v2) ── */
+  // Старый звонящий/нативный wake/FCM может не прислать caller_avatar_media.
+  // Догружаем актуальные v2-метаданные по id звонящего, чтобы PeerAvatar
+  // показал Shield Media v2 (и не пытался расшифровать чужой v1).
+  const incomingPeerId = call?.direction === "incoming" ? call.peer.peerId : null;
+  const incomingRoomId = call?.direction === "incoming" ? call.roomId : null;
+  const incomingHasMedia = Boolean(call?.direction === "incoming" && call.peer.peerAvatarMedia);
+  useEffect(() => {
+    if (!incomingPeerId || !incomingRoomId || incomingHasMedia) return;
+    let cancelled = false;
+    void fetchAvatarMediaMeta("profile", incomingPeerId)
+      .then((meta) => {
+        if (cancelled || !meta) return;
+        setCall((prev) => {
+          if (
+            !prev ||
+            prev.roomId !== incomingRoomId ||
+            prev.peer.peerId !== incomingPeerId
+          ) {
+            return prev;
+          }
+          const prevVersion = Number(prev.peer.peerAvatarMedia?.version ?? 0);
+          if (Number(meta.version) < prevVersion) return prev;
+          return {
+            ...prev,
+            peer: {
+              ...prev.peer,
+              peerAvatar: null,
+              peerAvatarPath: meta.path,
+              peerAvatarNonce: meta.nonce,
+              peerAvatarMime: meta.mime,
+              peerAvatarMedia: meta,
+            },
+          };
+        });
+      })
+      .catch(() => {
+        /* нет сети/прав — остаётся fallback/legacy-путь */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [incomingPeerId, incomingRoomId, incomingHasMedia]);
 
   /* ── 3. Разворот на весь экран, пока звонок активен ── */
   const hasCall = !!call;

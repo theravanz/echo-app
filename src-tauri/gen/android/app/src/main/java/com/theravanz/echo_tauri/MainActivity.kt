@@ -131,6 +131,7 @@ class MainActivity : TauriActivity() {
             put("caller_avatar_path", intent.getStringExtra("echo_caller_avatar_path") ?: "")
             put("caller_avatar_nonce", intent.getStringExtra("echo_caller_avatar_nonce") ?: "")
             put("caller_avatar_mime", intent.getStringExtra("echo_caller_avatar_mime") ?: "")
+            put("caller_avatar_media", intent.getStringExtra("echo_caller_avatar_media") ?: "")
         }
 
         if (webView == null) {

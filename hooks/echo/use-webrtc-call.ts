@@ -18,6 +18,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
+import type { ShieldMediaV2Meta } from "@/lib/media";
 
 // ═══════════════════════════════════════════════════════════════════
 // КОНСТАНТЫ
@@ -137,6 +138,7 @@ export interface SdpPayload {
   caller_avatar_path?: string | null;
   caller_avatar_nonce?: string | null;
   caller_avatar_mime?: string | null;
+  caller_avatar_media?: ShieldMediaV2Meta | null;
   with_video?: boolean;
 }
 
@@ -162,6 +164,7 @@ export interface UseWebRtcCallOptions {
   callerAvatarPath?: string | null;
   callerAvatarNonce?: string | null;
   callerAvatarMime?: string | null;
+  callerAvatarMedia?: ShieldMediaV2Meta | null;
   /** Callee ID — для отправки offer на персональный канал callee (только caller). */
   calleeId?: string;
   /**
@@ -452,6 +455,7 @@ export function useWebRtcCall({
   callerAvatarPath,
   callerAvatarNonce,
   callerAvatarMime,
+  callerAvatarMedia,
   calleeId,
 }: UseWebRtcCallOptions): UseWebRtcCallReturn {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -481,6 +485,7 @@ export function useWebRtcCall({
   const callerAvatarPathRef = useRef(callerAvatarPath);
   const callerAvatarNonceRef = useRef(callerAvatarNonce);
   const callerAvatarMimeRef = useRef(callerAvatarMime);
+  const callerAvatarMediaRef = useRef(callerAvatarMedia);
   const calleeIdRef = useRef(calleeId);
   const calleeChannelRef = useRef<RealtimeChannel | null>(null);
 
@@ -495,6 +500,7 @@ export function useWebRtcCall({
     callerAvatarPathRef.current = callerAvatarPath;
     callerAvatarNonceRef.current = callerAvatarNonce;
     callerAvatarMimeRef.current = callerAvatarMime;
+    callerAvatarMediaRef.current = callerAvatarMedia;
     calleeIdRef.current = calleeId;
   }, [
     callerId,
@@ -503,6 +509,7 @@ export function useWebRtcCall({
     callerAvatarPath,
     callerAvatarNonce,
     callerAvatarMime,
+    callerAvatarMedia,
     calleeId,
   ]);
 
@@ -637,6 +644,7 @@ export function useWebRtcCall({
         caller_avatar_path: callerAvatarPathRef.current,
         caller_avatar_nonce: callerAvatarNonceRef.current,
         caller_avatar_mime: callerAvatarMimeRef.current,
+        caller_avatar_media: callerAvatarMediaRef.current,
         with_video: enableVideoRef.current,
       });
       console.info("[WebRTC] ICE restart initiated");
@@ -668,6 +676,7 @@ export function useWebRtcCall({
         caller_avatar_path: callerAvatarPathRef.current,
         caller_avatar_nonce: callerAvatarNonceRef.current,
         caller_avatar_mime: callerAvatarMimeRef.current,
+        caller_avatar_media: callerAvatarMediaRef.current,
         with_video: enableVideoRef.current,
       };
 

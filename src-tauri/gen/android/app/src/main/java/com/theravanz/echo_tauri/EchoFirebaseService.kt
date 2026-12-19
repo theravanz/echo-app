@@ -107,6 +107,7 @@ class EchoFirebaseService : FirebaseMessagingService() {
         val callerAvatarPath = data["caller_avatar_path"] ?: ""
         val callerAvatarNonce = data["caller_avatar_nonce"] ?: ""
         val callerAvatarMime = data["caller_avatar_mime"] ?: ""
+        val callerAvatarMedia = data["caller_avatar_media"] ?: ""
 
         Log.d(TAG, "Incoming call from $callerName (room $roomId)")
 
@@ -125,6 +126,7 @@ class EchoFirebaseService : FirebaseMessagingService() {
             putExtra("echo_caller_avatar_path", callerAvatarPath)
             putExtra("echo_caller_avatar_nonce", callerAvatarNonce)
             putExtra("echo_caller_avatar_mime", callerAvatarMime)
+            putExtra("echo_caller_avatar_media", callerAvatarMedia)
         }
 
         val requestCode = callerId.hashCode()

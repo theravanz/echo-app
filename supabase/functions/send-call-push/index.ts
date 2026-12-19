@@ -55,6 +55,7 @@ Deno.serve(async (req: Request) => {
       caller_avatar_path,
       caller_avatar_nonce,
       caller_avatar_mime,
+      caller_avatar_media,
     } = body ?? {};
 
     if (!receiver_id || !room_id || !caller_id) {
@@ -136,6 +137,14 @@ Deno.serve(async (req: Request) => {
         projectId,
       )}/messages:send`;
 
+    // FCM data принимает только строки: объект v2-метаданных передаём JSON-строкой.
+    const callerAvatarMedia =
+      typeof caller_avatar_media === "string"
+        ? caller_avatar_media
+        : caller_avatar_media
+          ? JSON.stringify(caller_avatar_media)
+          : "";
+
     // Чистое DATA-сообщение. Без "notification"! (см. шапку файла.)
     const message = {
       message: {
@@ -149,6 +158,7 @@ Deno.serve(async (req: Request) => {
           caller_avatar_path: String(caller_avatar_path ?? ""),
           caller_avatar_nonce: String(caller_avatar_nonce ?? ""),
           caller_avatar_mime: String(caller_avatar_mime ?? ""),
+          caller_avatar_media: callerAvatarMedia,
           // ts позволяет Rust отбросить устаревшие/дублированные пуши
           ts: String(Date.now()),
         },
