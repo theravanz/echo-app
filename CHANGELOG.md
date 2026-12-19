@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2 rollout documentation and environment template
+
+- **Rollout guide** (`docs/shield-media-v2-rollout.md`):
+  - documents component layout, key invariants, step-by-step rollout order (schema → wrap keys → Edge Functions → dual-read client → enable v2 write → background/lazy v1 migration → cutover blocking v1 writes), cleanup scheduling, post-deploy SQL checks, automated test coverage, and manual acceptance scenarios for profiles, groups, offline/error states, legacy v1, cutover, key rotation, and cleanup;
+  - records residual risks (group text metadata version race and cache eviction reload behavior).
+- **Environment template** (`.env.example`):
+  - documents `MEDIA_WRAP_KEYS` for private wrap keys and `MEDIA_CLEANUP_SECRET` for authorizing the `media-cleanup` function.
+
 ### Added — Shield Media v2 automated test suite
 
 - **Node test runner** (`package.json` `npm test`, `tests/`):
