@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added — Shield Media v2: client media API and per-account v3 cache
+
+- **Client media layer** (`lib/media.ts`):
+  - added `encryptMediaV2`, `decryptMediaV2` (one-time key request → `release-media-key` → Rust decrypt), `createMediaKeyRequest`, `cancelMediaKeyRequest`, `sha256Hex`, and typed `MediaV2Error` kinds (`auth`, `denied`, `stale`, `corrupted`, `network`);
+  - session expiry during key release triggers exactly one session refresh and retry; a second 401 fails as `auth`; 403/404 and metadata mismatches fail without retrying or decrypting;
+  - v2 operations are independent of the legacy E2EE seed; existing v1 helpers are marked as legacy read/migration only.
+- **Shield Media v3 media cache and hooks** (`hooks/echo/use-secure-media.ts`, `hooks/echo/chat-cache.ts`):
+  - cache entries are keyed by `mediaId/keyId` under the new `echo_media_blob_v3:` prefix and store scope, owner, version, path, nonce, MIME, algorithm, SHA-256 of decrypted bytes, and `accountId`; old `echo_media_blob_v1:` keys are never read and no path-only fallback is used;
+  - persisted entries are re-verified on read (version/keyId/path/nonce/MIME/algorithm/accountId/SHA-256); mismatches delete the record and reload from the network;
+  - `useAvatarMediaV2` returns `loading | ready | denied | offline | corrupted` instead of `string | null`, retries corrupted objects once, retries offline loads once on the `online` event, and drops stale in-flight results;
+  - cache events keep hook state consistent with L0: invalidation/eviction/revocation clear revoked `blob:` URLs immediately and reload only when the mounted metadata is still relevant; `invalidateAvatarMediaCache(scope, target, minVersion?)` removes only versions below `minVersion` when supplied;
+  - `bindMediaCacheAccount` clears L0 and deletes the v3 SQLCipher prefix on account change; signed URLs are memory-only with a 55-minute TTL, fetched with `cache: "no-store"`, and refreshed once on expiry;
+  - legacy v1/encrypted avatars remain readable only for owner migration; unencrypted legacy entries resolve through a private-bucket signed URL;
+  - added `clearCacheMemoryPrefix` helper for L1 memory cleanup on logout/account switch.
+
 ### Added — Shield Media v2: Rust cryptography and cache-prefix cleanup
 
 - **Shield Media v2 crypto commands** (`src-tauri/src/media.rs`, `src-tauri/src/lib.rs`):

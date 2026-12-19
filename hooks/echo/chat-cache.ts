@@ -140,6 +140,22 @@ export async function cacheDeleteMedia(key: string): Promise<boolean> {
   return true;
 }
 
+/** Очистить L1 (память) записей по префиксу (например, при смене аккаунта). */
+export function clearCacheMemoryPrefix(prefix: string): void {
+  for (const key of Array.from(memoryCache.keys())) {
+    if (key.startsWith(prefix)) {
+      memoryCache.delete(key);
+      inFlightGet.delete(key);
+    }
+  }
+}
+
+/** Очистить L1 запись по точному ключу. */
+export function clearCacheMemoryKey(key: string): void {
+  memoryCache.delete(key);
+  inFlightGet.delete(key);
+}
+
 export interface CacheEntryInfo {
   key: string;
   updated_at: number;
