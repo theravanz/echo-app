@@ -13,10 +13,9 @@ import {
 } from "react-icons/tb";
 import { cn } from "@/lib/utils";
 import { registerNavLayer } from "@/lib/back-nav";
-import { supabase } from "@/lib/supabase";
 import {
-  CHANNEL_MEDIA_BUCKET,
   getChannelClient,
+  uploadChannelAvatar,
   type Channel,
 } from "@/lib/channel-api";
 
@@ -116,16 +115,7 @@ export function ChannelCreateModal({ open, onClose, onCreated }: ChannelCreateMo
 
   const uploadAvatar = async (): Promise<{ avatar_path: string; avatar_mime: string } | null> => {
     if (!avatarFile) return null;
-    const ext = (avatarFile.name.split(".").pop() || "img").toLowerCase().slice(0, 8);
-    const path = `avatars/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-    const mime = avatarFile.type || "image/*";
-    const { error } = await supabase.storage.from(CHANNEL_MEDIA_BUCKET).upload(path, avatarFile, {
-      cacheControl: "31536000",
-      contentType: mime,
-      upsert: false,
-    });
-    if (error) throw error;
-    return { avatar_path: path, avatar_mime: mime };
+    return uploadChannelAvatar(avatarFile);
   };
 
   const handleCreate = async () => {

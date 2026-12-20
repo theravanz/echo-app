@@ -19,6 +19,7 @@
  */
 
 import { supabase } from "@/lib/supabase";
+import type { ShieldMediaV2Meta } from "@/lib/media";
 
 export const CHANNEL_MEDIA_BUCKET = "channel-media";
 const HTTP_TIMEOUT_MS = 15_000;
@@ -159,6 +160,39 @@ export interface SubscribeResponse {
 export interface MarkReadResponse {
   channel_id: string;
   last_read_seq: number;
+}
+
+export interface ChannelSubscriber {
+  user_id: string;
+  username: string | null;
+  display_name: string | null;
+  avatar_url: string | null;
+  avatar_color: string | null;
+  avatar_storage_path: string | null;
+  avatar_nonce: string | null;
+  avatar_mime: string | null;
+  avatar_version: number | null;
+  avatar_media_id: string | null;
+  avatar_key_id: string | null;
+  avatar_format: number | null;
+  avatar_media: ShieldMediaV2Meta | null;
+  subscribed_at: string;
+  banned?: boolean;
+}
+
+export interface ChannelBan extends Omit<ChannelSubscriber, "subscribed_at" | "banned"> {
+  banned_at: string;
+  reason: string | null;
+}
+
+export interface SubscribersPage {
+  subscribers: ChannelSubscriber[];
+  next_cursor: string | null;
+}
+
+export interface BansPage {
+  bans: ChannelBan[];
+  next_cursor: string | null;
 }
 
 export interface CreateChannelInput {
@@ -400,6 +434,12 @@ export class ChannelServiceClient {
     });
   }
 
+  deleteChannel(channelId: string): Promise<void> {
+    return this.request<void>(`/v1/channels/${encodeURIComponent(channelId)}`, {
+      method: "DELETE",
+    });
+  }
+
   // ── Posts ──
 
   listPosts(
@@ -483,6 +523,52 @@ export class ChannelServiceClient {
   myChannels(cursor?: string | null, limit = 100): Promise<MeChannelsResponse> {
     const query = buildQuery({ cursor, limit });
     return this.request<MeChannelsResponse>(`/v1/me/channels${query}`);
+  }
+
+  // ── Moderation (owner/admin) ──
+
+  listSubscribers(
+    channelId: string,
+    opts: { cursor?: string | null; limit?: number; q?: string } = {},
+  ): Promise<SubscribersPage> {
+    const query = buildQuery({ cursor: opts.cursor, limit: opts.limit, q: opts.q });
+    return this.request<SubscribersPage>(
+      `/v1/channels/${encodeURIComponent(channelId)}/subscribers${query}`,
+    );
+  }
+
+  kickSubscriber(channelId: string, userId: string): Promise<void> {
+    return this.request<void>(
+      `/v1/channels/${encodeURIComponent(channelId)}/subscribers/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  listBans(
+    channelId: string,
+    opts: { cursor?: string | null; limit?: number; q?: string } = {},
+  ): Promise<BansPage> {
+    const query = buildQuery({ cursor: opts.cursor, limit: opts.limit, q: opts.q });
+    return this.request<BansPage>(
+      `/v1/channels/${encodeURIComponent(channelId)}/bans${query}`,
+    );
+  }
+
+  banSubscriber(channelId: string, userId: string, reason?: string | null): Promise<void> {
+    return this.request<void>(
+      `/v1/channels/${encodeURIComponent(channelId)}/bans`,
+      {
+        method: "POST",
+        body: JSON.stringify({ user_id: userId, reason: reason ?? null }),
+      },
+    );
+  }
+
+  unbanSubscriber(channelId: string, userId: string): Promise<void> {
+    return this.request<void>(
+      `/v1/channels/${encodeURIComponent(channelId)}/bans/${encodeURIComponent(userId)}`,
+      { method: "DELETE" },
+    );
   }
 
   feed(cursor?: string | null, limit = 50): Promise<FeedResponse> {
@@ -640,6 +726,22 @@ export function channelMediaUrl(media: ChannelMedia | null | undefined): string 
   } catch {
     return null;
   }
+}
+
+/** Upload a public channel avatar into the `channel-media` bucket. */
+export async function uploadChannelAvatar(
+  file: File,
+): Promise<{ avatar_path: string; avatar_mime: string }> {
+  const ext = (file.name.split(".").pop() || "img").toLowerCase().slice(0, 8);
+  const path = `avatars/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  const mime = file.type || "image/*";
+  const { error } = await supabase.storage.from(CHANNEL_MEDIA_BUCKET).upload(path, file, {
+    cacheControl: "31536000",
+    contentType: mime,
+    upsert: false,
+  });
+  if (error) throw error;
+  return { avatar_path: path, avatar_mime: mime };
 }
 
 export function channelAvatarUrl(channel: Pick<Channel, "avatar_url" | "avatar_path"> | null | undefined): string | null {
