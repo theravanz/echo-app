@@ -52,7 +52,7 @@ import { getChannelClient } from "@/lib/channel-api";
 import { AppNavRail } from "@/components/echo/app/app-nav-rail";
 import { AudioPlayerProvider } from "@/components/echo/app/audio-player-provider";
 import { RightPanelShell } from "@/components/echo/app/right-panel-shell";
-import { ChannelProfilePanel } from "@/components/echo/app/channel-profile-panel";
+import { ChannelProfilePanel } from "@/components/echo/app/channel-profile";
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
@@ -340,6 +340,8 @@ function EchoAppContent() {
     unsubscribe: unsubscribeChannel,
     setMuted: setChannelMuted,
     upsertChannel,
+    applyChannel,
+    removeChannel,
     refresh: refreshChannels,
   } = useChannels(user?.id ?? null);
   const { encryptMessage } = useE2EE(chats);
@@ -1827,12 +1829,25 @@ useEffect(() => {
                   >
                     <ChannelProfilePanel
                       channel={selectedChannel}
+                      viewerId={user?.id ?? null}
                       isSubscribed={channelSubscribedIds.has(selectedChannel.id)}
                       isMuted={selectedChannelMuted}
                       onClose={handleCloseRightPanel}
                       onSubscribe={subscribeChannel}
                       onUnsubscribe={unsubscribeChannel}
                       onToggleMute={setChannelMuted}
+                      onChannelUpdated={(next) => {
+                        setSelectedChannel(next);
+                        applyChannel(next);
+                      }}
+                      onChannelDeleted={() => {
+                        const deletedId = selectedChannel.id;
+                        mediaReturnPanelRef.current = null;
+                        setSelectedChannel(null);
+                        setRightPanel(null);
+                        removeChannel(deletedId);
+                        void refreshChannels();
+                      }}
                     />
                   </RightPanelShell>
                 )}
