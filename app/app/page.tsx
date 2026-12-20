@@ -1183,6 +1183,13 @@ useEffect(() => {
           kickChats();
         }
 
+        // Определённый офлайн: не запускаем сетевые задачи вообще, иначе
+        // auth-js внутри profile/devices-запросов сам инициирует refresh
+        // истёкшего токена без probe. Локальный UI уже отрендерен.
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return;
+        }
+
         // Ручной refresh (внутри probe; autoRefreshToken отключён).
         ensureSupabaseSessionFresh().catch((e) =>
           console.warn('[SupabaseAuth] init refresh rejected:', e),
