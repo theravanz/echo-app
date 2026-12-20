@@ -534,19 +534,20 @@ export function useRealtime({
         },
       );
 
-      msgChannel.subscribe((status: string, err?: Error) => {
-        if (!isMountedRef.current) return;
+      const currentChannel = msgChannel;
+      currentChannel.subscribe((status: string) => {
+        if (!isMountedRef.current || msgChannel !== currentChannel) return;
         if (status === "SUBSCRIBED") {
           reconnectAttempts = 0;
           void syncAvatarVersions();
-        } else if (
-          status === "CHANNEL_ERROR" ||
-          status === "TIMED_OUT" ||
-          status === "CLOSED"
-        ) {
-          const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY);
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          const delay = Math.min(2000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY);
           reconnectAttempts++;
-          setTimeout(subscribeMsgChannel, delay);
+          setTimeout(() => {
+            if (isMountedRef.current && msgChannel === currentChannel) {
+              subscribeMsgChannel();
+            }
+          }, delay);
         }
       });
     };
