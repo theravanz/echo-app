@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed — Channel profile panel wired into app page (Phase 4–5)
+
+- **App integration** (`app/app/page.tsx`, `components/echo/app/channel-profile-panel.tsx`):
+  - switched the right-panel channel profile to the new `ChannelProfilePanel` from `components/echo/app/channel-profile`; the legacy file is now a thin re-export;
+  - passed `viewerId`, `onChannelUpdated` (`setSelectedChannel` + `applyChannel` to refresh both `ChannelView` and the sidebar entry), and `onChannelDeleted` (`setSelectedChannel(null)`, `setRightPanel(null)`, `removeChannel`, `refreshChannels`);
+  - the panel works inside `RightPanelShell` across `three-columns`, `sidebar-profile`, `single-profile`, and mobile overlay without owning its width;
+  - verified with `npx tsc --noEmit`, `pnpm test` (68/68), and `pnpm build`; `npm run lint` remains unavailable because `eslint` is not installed in the project dependencies.
+
 ### Added — Channel profile module: hooks, gallery, moderation UI (Phase 2–3)
 
 - **Utilities and types** (`components/echo/app/channel-profile/lib/channel-profile-utils.ts`):
@@ -17,7 +25,7 @@
   - added `ChannelProfilePanel` for `RightPanelShell` with floating back/edit buttons, collapsible banner (280 → 190 on scroll), 84px avatar header, subscriber/post counters, `@username` share pill, quick actions (mute, share, search, subscribe/unsubscribe), Media/Files/Links tabs, and owner/admin-only Subscribers tab;
   - added screens for channel editing (name, description, username copy, avatar, owner-only delete), avatar upload/removal via `uploadChannelAvatar` + PATCH with best-effort old-object cleanup, text editor with unsaved-changes confirmation, and client-side post search;
   - added `ConfirmNameDialog` with name-entry confirmation for channel deletion, `ScreenShell`/`SectionTitle`/`ScreenRow`, `ChannelAvatar`/`SubscriberAvatar`, and back-nav layers (`channel-profile-screen` 85, `channel-profile-dialog` 105, `channel-text-editor` 86, `channel-text-editor-confirm` 106);
-  - panel accepts optional `viewerId`, `onChannelUpdated`, and `onChannelDeleted` props; `app/app/page.tsx` wiring is deferred to Phase 4.
+  - panel accepts optional `viewerId`, `onChannelUpdated`, and `onChannelDeleted` props (wired into `app/app/page.tsx` in Phase 4).
 - **Tests** (`tests/channel-profile-utils.test.mjs`):
   - cover declension edge cases (1/2/5/11/21/101/111), share URL, deterministic background preset, media/link extraction and dedupe, deleted posts, `hostOf`, and `fileLabel`.
 
