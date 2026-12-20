@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Realtime:** устранена бесконечная петля переподписки при статусе `CLOSED` (исправлена ошибка `SocketJoinRateLimitReached` в Supabase Realtime).
+
 ### Changed — Channel profile panel wired into app page (Phase 4–5)
 
 - **App integration** (`app/app/page.tsx`, `components/echo/app/channel-profile-panel.tsx`):
