@@ -6,9 +6,17 @@ import {
   getChannelClient,
   channelAvatarUrl,
   channelsV2Enabled,
+  type Channel,
   type MeChannel,
 } from "@/lib/channel-api";
 import type { Chat } from "./types";
+
+export type UpdateChannelPatch = Partial<
+  Pick<
+    Channel,
+    "name" | "description" | "avatar_url" | "avatar_path" | "avatar_mime" | "is_public" | "allow_in_feed"
+  >
+>;
 
 interface UseChannelsReturn {
   channels: MeChannel[];
@@ -23,6 +31,11 @@ interface UseChannelsReturn {
   /** Локально применить прочтение (после POST /read). */
   noteRead: (channelId: string, seqId?: number) => void;
   upsertChannel: (channel: MeChannel) => void;
+  /** Обновить существующую подписку по id, не добавляя новые записи. */
+  applyChannel: (channel: Channel) => void;
+  removeChannel: (channelId: string) => void;
+  updateChannel: (channelId: string, patch: UpdateChannelPatch) => Promise<Channel>;
+  deleteChannel: (channelId: string) => Promise<void>;
   subscribe: (channelId: string) => Promise<void>;
   unsubscribe: (channelId: string) => Promise<void>;
   /** Toggle notifications for an existing subscription. */
@@ -207,6 +220,43 @@ export function useChannels(userId: string | null, enabled = channelsV2Enabled()
     [apply],
   );
 
+  const applyChannel = useCallback(
+    (channel: Channel) => {
+      apply((prev) =>
+        prev.map((entry) => (entry.id === channel.id ? { ...entry, ...channel } : entry)),
+      );
+    },
+    [apply],
+  );
+
+  const removeChannel = useCallback(
+    (channelId: string) => {
+      apply((prev) => prev.filter((entry) => entry.id !== channelId));
+    },
+    [apply],
+  );
+
+  const updateChannel = useCallback(
+    async (channelId: string, patch: UpdateChannelPatch) => {
+      const client = getChannelClient();
+      if (!client) throw new Error("Сервис каналов не подключён");
+      const result = await client.updateChannel(channelId, patch);
+      applyChannel(result);
+      return result;
+    },
+    [applyChannel],
+  );
+
+  const deleteChannel = useCallback(
+    async (channelId: string) => {
+      const client = getChannelClient();
+      if (!client) throw new Error("Сервис каналов не подключён");
+      await client.deleteChannel(channelId);
+      removeChannel(channelId);
+    },
+    [removeChannel],
+  );
+
   const subscribe = useCallback(
     async (channelId: string) => {
       const client = getChannelClient();
@@ -256,6 +306,10 @@ export function useChannels(userId: string | null, enabled = channelsV2Enabled()
     noteHint,
     noteRead,
     upsertChannel,
+    applyChannel,
+    removeChannel,
+    updateChannel,
+    deleteChannel,
     subscribe,
     unsubscribe,
     setMuted,
