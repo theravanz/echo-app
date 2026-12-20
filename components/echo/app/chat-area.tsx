@@ -14,6 +14,8 @@ import { ChatWallpaper, type WallpaperPreset } from "@/components/echo/app/chat-
 import { ChatBackgroundPicker } from "@/components/echo/app/chat-background-picker";
 import { ProfileViewPanel } from "@/components/echo/app/profile-view-panel";
 import { GroupProfilePanel } from "@/components/echo/app/group-profile";
+import { RightPanelShell } from "@/components/echo/app/right-panel-shell";
+import type { RightPanelTarget, WorkspaceLayout } from "@/lib/workspace-layout";
 import { MessageBubble, type UploadUiState } from "@/components/echo/app/message-bubble";
 import { ChatDatePill } from "@/components/echo/app/chat-date-pill";
 import { getChatDateInfo } from "@/lib/chat-date";
@@ -148,8 +150,11 @@ interface ChatAreaProps {
   enqueuePending: (msg: PendingMessage) => void;
   /** Отмена отправки pending-сообщения (только temp-id). */
   onCancelPending?: (msg: Message) => void;
-  isRightPanelOpen: boolean;
-  setIsRightPanelOpen: (open: boolean) => void;
+  /** Общий target правой панели (профиль/группа/медиапикер). */
+  rightPanel: RightPanelTarget | null;
+  layout: WorkspaceLayout;
+  onOpenRightPanel: (target: RightPanelTarget) => void;
+  onCloseRightPanel: () => void;
   onOpenChat?: (chatId: string) => void;
   /** Обновить чат в списке/выбранном (например, имя или аватар группы). */
   onChatUpdated?: (chatId: string, patch: Partial<Chat>) => void;
@@ -161,21 +166,35 @@ export function ChatArea({
   user, selectedChat, isMobile, activeMode, activeTab, onlineUsers, chats, onBack, onCall, onMentionClick,
   onOpenForwardSource,
   onForwardMessage,
-  messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, loadMessageWindow, handleSendMessage, handleSendVoice, isRightPanelOpen, setIsRightPanelOpen, onOpenChat,
+  messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, loadMessageWindow, handleSendMessage, handleSendVoice, onOpenChat,
+  rightPanel, layout, onOpenRightPanel, onCloseRightPanel,
   onChatUpdated, onChatRemoved,
   enqueuePending, onCancelPending,
 }: ChatAreaProps) {
   const [bgPickerOpen, setBgPickerOpen] = useState(false);
-  const [isMediaPickerOpen, setIsMediaPickerOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget | null>(null);
+
+  const selectedChatId = selectedChat?.id ?? null;
+  const activeProfileUserId =
+    selectedChat && rightPanel?.kind === "user" && rightPanel.chatId === selectedChat.id
+      ? rightPanel.userId
+      : null;
+  const mediaPickerOpen = Boolean(
+    selectedChat && rightPanel?.kind === "media" && rightPanel.chatId === selectedChat.id,
+  );
+  const desktopChatHidden = !isMobile && !layout.chatVisible;
   /** Сообщение, которое сейчас выбирают для пересылки (null — пикер закрыт). */
   const [forwardTarget, setForwardTarget] = useState<Message | null>(null);
   const [forwardBusyChatId, setForwardBusyChatId] = useState<string | null>(null);
   /** Синхронный guard: state обновляется асинхронно, двойной клик не должен дублировать отправку. */
   const forwardBusyRef = useRef(false);
 
+  const mainRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const chatHadFocusRef = useRef(false);
+  const restoreChatFocusRef = useRef(false);
+  const wasChatVisibleRef = useRef(layout.chatVisible);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Актуальные значения для стабильного jumpToMessage (без ререндера пузырей). */
@@ -343,6 +362,41 @@ export function ChatArea({
 
     setActivePinIndex((current) => (current === nextIndex ? current : nextIndex));
   }, []);
+
+  // Чат скрыт display:none в single-profile / sidebar-profile. При возврате
+  // ResizeObserver не срабатывает, поэтому синхронизируем скролл вручную.
+  useEffect(() => {
+    if (!layout.chatVisible) {
+      restoreChatFocusRef.current = chatHadFocusRef.current;
+      wasChatVisibleRef.current = false;
+      return;
+    }
+
+    const becameVisible = !wasChatVisibleRef.current;
+    wasChatVisibleRef.current = true;
+    if (!becameVisible || isMobile) return;
+
+    const restoreScroll = () => {
+      const el = scrollRef.current;
+      if (!el) return;
+      if (stickToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      } else {
+        syncActivePinToScroll();
+      }
+    };
+
+    restoreScroll();
+    const raf = requestAnimationFrame(() => {
+      restoreScroll();
+      syncActivePinToScroll();
+      if (restoreChatFocusRef.current) {
+        restoreChatFocusRef.current = false;
+        textareaRef.current?.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [layout.chatVisible, isMobile, syncActivePinToScroll]);
 
   const scheduleDateHide = useCallback((delay: number) => {
     if (scrollIdleTimerRef.current) clearTimeout(scrollIdleTimerRef.current);
@@ -879,14 +933,6 @@ export function ChatArea({
     void jumpToMessage(String(msg.id));
   }, [jumpToMessage, pins]);
 
-  // Профиль, открытый ПО КЛИКУ на аватарку/ник отправителя в чате
-  // (любой участник группы, не только собеседник DM). null = дефолт
-  // панели: группа → GroupProfilePanel, DM → профиль selectedChat.id.
-  const [profileViewUserId, setProfileViewUserId] = useState<string | null>(null);
-  // Смена чата — сбрасываем открытый профиль участника (иначе панель
-  // показывала бы профиль человека из предыдущего чата).
-  useEffect(() => { setProfileViewUserId(null); }, [selectedChat?.id]);
-
   // ─── Возврат в профиль из мини-плеера ───
   // Трек из профиля не привязан к сообщению: клик по центру капсулы
   // открывает чат, где живёт правая панель, и снова показывает профиль.
@@ -896,58 +942,60 @@ export function ChatArea({
       const detail = (event as CustomEvent<AudioProfileJumpDetail>).detail;
       if (!detail?.profileUserId) return;
 
-      const openProfileId = profileViewUserId
-        ?? (!isGroupChat ? selectedChat?.id ?? null : null);
-      if (isRightPanelOpen && openProfileId === detail.profileUserId) {
+      if (
+        activeProfileUserId === detail.profileUserId &&
+        (!detail.chatId || detail.chatId === selectedChatId)
+      ) {
         requestProfileTrackHighlight(detail.profileUserId);
         return;
       }
 
-      if (detail.chatId && selectedChat?.id !== detail.chatId) {
+      if (detail.chatId && selectedChatId !== detail.chatId) {
         pendingProfileJumpRef.current = detail;
         onOpenChat?.(detail.chatId);
         return;
       }
 
-      if (!isGroupChat && selectedChat?.id === detail.profileUserId) {
-        setProfileViewUserId(null);
-      } else {
-        setProfileViewUserId(detail.profileUserId);
-      }
-      setIsRightPanelOpen(true);
+      if (!selectedChatId) return;
+      onOpenRightPanel({
+        kind: "user",
+        userId: detail.profileUserId,
+        chatId: selectedChatId,
+      });
     };
 
     window.addEventListener(AUDIO_PROFILE_JUMP_EVENT, onProfileJump as EventListener);
     return () => window.removeEventListener(AUDIO_PROFILE_JUMP_EVENT, onProfileJump as EventListener);
   }, [
-    selectedChat?.id,
-    isRightPanelOpen,
-    profileViewUserId,
-    isGroupChat,
+    activeProfileUserId,
+    selectedChatId,
     onOpenChat,
-    setIsRightPanelOpen,
+    onOpenRightPanel,
   ]);
 
   useEffect(() => {
     const pending = pendingProfileJumpRef.current;
-    if (!pending || !selectedChat) return;
-    if (pending.chatId && pending.chatId !== selectedChat.id) return;
+    if (!pending || !selectedChatId) return;
+    if (pending.chatId && pending.chatId !== selectedChatId) return;
     pendingProfileJumpRef.current = null;
-    if (!isGroupChat && pending.profileUserId === selectedChat.id) {
-      setProfileViewUserId(null);
-    } else {
-      setProfileViewUserId(pending.profileUserId);
-    }
-    setIsRightPanelOpen(true);
-  }, [selectedChat?.id, isGroupChat, setIsRightPanelOpen]);
+    onOpenRightPanel({
+      kind: "user",
+      userId: pending.profileUserId,
+      chatId: selectedChatId,
+    });
+  }, [selectedChatId, onOpenRightPanel]);
 
   // ─── Стабильные callbacks для memo(MessageBubble) ───
   // Без useCallback каждая карточка получает новые ссылки на props и
   // ререндерится при вводе текста/скролле/любом обновлении ChatArea.
   const openSenderProfile = useCallback((senderId: string) => {
-    setProfileViewUserId(senderId);
-    setIsRightPanelOpen(true);
-  }, [setIsRightPanelOpen]);
+    if (!selectedChatId) return;
+    onOpenRightPanel({
+      kind: "user",
+      userId: senderId,
+      chatId: selectedChatId,
+    });
+  }, [selectedChatId, onOpenRightPanel]);
 
   const handleMessageEdit = useCallback((m: any) => {
     setReplyingTo(null);
@@ -969,9 +1017,22 @@ export function ChatArea({
   // Стабильные callbacks шапки: ChatHeader — memo, иначе он ререндерится
   // на каждый ввод текста в поле сообщения.
   const openChatProfile = useCallback(() => {
-    setProfileViewUserId(null);
-    setIsRightPanelOpen(true);
-  }, [setIsRightPanelOpen]);
+    if (!selectedChat || !selectedChatId) return;
+    onOpenRightPanel(
+      selectedChat.type === "group"
+        ? { kind: "group", chatId: selectedChatId }
+        : { kind: "user", userId: selectedChatId, chatId: selectedChatId },
+    );
+  }, [selectedChat, selectedChatId, onOpenRightPanel]);
+
+  const handleToggleFullPicker = useCallback(() => {
+    if (!selectedChatId) return;
+    if (rightPanel?.kind === "media" && rightPanel.chatId === selectedChatId) {
+      onCloseRightPanel();
+      return;
+    }
+    onOpenRightPanel({ kind: "media", chatId: selectedChatId });
+  }, [selectedChatId, rightPanel, onCloseRightPanel, onOpenRightPanel]);
 
   const openBgPicker = useCallback(() => setBgPickerOpen(true), []);
 
@@ -1028,18 +1089,12 @@ export function ChatArea({
     return map;
   }, [groupSenders, isGroupChat]);
 
-  // Профиль справа: у групп — БУДУЩИЙ GroupProfilePanel (см. ниже),
-  // у DM — прежний ProfileViewPanel по userId собеседника.
-  const { profile: viewedProfile } = useProfileDetails(
-    isRightPanelOpen
-      ? (profileViewUserId ?? (!isGroupChat ? selectedChat?.id ?? null : null))
-      : null,
-  );
+  // Профиль справа: target `{kind:"user"}` покрывает и участника группы,
+  // и собеседника DM; `{kind:"group"}` рендерит GroupProfilePanel.
+  const { profile: viewedProfile } = useProfileDetails(activeProfileUserId);
   // «Сохранить контакт» в профиле: у участника группы — его id, у DM —
   // id собеседника. Взаимность для групп проверяет сервер.
-  const contactTargetId = isRightPanelOpen
-    ? (profileViewUserId ?? (!isGroupChat ? selectedChat?.id ?? null : null))
-    : null;
+  const contactTargetId = activeProfileUserId;
   const {
     isContact,
     saving: contactSaving,
@@ -1061,8 +1116,8 @@ export function ChatArea({
   }, [setEditingMessage, setReplyingTo]);
 
   // ─── BACK-NAV: внутренние слои ChatArea в едином back-стеке ───
-  // Приоритеты: contextMenu (100) → bgPicker (90) → mediaPicker (80).
-  // rightPanel/editing/replying/чат регистрируются в app/page.tsx.
+  // Приоритеты: contextMenu (100) → bgPicker (90) → pinnedList (95).
+  // rightPanel (включая медиапикер)/editing/replying/чат регистрируются в app/page.tsx.
   useEffect(() => {
     if (!contextMenu) return;
     return registerNavLayer({
@@ -1082,16 +1137,6 @@ export function ChatArea({
       close: () => setBgPickerOpen(false),
     });
   }, [bgPickerOpen]);
-
-  useEffect(() => {
-    if (!isMediaPickerOpen) return;
-    return registerNavLayer({
-      id: "chat-media-picker",
-      priority: 80,
-      isOpen: () => true,
-      close: () => setIsMediaPickerOpen(false),
-    });
-  }, [isMediaPickerOpen]);
 
   useEffect(() => {
     if (!pinnedListOpen) return;
@@ -1584,17 +1629,41 @@ export function ChatArea({
     };
   }, [selectedChat?.id, user?.id]);
 
+  const rightPanelMode = layout.panel === "none" ? null : layout.panel;
+  const activeRightPanel =
+    selectedChat && rightPanel && rightPanel.kind !== "channel" && rightPanel.chatId === selectedChat.id
+      ? rightPanel
+      : null;
+  const activeUserPanel = activeRightPanel?.kind === "user" ? activeRightPanel : null;
+  const activeGroupPanel = activeRightPanel?.kind === "group" ? activeRightPanel : null;
+  const activeMediaPanel = activeRightPanel?.kind === "media" ? activeRightPanel : null;
+  const panelFullscreen = isMobile || layout.mode === "single-profile";
+
   return (
     <>
-      <main className={cn(
-        // Только compositor-свойства: transform + opacity. Никаких height/
-        // top/left/margin и фильтров в transition — переход не дёргает layout.
-        "flex-1 flex flex-col relative z-10 transform-gpu will-change-transform transition-[transform,opacity] duration-300 ease-out bg-black/[0.02] min-h-0 min-w-0 overflow-hidden",
-        isMobile && !selectedChat && (activeTab === 'chats' || activeTab === 'community' || activeTab === 'feed') ? "translate-x-full absolute inset-y-0 opacity-0 pointer-events-none" : "translate-x-0 opacity-100 relative"
-      )}>
+      <main
+        ref={mainRef}
+        inert={desktopChatHidden ? true : undefined}
+        aria-hidden={desktopChatHidden ? true : undefined}
+        onFocusCapture={() => { chatHadFocusRef.current = true; }}
+        onBlurCapture={(event) => {
+          const next = event.relatedTarget as Node | null;
+          if (next && !mainRef.current?.contains(next)) {
+            chatHadFocusRef.current = false;
+          }
+        }}
+        className={cn(
+          // Только compositor-свойства: transform + opacity. Никаких height/
+          // top/left/margin и фильтров в transition — переход не дёргает layout.
+          "flex-col relative z-10 transform-gpu will-change-transform transition-[transform,opacity] duration-300 ease-out bg-black/[0.02] min-h-0 min-w-0 overflow-hidden",
+          desktopChatHidden ? "hidden" : "flex flex-1",
+          !isMobile && layout.mode === "three-columns" && "min-w-[440px]",
+          isMobile && !selectedChat && (activeTab === 'chats' || activeTab === 'community' || activeTab === 'feed') ? "translate-x-full absolute inset-y-0 opacity-0 pointer-events-none" : "translate-x-0 opacity-100 relative"
+        )}>
         <ChatHeader
           selectedChat={selectedChat}
           isMobile={isMobile}
+          showBack={isMobile || layout.mode === "single-chat"}
           activeMode={activeMode}
           user={user}
           isOnline={selectedChat ? onlineUsers.has(selectedChat.id) : false}
@@ -1796,8 +1865,8 @@ export function ChatArea({
             user={user}
             isMobile={isMobile}
             textareaRef={textareaRef}
-            isFullPickerOpen={isMediaPickerOpen}
-            onToggleFullPicker={() => setIsMediaPickerOpen(prev => !prev)}
+            isFullPickerOpen={mediaPickerOpen}
+            onToggleFullPicker={handleToggleFullPicker}
           />
         )}
 
@@ -1832,53 +1901,53 @@ export function ChatArea({
           </AnimatePresence>
       </main>
 
-      {/* Profile View Panel & MediaPicker Panel (Right) */}
+      {/* Right panel slot: media picker / user profile / group profile */}
       <AnimatePresence mode="wait">
-        {selectedChat && isMediaPickerOpen && !isMobile ? (
-          <motion.aside
+        {selectedChat && rightPanelMode && activeMediaPanel ? (
+          <RightPanelShell
             key="media-picker-panel"
-            initial={{ x: 100, opacity: 0, filter: "blur(10px)" }}
-            animate={{ x: 0, opacity: 1, filter: "blur(0px)" }}
-            exit={{ x: 100, opacity: 0, filter: "blur(10px)" }}
-            transition={{ type: "spring", damping: 30, stiffness: 300, mass: 0.8 }}
-            className="flex flex-col z-40 shrink-0 border-l border-white/5 relative w-96 bg-[#0a0a0d]"
+            panelKey="media-picker-panel"
+            mode={rightPanelMode}
+            onClose={onCloseRightPanel}
+            panelClass={layout.panelClass}
+            fullscreen={panelFullscreen}
+            widthCss={layout.profileWidthCss}
           >
-            <button onClick={() => setIsMediaPickerOpen(false)} className="absolute top-4 right-4 w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white hover:bg-white/20 transition-colors z-10">
-              <X className="w-4 h-4" />
-            </button>
-            <div className="flex-1 overflow-hidden p-2">
-              <MediaPicker
-                onEmojiSelect={(e) => setNewMessage(prev => prev + e)}
-                onStickerSelect={() => {}}
-                onGifSelect={() => {}}
-              />
+            <div className="relative flex h-full min-h-0 w-full flex-col bg-[#0a0a0d]">
+              <button onClick={onCloseRightPanel} className="absolute top-4 right-4 w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-white hover:bg-white/20 transition-colors z-10">
+                <X className="w-4 h-4" />
+              </button>
+              <div className="flex-1 overflow-hidden p-2">
+                <MediaPicker
+                  onEmojiSelect={(e) => setNewMessage(prev => prev + e)}
+                  onStickerSelect={() => {}}
+                  onGifSelect={() => {}}
+                />
+              </div>
             </div>
-          </motion.aside>
-        ) : selectedChat && isRightPanelOpen && profileViewUserId ? (
-          <motion.aside
-            key="sender-profile-panel"
-            initial={isMobile ? { x: "100%", opacity: 0 } : { x: 100, opacity: 0, filter: "blur(10px)" }}
-            animate={{ x: 0, opacity: 1, filter: "blur(0px)" }}
-            exit={isMobile ? { x: "100%", opacity: 0 } : { x: 100, opacity: 0, filter: "blur(10px)" }}
-            transition={{ type: "spring", damping: 30, stiffness: 300, mass: 0.8 }}
-            className={cn(
-              "flex flex-col z-40 shrink-0",
-              isMobile ? "fixed inset-0 w-full h-full safe-top safe-bottom bg-[#0a0a0d]" : "border-l border-white/5 relative w-96"
-            )}
+          </RightPanelShell>
+        ) : selectedChat && rightPanelMode && activeUserPanel ? (
+          <RightPanelShell
+            key="profile-panel"
+            panelKey="profile-panel"
+            mode={rightPanelMode}
+            onClose={onCloseRightPanel}
+            panelClass={layout.panelClass}
+            fullscreen={panelFullscreen}
+            widthCss={layout.profileWidthCss}
           >
-            {/* Профиль участника, открытый кликом по аватарке/нику в чате.
-                Пока данные грузятся — спиннер (иначе на мобильном мелькал бы
-                профиль группы под профилем участника). */}
-            {viewedProfile ? (
+            {/* Профиль участника/собеседника. Пока данные грузятся — спиннер. */}
+            {viewedProfile && viewedProfile.id === activeUserPanel.userId ? (
               <ProfileViewPanel
                 profile={{
                   ...viewedProfile,
-                  is_online: onlineUsers.has(profileViewUserId),
+                  is_online: onlineUsers.has(activeUserPanel.userId),
                   last_seen_label: formatRelativeTime(selectedChat.lastMessageTime || new Date().toISOString()),
                 }}
-                isOwn={profileViewUserId === user?.id}
-                onClose={() => { setProfileViewUserId(null); setIsRightPanelOpen(false); }}
+                isOwn={activeUserPanel.userId === user?.id}
+                onClose={onCloseRightPanel}
                 chatId={selectedChat.id}
+                variant={layout.panel === "fill" ? "wide" : "column"}
                 onMuteToggle={() => {}}
                 isContact={isContact}
                 contactBusy={contactSaving}
@@ -1886,28 +1955,37 @@ export function ChatArea({
                 onCall={() => onCall(false)}
                 onVideoCall={() => onCall(true)}
                 onBlock={async () => {
-                  await supabase.from("blocks").insert({ blocker_id: user?.id, blocked_id: profileViewUserId });
+                  await supabase.from("blocks").insert({ blocker_id: user?.id, blocked_id: activeUserPanel.userId });
                 }}
                 onReport={() => {}}
-                onClearHistory={() => {}}
+                onClearHistory={
+                  !isGroupChat && activeUserPanel.userId === selectedChat.id
+                    ? async () => {
+                        if (user) {
+                          await supabase.from("messages").delete().or(
+                            `and(sender_id.eq.${user.id},receiver_id.eq.${selectedChat.id}),and(sender_id.eq.${selectedChat.id},receiver_id.eq.${user.id})`
+                          );
+                          setMessages([]);
+                        }
+                      }
+                    : () => {}
+                }
               />
             ) : (
               <div className="flex-1 flex items-center justify-center">
                 <Loader className="w-6 h-6 text-zinc-500 animate-spin" />
               </div>
             )}
-          </motion.aside>
-        ) : selectedChat && isRightPanelOpen && !profileViewUserId && isGroupChat ? (
-          <motion.aside
+          </RightPanelShell>
+        ) : selectedChat && rightPanelMode && activeGroupPanel && isGroupChat ? (
+          <RightPanelShell
             key="group-profile-panel"
-            initial={isMobile ? { x: "100%", opacity: 0 } : { x: 100, opacity: 0, filter: "blur(10px)" }}
-            animate={{ x: 0, opacity: 1, filter: "blur(0px)" }}
-            exit={isMobile ? { x: "100%", opacity: 0 } : { x: 100, opacity: 0, filter: "blur(10px)" }}
-            transition={{ type: "spring", damping: 30, stiffness: 300, mass: 0.8 }}
-            className={cn(
-              "flex flex-col z-40 shrink-0",
-              isMobile ? "fixed inset-0 w-full h-full safe-top safe-bottom bg-[#0a0a0d]" : "border-l border-white/5 relative w-96"
-            )}
+            panelKey="group-profile-panel"
+            mode={rightPanelMode}
+            onClose={onCloseRightPanel}
+            panelClass={layout.panelClass}
+            fullscreen={panelFullscreen}
+            widthCss={layout.profileWidthCss}
           >
             {/* ПРОФИЛЬ ГРУППЫ: шапка/состав/роли + ТОЧКИ ДЛЯ настроек
                 (настройки = твоя часть: имя/ава, участники, админы, кик). */}
@@ -1923,51 +2001,10 @@ export function ChatArea({
               onRefreshMembers={groupMembersState.refetch}
               onGroupUpdated={(patch) => onChatUpdated?.(selectedChat.id, patch)}
               onExited={() => onChatRemoved?.(selectedChat.id)}
-              onClose={() => { setProfileViewUserId(null); setIsRightPanelOpen(false); }}
+              onClose={onCloseRightPanel}
             />
-          </motion.aside>
-        ) : selectedChat && isRightPanelOpen && viewedProfile && (
-          <motion.aside
-            key="profile-panel"
-            initial={isMobile ? { x: "100%", opacity: 0 } : { x: 100, opacity: 0, filter: "blur(10px)" }}
-            animate={{ x: 0, opacity: 1, filter: "blur(0px)" }}
-            exit={isMobile ? { x: "100%", opacity: 0 } : { x: 100, opacity: 0, filter: "blur(10px)" }}
-            transition={{ type: "spring", damping: 30, stiffness: 300, mass: 0.8 }}
-            className={cn(
-              "flex flex-col z-40 shrink-0",
-              isMobile ? "fixed inset-0 w-full h-full safe-top safe-bottom bg-[#0a0a0d]" : "border-l border-white/5 relative w-96"
-            )}
-          >
-            <ProfileViewPanel
-              profile={{
-                ...viewedProfile,
-                is_online: onlineUsers.has(selectedChat.id),
-                last_seen_label: formatRelativeTime(selectedChat.lastMessageTime || new Date().toISOString()),
-              }}
-              isOwn={selectedChat.id === user?.id}
-              onClose={() => setIsRightPanelOpen(false)}
-              chatId={selectedChat.id}
-              onMuteToggle={() => {}}
-              isContact={isContact}
-              contactBusy={contactSaving}
-              onToggleContact={toggleContact}
-              onCall={() => onCall(false)}
-              onVideoCall={() => onCall(true)}
-              onBlock={async () => {
-                await supabase.from("blocks").insert({ blocker_id: user?.id, blocked_id: selectedChat.id });
-              }}
-              onReport={() => {}}
-              onClearHistory={async () => {
-                if (user) {
-                  await supabase.from("messages").delete().or(
-                    `and(sender_id.eq.${user.id},receiver_id.eq.${selectedChat.id}),and(sender_id.eq.${selectedChat.id},receiver_id.eq.${user.id})`
-                  );
-                  setMessages([]);
-                }
-              }}
-            />
-          </motion.aside>
-        )}
+          </RightPanelShell>
+        ) : null}
       </AnimatePresence>
 
       {selectedChat && (

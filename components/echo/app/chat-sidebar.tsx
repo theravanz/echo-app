@@ -179,7 +179,7 @@ export function ChatSidebar({
   };
 
   return (
-    <aside className="w-full md:w-[350px] lg:w-[390px] border-r border-border flex flex-col bg-background/95 backdrop-blur-2xl z-20 shrink-0 transition-all duration-300 h-full safe-top">
+    <aside className="w-full h-full min-h-0 min-w-0 border-r border-border flex flex-col bg-background/95 backdrop-blur-2xl z-20 transition-all duration-300 safe-top">
       {/* ── 1. macOS Header ── */}
       <div className="h-16 px-5 flex items-center justify-between border-b border-white/5 shrink-0">
         <div className="flex items-center gap-2">

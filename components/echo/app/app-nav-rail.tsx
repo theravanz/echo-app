@@ -41,7 +41,7 @@ export function AppNavRail({
   };
 
   return (
-    <aside className="hidden md:flex w-20 h-full flex-col items-center justify-between py-5 border-r border-white/5 bg-zinc-950/80 backdrop-blur-2xl shrink-0 z-30 select-none relative">
+    <aside className="flex w-20 h-full flex-col items-center justify-between py-5 border-r border-white/5 bg-zinc-950/80 backdrop-blur-2xl shrink-0 z-30 select-none relative">
       {/* ── 1. Верхняя часть: Логотип + Папки ── */}
 {/* ── 1. Верхняя часть: Логотип + Папки ── */}
 <div className="flex flex-col items-center gap-5 w-full">

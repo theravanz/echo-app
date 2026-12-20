@@ -44,6 +44,10 @@ export interface ChannelViewProps {
   hint: ChannelHint | null;
   reconnectNonce: number;
   onBack: () => void;
+  /** single-chat на десктопе: показать стрелку возврата к списку. */
+  showBack?: boolean;
+  /** Клик по аватару/имени и пункт меню «Профиль канала». */
+  onOpenProfile?: () => void;
   onSubscribe: (channelId: string) => Promise<void>;
   onUnsubscribe: (channelId: string) => Promise<void>;
   onToggleMute: (channelId: string, muted: boolean) => Promise<void>;
@@ -70,6 +74,8 @@ export function ChannelView({
   hint,
   reconnectNonce,
   onBack,
+  showBack,
+  onOpenProfile,
   onSubscribe,
   onUnsubscribe,
   onToggleMute,
@@ -334,8 +340,10 @@ export function ChannelView({
       <ChatHeader
         selectedChat={headerChat}
         isMobile={isMobile}
+        showBack={showBack}
         isOnline={false}
         onBack={onBack}
+        onOpenProfile={onOpenProfile}
         channelSubscribed={isSubscribed}
         channelMuted={isMuted}
         channelActionBusy={subscribeBusy || muteBusy}

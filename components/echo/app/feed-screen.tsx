@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   TbAlertCircle as AlertCircle,
+  TbArrowLeft as ArrowLeft,
   TbArrowUp as ArrowUp,
   TbCompass as Compass,
   TbLoader2 as Loader,
@@ -19,6 +20,9 @@ import { ChannelPostCard } from "./channel-post";
 export interface FeedScreenProps {
   user: UserProfile | null;
   isMobile?: boolean;
+  /** single-chat: вернуться к списку чатов. */
+  showBack?: boolean;
+  onBack?: () => void;
   onOpenChannel: (channel: Channel) => void;
   onOpenSettings?: () => void;
 }
@@ -83,6 +87,8 @@ function FeedSkeleton() {
 export function FeedScreen({
   user,
   isMobile = false,
+  showBack = false,
+  onBack,
   onOpenChannel,
   onOpenSettings,
 }: FeedScreenProps) {
@@ -223,13 +229,25 @@ export function FeedScreen({
       >
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
           <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <h1 className="truncate font-display text-xl font-bold tracking-tight md:text-2xl">
-                Лента
-              </h1>
-              <p className="truncate text-xs text-muted-foreground">
-                Публичные каналы Echo
-              </p>
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {showBack && (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  aria-label="Назад к списку чатов"
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/5 bg-white/[0.03] text-muted-foreground transition-colors hover:bg-white/[0.07] hover:text-foreground"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+              )}
+              <div className="min-w-0 flex-1">
+                <h1 className="truncate font-display text-xl font-bold tracking-tight md:text-2xl">
+                  Лента
+                </h1>
+                <p className="truncate text-xs text-muted-foreground">
+                  Публичные каналы Echo
+                </p>
+              </div>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <button

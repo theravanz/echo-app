@@ -6,6 +6,11 @@ import { motion, AnimatePresence } from "framer-motion";
 import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { useWorkspaceLayout } from "@/hooks/use-workspace-layout";
+import {
+  isRightPanelTargetValid,
+  type RightPanelTarget,
+} from "@/lib/workspace-layout";
 import { supabase, ensureSupabaseSessionFresh, resolveLocalIdentity, restoreSupabaseSessionFromPersisted } from "@/lib/supabase";
 import { STARTUP_BG } from "@/lib/startup-bg";
 import { useTranslation } from "@/hooks/use-translation";
@@ -46,6 +51,8 @@ import type { ForwardMeta } from "@/lib/forward-meta";
 import { getChannelClient } from "@/lib/channel-api";
 import { AppNavRail } from "@/components/echo/app/app-nav-rail";
 import { AudioPlayerProvider } from "@/components/echo/app/audio-player-provider";
+import { RightPanelShell } from "@/components/echo/app/right-panel-shell";
+import { ChannelProfilePanel } from "@/components/echo/app/channel-profile-panel";
 
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
@@ -300,7 +307,14 @@ function EchoAppContent() {
     void bindMediaCacheAccount(user?.id ?? null);
   }, [user?.id]);
 
-  const [isRightPanelOpen, setIsRightPanelOpen] = useState(false); 
+  // Единый target правой панели (профиль/группа/канал/медиапикер).
+  const [rightPanel, setRightPanel] = useState<RightPanelTarget | null>(null);
+  const isRightPanelOpen = rightPanel !== null;
+  const rightPanelRef = useRef<RightPanelTarget | null>(null);
+  rightPanelRef.current = rightPanel;
+  // Профиль, из которого открыли медиапикер: восстанавливаем после закрытия.
+  const mediaReturnPanelRef = useRef<RightPanelTarget | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   // Network queue + connection status идут ДО useChatList: список чатов
   // опирается на статус связи (офлайн → рендер из кэша без сетевых таймаутов).
@@ -377,6 +391,58 @@ function EchoAppContent() {
     [selectedChannel, channelChats],
   );
   const selectedChannelMuted = Boolean(selectedChannelChat?.channel_muted);
+
+  const hasConversation = Boolean(
+    selectedChat || selectedChannel || (activeTab === "feed" && !selectedChat),
+  );
+  const hasValidRightPanel =
+    rightPanel !== null &&
+    isRightPanelTargetValid(rightPanel, selectedChat, selectedChannel);
+  const layout = useWorkspaceLayout(rootRef, {
+    isMobile,
+    hasConversation,
+    hasRightPanel: hasValidRightPanel,
+  });
+
+  // Смена чата/канала инвалидирует открытую панель.
+  useEffect(() => {
+    setRightPanel((prev) => {
+      if (!prev) return prev;
+      if (isRightPanelTargetValid(prev, selectedChat, selectedChannel)) return prev;
+      mediaReturnPanelRef.current = null;
+      return null;
+    });
+  }, [selectedChat, selectedChannel]);
+
+  const handleOpenRightPanel = useCallback((target: RightPanelTarget) => {
+    if (target.kind === "media") {
+      const current = rightPanelRef.current;
+      if (current && current.kind !== "media" && current.kind !== "channel") {
+        mediaReturnPanelRef.current = current;
+      }
+      setRightPanel(target);
+      return;
+    }
+    mediaReturnPanelRef.current = null;
+    setRightPanel(target);
+  }, []);
+
+  const handleCloseRightPanel = useCallback(() => {
+    const current = rightPanelRef.current;
+    if (current?.kind === "media") {
+      const restore = mediaReturnPanelRef.current;
+      mediaReturnPanelRef.current = null;
+      if (
+        restore &&
+        isRightPanelTargetValid(restore, selectedChat, selectedChannel)
+      ) {
+        setRightPanel(restore);
+        return;
+      }
+    }
+    mediaReturnPanelRef.current = null;
+    setRightPanel(null);
+  }, [selectedChat, selectedChannel]);
 
   // Группа создана только что: fetchChats подтянет её в список, а эффект
   // ниже откроет чат, как только элемент появится (realtime/сеть).
@@ -455,7 +521,8 @@ function EchoAppContent() {
       originalChatRef.current = selectedChat;
       setSelectedChannel(null);
       setSelectedChat(chat);
-      setIsRightPanelOpen(true);
+      mediaReturnPanelRef.current = null;
+      setRightPanel({ kind: "user", userId: profile.id, chatId: profile.id });
     } catch (err) {
       console.error("Failed to open profile from mention:", err);
     }
@@ -589,9 +656,9 @@ const setEditingMessageSafe = (msg: any) => {
       id: "chat-right-panel",
       priority: 80,
       isOpen: () => true,
-      close: () => setIsRightPanelOpen(false),
+      close: handleCloseRightPanel,
     });
-  }, [isRightPanelOpen]);
+  }, [isRightPanelOpen, handleCloseRightPanel]);
 
   useEffect(() => {
     if (!editingMessage) return;
@@ -622,6 +689,8 @@ const setEditingMessageSafe = (msg: any) => {
       close: () => {
         // Та же onBack-логика, что и у стрелки в ChatHeader — не переписываем.
         setSelectedChat(null);
+        mediaReturnPanelRef.current = null;
+        setRightPanel(null);
         if (isMobile) setSearchOpen(false);
       },
     });
@@ -637,6 +706,8 @@ const setEditingMessageSafe = (msg: any) => {
       isOpen: () => true,
       close: () => {
         setSelectedChannel(null);
+        mediaReturnPanelRef.current = null;
+        setRightPanel(null);
         if (isMobile) setSearchOpen(false);
       },
     });
@@ -795,7 +866,8 @@ const setEditingMessageSafe = (msg: any) => {
             try {
               const channel = await client.getChannelByUsername(username);
               setSelectedChat(null);
-              setIsRightPanelOpen(false);
+              mediaReturnPanelRef.current = null;
+              setRightPanel(null);
               setSelectedChannel(channel);
               return;
             } catch (e) {
@@ -810,6 +882,8 @@ const setEditingMessageSafe = (msg: any) => {
 
     if (existing) {
       setSelectedChannel(null);
+      mediaReturnPanelRef.current = null;
+      setRightPanel(null);
       setSelectedChat(existing);
       // История загрузится эффектом ChatArea при смене selectedChat.id —
       // второй явный вызов давал дублирующий сетевой запрос.
@@ -834,7 +908,8 @@ const setEditingMessageSafe = (msg: any) => {
             setIsSettingsOpen(false);
             setActiveTab("chats");
             setSelectedChat(null);
-            setIsRightPanelOpen(false);
+            mediaReturnPanelRef.current = null;
+            setRightPanel(null);
             setSelectedChannel(channel);
             return;
           } catch (e) {
@@ -845,7 +920,7 @@ const setEditingMessageSafe = (msg: any) => {
 
       await openChatByUsername(username);
     },
-    [openChatByUsername, setSelectedChat, setSelectedChannel, setIsRightPanelOpen],
+    [openChatByUsername, setSelectedChat, setSelectedChannel],
   );
 
   const { notifyNewMessage } = useNotifications({ user, chats, settings: notificationSettings, onNotificationClick: (chatId) => setSelectedChat(chats.find(c => c.id === chatId) || null) });
@@ -1518,6 +1593,7 @@ useEffect(() => {
   return (
     <div
       id="echo-app-root"
+      ref={rootRef}
       style={
         isMobile && mobileViewport
           ? { height: `${mobileViewport.height}px`, top: `${mobileViewport.top}px` }
@@ -1556,7 +1632,7 @@ useEffect(() => {
       )}
 
       {/* --- 1. Folder Nav Rail --- */}
-      {!isMobile && (
+      {layout.showNavRail && (
         <AppNavRail
         activeFolderId="all"
         />
@@ -1564,15 +1640,28 @@ useEffect(() => {
 
       {/* --- 2. List Sidebar --- */}
       <motion.div
-        style={{ x: sidebarX }}
+        style={
+          isMobile
+            ? { x: sidebarX }
+            : layout.sidebar === "column"
+              ? { width: layout.sidebarWidth }
+              : undefined
+        }
+        inert={!isMobile && layout.sidebar === "hidden" ? true : undefined}
+        aria-hidden={!isMobile && layout.sidebar === "hidden" ? true : undefined}
         className={cn(
           // BACK-NAV edge-swipe: при открытом чате на мобиле сайдбар НЕ
           // размонтируется (hidden) — он постоянно живёт за левым краем
           // (x = -W из use-edge-back) и подъезжает синхронно с жестом.
           // Это убирает «моргание» списка: mount в момент жеста его и давал.
-          isMobile && (selectedChat || selectedChannel)
-            ? "absolute inset-y-0 left-0 w-full flex z-0"
-            : "w-full md:w-auto flex shrink-0 h-full relative z-0"
+          isMobile
+            ? (selectedChat || selectedChannel)
+              ? "absolute inset-y-0 left-0 w-full flex z-0"
+              : "w-full flex h-full relative z-0"
+            : cn(
+                layout.sidebarClass,
+                layout.sidebar === "column" && "shrink-0",
+              )
         )}
       >
         <ChatSidebar
@@ -1594,6 +1683,8 @@ useEffect(() => {
           onSearch={handleSearch}
           onSearchFocus={setIsSearchFocused}
           onStartChat={(p) => handleStartChat(p, chats, (chat) => {
+            mediaReturnPanelRef.current = null;
+            setRightPanel(null);
             setSelectedChat(chat);
           }, (prof) => setChats(prev => prev.some(c => c.id === prof.id) ? prev : [...prev, {
             ...prof,
@@ -1608,9 +1699,10 @@ useEffect(() => {
             avatar_media: prof.avatar_media ?? null,
           } as Chat]))}
           onSelectChat={(chat) => {
+            mediaReturnPanelRef.current = null;
+            setRightPanel(null);
             if (chat.type === "channel" && chat.channel) {
               setSelectedChat(null);
-              setIsRightPanelOpen(false);
               setSelectedChannel(chat.channel);
             } else {
               setSelectedChannel(null);
@@ -1646,6 +1738,8 @@ useEffect(() => {
               unread: 0,
             });
             setSelectedChat(null);
+            mediaReturnPanelRef.current = null;
+            setRightPanel(null);
             setSelectedChannel(channel as unknown as Channel);
             void refreshChannels();
           }}
@@ -1655,54 +1749,105 @@ useEffect(() => {
       {/* --- 3. Main Communication Area --- */}
       <motion.div
         style={{ x: dragX }}
+        inert={!isMobile && layout.main === "hidden" ? true : undefined}
+        aria-hidden={!isMobile && layout.main === "hidden" ? true : undefined}
         className={cn(
           "min-w-0 min-h-0",
           // На мобиле с открытым чатом ChatArea — фуллскрин-оверлей над
           // сайдбаром: во время edge-жеста он уезжает вправо, открывая список.
           // Вкладка «Лента» на мобиле тоже открывается поверх списка.
-          isMobile && (selectedChat || selectedChannel || activeTab === "feed")
-            ? "absolute inset-0 z-20 flex"
-            : "flex-1 flex relative"
+          isMobile
+            ? (selectedChat || selectedChannel || activeTab === "feed")
+              ? "absolute inset-0 z-20 flex"
+              : "flex-1 flex relative"
+            : layout.main === "hidden"
+              ? "hidden"
+              : "flex-1 flex relative"
         )}
       >
         {selectedChannel ? (
-          <ChannelView
-            user={user}
-            channel={selectedChannel}
-            chats={chats}
-            isMobile={isMobile}
-            connectionStatus={connectionStatus}
-            isSubscribed={channelSubscribedIds.has(selectedChannel.id)}
-            isMuted={selectedChannelMuted}
-            hint={channelHint}
-            reconnectNonce={channelReconnectNonce}
-            onBack={() => {
-              setSelectedChannel(null);
-              if (isMobile) setSearchOpen(false);
-            }}
-            onSubscribe={subscribeChannel}
-            onUnsubscribe={unsubscribeChannel}
-            onToggleMute={setChannelMuted}
-            onRead={noteChannelRead}
-            onForward={async (post, targetChatId) => {
-              const targetChat = chats.find((c) => c.id === targetChatId);
-              if (!targetChat || !user) throw new Error("Чат недоступен");
-              await forwardChannelPostToChat({
-                post,
-                channel: selectedChannel,
-                targetChat,
-                user,
-                encryptMessage,
-              });
-            }}
-          />
+          <>
+            <div
+              inert={!isMobile && !layout.chatVisible ? true : undefined}
+              aria-hidden={!isMobile && !layout.chatVisible ? true : undefined}
+              className={cn(
+                "flex min-h-0 min-w-0 flex-1 flex-col",
+                !isMobile && !layout.chatVisible && "hidden",
+              )}
+            >
+              <ChannelView
+                user={user}
+                channel={selectedChannel}
+                chats={chats}
+                isMobile={isMobile}
+                showBack={isMobile || layout.mode === "single-chat"}
+                onOpenProfile={() => {
+                  handleOpenRightPanel({ kind: "channel", channelId: selectedChannel.id });
+                }}
+                connectionStatus={connectionStatus}
+                isSubscribed={channelSubscribedIds.has(selectedChannel.id)}
+                isMuted={selectedChannelMuted}
+                hint={channelHint}
+                reconnectNonce={channelReconnectNonce}
+                onBack={() => {
+                  setSelectedChannel(null);
+                  mediaReturnPanelRef.current = null;
+                  setRightPanel(null);
+                  if (isMobile) setSearchOpen(false);
+                }}
+                onSubscribe={subscribeChannel}
+                onUnsubscribe={unsubscribeChannel}
+                onToggleMute={setChannelMuted}
+                onRead={noteChannelRead}
+                onForward={async (post, targetChatId) => {
+                  const targetChat = chats.find((c) => c.id === targetChatId);
+                  if (!targetChat || !user) throw new Error("Чат недоступен");
+                  await forwardChannelPostToChat({
+                    post,
+                    channel: selectedChannel,
+                    targetChat,
+                    user,
+                    encryptMessage,
+                  });
+                }}
+              />
+            </div>
+            <AnimatePresence mode="wait">
+              {rightPanel?.kind === "channel" &&
+                rightPanel.channelId === selectedChannel.id &&
+                layout.panel !== "none" && (
+                  <RightPanelShell
+                    key="channel-profile-panel"
+                    panelKey="channel-profile-panel"
+                    mode={layout.panel}
+                    onClose={handleCloseRightPanel}
+                    panelClass={layout.panelClass}
+                    fullscreen={isMobile || layout.mode === "single-profile"}
+                    widthCss={layout.profileWidthCss}
+                  >
+                    <ChannelProfilePanel
+                      channel={selectedChannel}
+                      isSubscribed={channelSubscribedIds.has(selectedChannel.id)}
+                      isMuted={selectedChannelMuted}
+                      onClose={handleCloseRightPanel}
+                      onSubscribe={subscribeChannel}
+                      onUnsubscribe={unsubscribeChannel}
+                      onToggleMute={setChannelMuted}
+                    />
+                  </RightPanelShell>
+                )}
+            </AnimatePresence>
+          </>
         ) : activeTab === "feed" && !selectedChat ? (
           <FeedScreen
             user={user}
             isMobile={isMobile}
+            showBack={!isMobile && layout.mode === "single-chat"}
+            onBack={() => setActiveTab("chats")}
             onOpenChannel={(channel) => {
               setSelectedChat(null);
-              setIsRightPanelOpen(false);
+              mediaReturnPanelRef.current = null;
+              setRightPanel(null);
               setSelectedChannel(channel);
             }}
             onOpenSettings={() => setIsSettingsOpen(true)}
@@ -1714,12 +1859,16 @@ useEffect(() => {
           isMobile={isMobile}
           activeMode={activeMode}
           activeTab={activeTab}
-          isRightPanelOpen={isRightPanelOpen}
-          setIsRightPanelOpen={setIsRightPanelOpen}
+          rightPanel={rightPanel}
+          layout={layout}
+          onOpenRightPanel={handleOpenRightPanel}
+          onCloseRightPanel={handleCloseRightPanel}
           onlineUsers={onlineUsers}
           chats={chats}
           onBack={() => {
             setSelectedChat(null);
+            mediaReturnPanelRef.current = null;
+            setRightPanel(null);
             if (isMobile) setSearchOpen(false);
           }}
           onCall={(withVideo) => startOutgoingCall(withVideo)}
@@ -1787,7 +1936,8 @@ useEffect(() => {
             messageMemoryCache.delete(chatId);
             setChats((prev) => prev.filter((c) => c.id !== chatId));
             setSelectedChat((prev) => (prev?.id === chatId ? null : prev));
-            setIsRightPanelOpen(false);
+            mediaReturnPanelRef.current = null;
+            setRightPanel(null);
           }}
         />
         )}

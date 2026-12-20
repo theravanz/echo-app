@@ -328,7 +328,7 @@ export function GroupProfilePanel({
 
   return (
     <ScreenDirectionContext.Provider value={dir}>
-      <div className="absolute inset-0 z-50 flex flex-col overflow-hidden bg-background text-foreground safe-top safe-bottom">
+      <div className="absolute inset-0 z-50 flex min-w-0 flex-col overflow-hidden bg-background text-foreground safe-top safe-bottom">
         {/* Внутренний слой — как контент в SettingsModal: absolute-экраны и
             диалоги позиционируются уже внутри Safe Area, а не под системными
             панелями телефона. */}

@@ -31,6 +31,8 @@ interface ChatHeaderProps {
   isOnline: boolean;
   lastSeenLabel?: string | null;
   onBack: () => void;
+  /** Показывать стрелку «Назад» (мобильный или single-режим). */
+  showBack?: boolean;
   onOpenProfile?: () => void;
   onOpenBgPicker?: () => void;
   onClearChat?: () => void;
@@ -45,6 +47,7 @@ interface ChatHeaderProps {
 export const ChatHeader = memo(function ChatHeader({
   selectedChat,
   isMobile,
+  showBack,
   onBack,
   onOpenProfile,
   onOpenBgPicker,
@@ -59,6 +62,7 @@ export const ChatHeader = memo(function ChatHeader({
 }: ChatHeaderProps) {
   if (!selectedChat) return null;
 
+  const shouldShowBack = showBack ?? isMobile;
   const isGroup = selectedChat.type === 'group';
   const isChannel = selectedChat.type === 'channel';
   const memberCount = selectedChat.member_count ?? 1;
@@ -78,7 +82,7 @@ export const ChatHeader = memo(function ChatHeader({
         isMobile ? "h-auto pb-3 safe-pt-header px-3" : "h-20 px-6"
       )}
     >
-      {isMobile && (
+      {shouldShowBack && (
         <Button
           variant="ghost"
           size="icon"
@@ -141,7 +145,7 @@ export const ChatHeader = memo(function ChatHeader({
       </div>
 
       <div className="flex items-center shrink-0" style={{ gap: isMobile ? 8 : 16 }}>
-        {(!isChannel || onToggleChannelMute || onToggleChannelSubscription) && (
+        {(!isChannel || onOpenProfile || onToggleChannelMute || onToggleChannelSubscription) && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -158,6 +162,11 @@ export const ChatHeader = memo(function ChatHeader({
           >
             {isChannel ? (
               <>
+                {onOpenProfile && (
+                  <DropdownMenuItem onClick={onOpenProfile} className="rounded-xl p-2.5 text-sm cursor-pointer">
+                    <TbUser className="w-4 h-4 mr-3 text-zinc-400" /> Профиль канала
+                  </DropdownMenuItem>
+                )}
                 {channelSubscribed && onToggleChannelMute && (
                   <DropdownMenuItem
                     disabled={channelActionBusy}

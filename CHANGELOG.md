@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Changed — Adaptive three-column workspace layout
+
+- **Layout model** (`lib/workspace-layout.ts`, `hooks/use-workspace-layout.ts`):
+  - added pure `computeWorkspaceLayout()` with shared constants (`NAV_W = 80`, `SIDEBAR_MD = 350`, `SIDEBAR_LG = 390`, `CHAT_MIN = 440`, `PROFILE_MIN = 360`, `PROFILE_W = clamp(360px, 26vw, 400px)`) covering `mobile`, `single-chat`, `single-profile`, `sidebar-chat`, `sidebar-profile`, and `three-columns`;
+  - added `useWorkspaceLayout()` that measures `#echo-app-root` via `ResizeObserver` + `useLayoutEffect` (first measurement before paint) and derives nav-rail/sidebar/chat/panel visibility and widths.
+- **App shell** (`app/app/page.tsx`, `components/echo/app/app-nav-rail.tsx`, `components/echo/app/chat-sidebar.tsx`):
+  - replaced `isRightPanelOpen` with a unified `rightPanel: RightPanelTarget | null` (`user`, `group`, `channel`, `media`) shared by chat, channel profile, and media picker;
+  - sidebar/right-panel widths now come from the computed layout; removed structural `w-96`, `md:w-[350px]`, and `lg:w-[390px]`;
+  - channel profile opens in the same right-panel slot, with a minimal `ChannelProfilePanel` (avatar, name, username, description, subscriber/post counters, subscribe/mute actions) and header/menu entry points;
+  - media picker moved into the shared right-panel slot (`{kind: "media", chatId}`) with profile restoration on close.
+- **Chat and panels** (`components/echo/app/chat-area.tsx`, `right-panel-shell.tsx`, `profile-view-panel.tsx`, `group-profile/group-profile-panel.tsx`, `chat-header.tsx`, `channel-view.tsx`, `feed-screen.tsx`):
+  - added `RightPanelShell` for column/fill/mobile-overlay modes and shared animations;
+  - chat is hidden with `hidden`/`inert`/`aria-hidden` in panel-only modes without unmounting, preserving drafts, scroll, and pickers; scroll/focus restore runs when it becomes visible again;
+  - added desktop `showBack` support for `single-chat` in chat/channel headers and the feed screen; `ProfileViewPanel` now centers content in wide fill mode;
+  - kept mobile `<768` overlay, edge-swipe, and tab-bar mechanics unchanged.
+- **Tests** (`tests/workspace-layout.test.mjs`):
+  - added threshold and invariant tests for 767/768, 789/790, 869/870, 1023/1024, 1269/1270, and 1279/1280, including `hasConversation` / `hasRightPanel` combinations.
+
 ### Fixed — Cold start, offline reload, and local identity
 
 - **Startup frame** (`src-tauri/tauri.conf.json`, `app/layout.tsx`, `lib/startup-bg.ts`):

@@ -182,9 +182,12 @@ export function ProfileViewPanel({
   onToggleContact,
   chatId,
   isOwn = false,
+  variant = "column",
 }: {
   profile: ViewedProfile;
   onClose: () => void;
+  /** column — обычная колонка 360–400px; wide — fill-режим с центрированием. */
+  variant?: "column" | "wide";
   /** Это собственный профиль (владельцу можно расшифровать свой legacy v1). */
   isOwn?: boolean;
   /** Чат, из которого открыт профиль: нужен для возврата из мини-плеера. */
@@ -260,8 +263,9 @@ export function ProfileViewPanel({
   };
 
   return (
-    <div className="flex flex-col h-full bg-background text-foreground overflow-hidden">
-      <div className="flex-1 overflow-y-auto overscroll-contain scrollbar-hide">
+    <div className="flex w-full min-w-0 flex-col h-full bg-background text-foreground overflow-hidden">
+      <div className="flex w-full min-w-0 flex-1 overflow-y-auto overscroll-contain scrollbar-hide">
+        <div className={cn("w-full min-w-0", variant === "wide" && "mx-auto max-w-[560px]")}>
         {/* Banner + avatar */}
         <div
           className={cn(
@@ -707,6 +711,7 @@ export function ProfileViewPanel({
         )}
 
         <div className="h-6" />
+        </div>
       </div>
     </div>
   );
