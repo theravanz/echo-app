@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Fixed — Cold start, offline reload, and local identity
+
+- **Startup frame** (`src-tauri/tauri.conf.json`, `app/layout.tsx`, `lib/startup-bg.ts`):
+  - set the native window background to `#010105` (`oklch(0.08 0.02 280)`) and `theme: "Dark"`, added a critical inline `html, body` style, and used the same `STARTUP_BG` for the `/`, `/app`, and `/auth` shells; removed misleading `window.show()` calls.
+- **Startup routing and loaders** (`app/page.tsx`, `app/app/page.tsx`, `app/auth/page.tsx`):
+  - removed the full-screen purple `/app` Suspense fallback and replaced `useSearchParams` with a mount-time `?chat=` reader; `/` and `/app` bootstraps use `router.replace` and render only the dark shell (no startup spinner).
+- **Local identity source** (`lib/db.ts`, `lib/supabase.ts`):
+  - added `parseLocalSupabaseSession` / `readLocalSupabaseSession` for `sb-*-auth-token` storage (including chunked values) without calling `supabase.auth.getSession()`;
+  - added `resolveLocalIdentity()` with precedence `activeUserId → local Supabase session → SQLCipher` and a distinct `error` result for IPC/SQLCipher timeouts, so uncertainty is never treated as “not authenticated”;
+  - added explicit `activeUserId` persistence in localStorage and SQLCipher `secure_store` on login/session restore, cleared on explicit logout together with SQLCipher sessions;
+  - when several `sb-*` sessions exist without an active id, SQLCipher’s latest session wins (or the latest `expires_at` outside Tauri).
+- **Root bootstrap** (`app/page.tsx`):
+  - deep-link lookup and local identity resolution run in parallel; a local `userId` routes to `/app` regardless of token expiry, `source: "none"` routes to `/auth`, and timeout/error shows a dark retry screen instead of a false logout.
+- **`/app` initialization** (`app/app/page.tsx`):
+  - identity is resolved locally first; `user` is built from the local Supabase session plus `getCachedProfile()` and set immediately, then `fetchChats(userId)` starts cache-first;
+  - media-cache binding, profile-cache warming, token refresh, profile/device sync, and quarantine checks moved to background work after the first render;
+  - removed `supabase.auth.getSession()` and automatic `/auth` redirects from init; only a confirmed local `none` redirects;
+  - added an `uncertain` dark state with retry, a SQLCipher-only recovery attempt (`restoreSupabaseSessionFromPersisted`) on startup/reconnect, and an explicit “re-login required for network operations” banner without automatic redirect;
+  - background network sync is skipped when `navigator.onLine === false`.
+- **Manual session refresh** (`lib/db.ts`):
+  - `ensureSessionFresh()` now reads the local storage snapshot instead of `auth.getSession()`, exits immediately offline, probes Supabase before refreshing, and only then calls `refreshSession()`;
+  - added `createAuthTimeoutFetch()` passed to the Supabase client: it aborts only `/auth/v1/token` requests via `AbortController` (combining the caller signal) and leaves REST/storage/media fetches untouched;
+  - failed refreshes preserve the local session (restoring auth-storage keys removed by auth-js on 400/401), never sign out or clear the cache; successful refreshes persist the rotated session to SQLCipher and `activeUserId`.
+- **Tests** (`tests/local-identity.test.mjs`, `tests/session-refresh.test.mjs`):
+  - cover session parsing (valid/expired/malformed/chunked), active-id precedence, multiple sessions, SQLCipher fallback, timeout vs. `none`, logout cleanup, refresh offline/probe/failure paths, and auth-fetch timeout scope.
+
 ### Added — Shield Media v2 rollout documentation and environment template
 
 - **Rollout guide** (`docs/shield-media-v2-rollout.md`):
