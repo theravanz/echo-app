@@ -20,6 +20,15 @@ import {
   type Channel,
   type ChannelPost,
 } from "@/lib/channel-api";
+import {
+  ANON_ACCOUNT_KEY,
+  VIEW_MIN_MS,
+  VIEW_THRESHOLD,
+  enqueueView,
+  ensureHydrated,
+  hasClaimed,
+  resetMemory,
+} from "@/lib/channel-view-tracker";
 import { useChannelPosts } from "@/hooks/echo/use-channel-posts";
 import { ChatHeader } from "./chat-header";
 import { SecureAvatar } from "./secure-avatar";
@@ -56,6 +65,10 @@ export interface ChannelViewProps {
 }
 
 type ChannelRole = "owner" | "admin" | "editor" | null;
+
+function isDocumentVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState === "visible";
+}
 
 /**
  * Экран публичного канала.
@@ -166,12 +179,24 @@ export function ChannelView({
 
   const canPost = role === "owner" || role === "admin" || role === "editor";
 
-  // ── mark_read / view по IntersectionObserver: только видимые посты ──
+  // ── mark_read / view: только видимые посты ──
   const lastReadRef = useRef(0);
   const pendingReadRef = useRef(0);
   const readTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const readInFlightRef = useRef(false);
-  const viewedRef = useRef<Set<string>>(new Set());
+  const viewTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const visiblePostsRef = useRef<Map<string, boolean>>(new Map());
+  const prevAccountRef = useRef<string | null>(null);
+  const accountKey = user?.id ?? ANON_ACCOUNT_KEY;
+  const userId = user?.id ?? null;
+
+  // Единый трекер просмотров: персист per-account + общая очередь батча.
+  useEffect(() => {
+    const previous = prevAccountRef.current;
+    if (previous && previous !== accountKey) resetMemory(previous);
+    prevAccountRef.current = accountKey;
+    void ensureHydrated(accountKey);
+  }, [accountKey]);
 
   const flushRead = useCallback(async () => {
     if (!isSubscribed || canPost || !user?.id) return;
@@ -213,30 +238,80 @@ export function ChannelView({
     if (!root) return;
     if (typeof IntersectionObserver === "undefined") return;
 
+    const timers = viewTimersRef.current;
+    const visiblePosts = visiblePostsRef.current;
+    visiblePosts.clear();
+
+    const clearViewTimer = (postId: string) => {
+      const timer = timers.get(postId);
+      if (timer) {
+        clearTimeout(timer);
+        timers.delete(postId);
+      }
+    };
+
+    const scheduleView = (postId: string) => {
+      if (!postId || timers.has(postId)) return;
+      if (!isDocumentVisible()) return;
+      if (hasClaimed(accountKey, postId)) return;
+      const timer = setTimeout(() => {
+        timers.delete(postId);
+        if (!isDocumentVisible()) return;
+        if (!visiblePosts.get(postId)) return;
+        enqueueView(postId, { accountKey, userId });
+      }, VIEW_MIN_MS);
+      timers.set(postId, timer);
+    };
+
     const observer = new IntersectionObserver(
       (entries) => {
         let maxSeq = 0;
-        const client = getChannelClient();
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const el = entry.target as HTMLElement;
-          const seq = Number(el.dataset.channelSeq);
-          if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
-          // Просмотр: один view-ивент на пост за сессию, best-effort.
-          const postId = el.dataset.channelPostId;
-          if (client && postId && !viewedRef.current.has(postId)) {
-            viewedRef.current.add(postId);
-            void client.postEvent(postId, "view");
+          if (entry.isIntersecting) {
+            const seq = Number(el.dataset.channelSeq);
+            if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
           }
+          const postId = el.dataset.channelPostId;
+          if (!postId) continue;
+          // Просмотр: 60% видимости + выдержка 1 с, дедуп через общий трекер.
+          const qualified =
+            entry.isIntersecting && entry.intersectionRatio >= VIEW_THRESHOLD;
+          visiblePosts.set(postId, qualified);
+          if (qualified) scheduleView(postId);
+          else clearViewTimer(postId);
         }
         if (maxSeq > 0) scheduleRead(maxSeq);
       },
-      { root, threshold: 0.6 },
+      { root, threshold: VIEW_THRESHOLD },
     );
 
     root.querySelectorAll<HTMLElement>("[data-channel-seq]").forEach((el) => observer.observe(el));
-    return () => observer.disconnect();
-  }, [posts, scheduleRead]);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        for (const postId of Array.from(timers.keys())) clearViewTimer(postId);
+        return;
+      }
+      for (const [postId, qualified] of visiblePosts.entries()) {
+        if (qualified) scheduleView(postId);
+      }
+    };
+    const handlePageHide = () => {
+      for (const postId of Array.from(timers.keys())) clearViewTimer(postId);
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handlePageHide);
+
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handlePageHide);
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      visiblePosts.clear();
+    };
+  }, [posts, scheduleRead, accountKey, userId]);
 
   useEffect(() => () => {
     if (readTimerRef.current) clearTimeout(readTimerRef.current);

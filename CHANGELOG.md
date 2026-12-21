@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Added — Strict unique post views: DB migration and shared client tracker
+
+- **DB migration** (`supabase/migrations/0030_channel_post_views.sql`):
+  - added `public.channel_post_views` (HASH-partitioned by `post_id` ×16, PK `(post_id, user_id)`), RLS enabled, grants only to `service_role`, cascade FKs to `channel_posts`/`auth.users`, and user/channel view-history indexes.
+- **Shared view tracker** (`lib/channel-view-tracker.ts`):
+  - added account-scoped view claims with SQLCipher persistence under `echo_channel_views_v1_{userId}` and an LRU cap of 2000 post IDs; anonymous views remain memory-only;
+  - added a shared per-account batch queue: 400 ms debounce, 5 s minimum flush interval, immediate flush at 20 items, keepalive sends, rollback via `release` on failed sends, and timer cleanup/flush on `pagehide`, `beforeunload`, and hidden `visibilitychange`.
+- **Channel view** (`components/echo/app/channel-view.tsx`):
+  - replaced the per-mount `viewedRef` and immediate `postEvent("view")` calls with the shared tracker, requiring 60% visibility for 1 s; timers are cleared on scroll-out, unmount, account switch, and pagehide/hidden visibility.
+- **Feed signals** (`hooks/echo/use-feed-signals.ts`):
+  - routed `view` through the shared tracker (synced with card state and account changes), kept dwell/hide/other signals on the existing queue, and flushed views on tab switch, unmount, and pagehide.
+- **Batch events API** (`lib/channel-api.ts`):
+  - `postEventsBatch` now returns `{ ok, failed }`, sends `POST /v1/events/batch` as a single request, and falls back to per-event requests on 404/405.
+- **Tests** (`tests/channel-view-tracker.test.mjs`, `tests/helpers/test-hooks.mjs`):
+  - covered claim deduplication, account isolation and anonymous non-persistence, hydration with LRU eviction, success/failure persistence, debounce/min-interval/max-20 flush behavior, pagehide/visibility flush, and batch fallback;
+  - verified with `npx tsc --noEmit`, `pnpm test` (78/78), and `pnpm build`.
+- **OTA:** committed web bundle metadata `0.3.4-ota.19` (`ota-version.json`, sequence 19).
+
 ### Fixed
 - **Realtime:** устранена бесконечная петля переподписки при статусе `CLOSED` (исправлена ошибка `SocketJoinRateLimitReached` в Supabase Realtime).
 

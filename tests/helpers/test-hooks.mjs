@@ -34,6 +34,9 @@ export function installTestStubs(options = {}) {
       ) {
         return { url: stub("chat-cache.mjs"), shortCircuit: true };
       }
+      if (options.stubChatCache && specifier === "@/hooks/echo/chat-cache") {
+        return { url: stub("chat-cache.mjs"), shortCircuit: true };
+      }
       if (specifier.startsWith("@/")) {
         const rel = specifier.slice(2);
         const file = rel.endsWith(".ts") ? rel : `${rel}.ts`;

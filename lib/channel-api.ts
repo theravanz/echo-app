@@ -149,6 +149,11 @@ export interface PostEventOptions {
   auth?: boolean;
 }
 
+export interface PostEventsBatchResult {
+  ok: PostSignalItem[];
+  failed: PostSignalItem[];
+}
+
 export interface SubscribeResponse {
   channel_id: string;
   subscribed: boolean;
@@ -322,6 +327,8 @@ function buildQuery(params: Record<string, string | number | null | undefined>):
 export class ChannelServiceClient {
   private readonly baseUrl: string;
   private readonly feedBaseUrl: string;
+  /** `null` — ещё не проверяли; `false` — старый сервер (404/405), шлём per-event. */
+  private batchEventsSupported: boolean | null = null;
 
   constructor(baseUrl = channelServiceBaseUrl()) {
     if (!baseUrl) {
@@ -684,17 +691,81 @@ export class ChannelServiceClient {
     }
   }
 
-  /** Best-effort batch: all queued signals are sent together, one request per event. */
+  private async sendBatchRequest(
+    items: PostSignalItem[],
+    options: PostEventOptions = {},
+  ): Promise<PostEventsBatchResult> {
+    const payload = await this.request<any>(
+      "/v1/events/batch",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          events: items.map((item) => ({
+            post_id: item.postId,
+            ...serializePostEvent(item.event),
+          })),
+        }),
+        keepalive: options.keepalive ?? false,
+      },
+      { auth: options.auth },
+    );
+    const results: any[] = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload?.results)
+        ? payload.results
+        : Array.isArray(payload?.items)
+          ? payload.items
+          : [];
+    const ok: PostSignalItem[] = [];
+    const failed: PostSignalItem[] = [];
+    items.forEach((item, index) => {
+      const result = results[index];
+      if (result && result.accepted !== false && !result.error) ok.push(item);
+      else failed.push(item);
+    });
+    return { ok, failed };
+  }
+
+  /**
+   * Best-effort batch: tries `POST /v1/events/batch` (single request) and
+   * falls back to one request per event on old servers (404/405). Returns
+   * which items were accepted and which failed so callers can release claims.
+   */
   async postEventsBatch(
     items: PostSignalItem[],
     options: PostEventOptions = {},
-  ): Promise<void> {
-    if (!items?.length) return;
-    await Promise.allSettled(
-      items.map((item) =>
-        this.sendPostEvent(item.postId, item.event, options).catch(() => undefined),
-      ),
+  ): Promise<PostEventsBatchResult> {
+    if (!items?.length) return { ok: [], failed: [] };
+
+    if (this.batchEventsSupported !== false) {
+      try {
+        const result = await this.sendBatchRequest(items, options);
+        this.batchEventsSupported = true;
+        return result;
+      } catch (error) {
+        if (
+          error instanceof ChannelApiError &&
+          (error.status === 404 || error.status === 405)
+        ) {
+          this.batchEventsSupported = false;
+        } else {
+          // 401/403/400/network/5xx: весь батч не принят, но per-event
+          // повторять не нужно (кроме 404/405 — старый сервер без роута).
+          return { ok: [], failed: [...items] };
+        }
+      }
+    }
+
+    const settled = await Promise.allSettled(
+      items.map((item) => this.sendPostEvent(item.postId, item.event, options)),
     );
+    const ok: PostSignalItem[] = [];
+    const failed: PostSignalItem[] = [];
+    settled.forEach((result, index) => {
+      if (result.status === "fulfilled") ok.push(items[index]);
+      else failed.push(items[index]);
+    });
+    return { ok, failed };
   }
 }
 

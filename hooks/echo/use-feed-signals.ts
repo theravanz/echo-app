@@ -7,9 +7,17 @@ import {
   type FeedItem,
   type PostSignalItem,
 } from "@/lib/channel-api";
+import {
+  ANON_ACCOUNT_KEY,
+  VIEW_MIN_MS,
+  VIEW_THRESHOLD,
+  enqueueView,
+  ensureHydrated,
+  flushViews,
+  hasClaimed,
+  resetMemory,
+} from "@/lib/channel-view-tracker";
 
-const VIEW_THRESHOLD = 0.6;
-const VIEW_MIN_MS = 1000;
 const DWELL_THRESHOLD = 0.5;
 const MAX_DWELL_MS = 30_000;
 const MAX_QUEUE = 20;
@@ -61,35 +69,39 @@ function isDocumentVisible(): boolean {
 /**
  * Visibility and dwell tracking for feed cards.
  *
- * - `view` after a card is at least 60% visible for one second (once per session);
+ * - `view` after a card is at least 60% visible for one second — once per post
+ *   per account (memory + SQLCipher via the shared channel view tracker + server);
  * - `dwell_time` measured while a card is at least 50% visible and the document
  *   is visible, capped at 30 s and sent once per card on leave/tab hide/pagehide;
- * - events are buffered (max 20) and flushed as a batch at most once per 5 s;
+ * - non-view events are buffered (max 20) and flushed as a batch at most once per 5 s;
  * - `hide` is sent immediately with keepalive.
  */
 export function useFeedSignals<T extends HTMLElement = HTMLElement>(
   options: UseFeedSignalsOptions<T>,
 ): UseFeedSignalsReturn {
   const { rootRef, items, activeTab = "feed", enabled = true, userId = null } = options;
+  const accountKey = userId ?? ANON_ACCOUNT_KEY;
 
   const cardsRef = useRef<Map<string, CardSignalState>>(new Map());
-  const viewSentPostsRef = useRef<Set<string>>(new Set());
   const dwellSentPostsRef = useRef<Set<string>>(new Set());
   const queueRef = useRef<PostSignalItem[]>([]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastFlushAtRef = useRef(0);
   const enabledRef = useRef(enabled);
   const userIdRef = useRef<string | null>(userId);
+  const accountKeyRef = useRef<string>(accountKey);
+  const prevAccountRef = useRef<string | null>(null);
   const prevTabRef = useRef<string | number>(activeTab);
 
   enabledRef.current = enabled;
   userIdRef.current = userId;
+  accountKeyRef.current = accountKey;
 
   const getCard = useCallback((postId: string): CardSignalState => {
     let card = cardsRef.current.get(postId);
     if (!card) {
       card = createCardState();
-      card.viewSent = viewSentPostsRef.current.has(postId);
+      card.viewSent = hasClaimed(accountKeyRef.current, postId);
       card.dwellSent = dwellSentPostsRef.current.has(postId);
       cardsRef.current.set(postId, card);
     }
@@ -184,7 +196,15 @@ export function useFeedSignals<T extends HTMLElement = HTMLElement>(
 
   const startViewTimer = useCallback(
     (postId: string, card: CardSignalState) => {
+      if (card.viewSent && !hasClaimed(accountKeyRef.current, postId)) {
+        // Отправка не удалась и claim снят — можно повторить при следующем показе.
+        card.viewSent = false;
+      }
       if (card.viewTimer || card.viewSent || !enabledRef.current) return;
+      if (hasClaimed(accountKeyRef.current, postId)) {
+        card.viewSent = true;
+        return;
+      }
       card.viewTimer = setTimeout(() => {
         card.viewTimer = null;
         if (
@@ -193,14 +213,40 @@ export function useFeedSignals<T extends HTMLElement = HTMLElement>(
           card.ratio >= VIEW_THRESHOLD &&
           !card.viewSent
         ) {
-          card.viewSent = true;
-          viewSentPostsRef.current.add(postId);
-          enqueue(postId, { type: "view" });
+          const currentAccount = accountKeyRef.current;
+          const claimed = enqueueView(postId, {
+            accountKey: currentAccount,
+            userId: userIdRef.current,
+          });
+          if (claimed || hasClaimed(currentAccount, postId)) card.viewSent = true;
         }
       }, VIEW_MIN_MS);
     },
-    [enqueue],
+    [],
   );
+
+  // Account switch: drop the old account's in-memory claims (persisted keys
+  // stay per-user), sync card flags and hydrate the new account.
+  useEffect(() => {
+    const previous = prevAccountRef.current;
+    if (previous && previous !== accountKey) {
+      resetMemory(previous);
+      for (const [postId, card] of cardsRef.current.entries()) {
+        clearViewTimer(card);
+        card.viewSent = hasClaimed(accountKey, postId);
+        if (
+          !card.viewSent &&
+          enabledRef.current &&
+          isDocumentVisible() &&
+          card.ratio >= VIEW_THRESHOLD
+        ) {
+          startViewTimer(postId, card);
+        }
+      }
+    }
+    prevAccountRef.current = accountKey;
+    void ensureHydrated(accountKey);
+  }, [accountKey, clearViewTimer, startViewTimer]);
 
   // Observe rendered feed cards inside the scroll container.
   useEffect(() => {
@@ -283,7 +329,8 @@ export function useFeedSignals<T extends HTMLElement = HTMLElement>(
     finalizeAllCards();
     cardsRef.current.clear();
     flushQueue();
-  }, [activeTab, clearViewTimer, finalizeAllCards, flushQueue]);
+    flushViews();
+  }, [activeTab, clearViewTimer, finalizeAllCards, flushQueue, flushViews]);
 
   // Visibility/page lifecycle: pause timers on hidden, flush with keepalive.
   useEffect(() => {
@@ -292,6 +339,7 @@ export function useFeedSignals<T extends HTMLElement = HTMLElement>(
         for (const card of cardsRef.current.values()) clearViewTimer(card);
         finalizeAllCards();
         flushQueue();
+        flushViews();
         return;
       }
       // Resume tracking when the tab becomes visible again.
@@ -312,6 +360,7 @@ export function useFeedSignals<T extends HTMLElement = HTMLElement>(
     const handlePageHide = () => {
       finalizeAllCards();
       flushQueue();
+      flushViews();
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -322,7 +371,7 @@ export function useFeedSignals<T extends HTMLElement = HTMLElement>(
       window.removeEventListener("pagehide", handlePageHide);
       window.removeEventListener("beforeunload", handlePageHide);
     };
-  }, [clearViewTimer, finalizeAllCards, flushQueue, startViewTimer]);
+  }, [clearViewTimer, finalizeAllCards, flushQueue, flushViews, startViewTimer]);
 
   // Unmount: finalize active dwell and flush buffered signals.
   useEffect(() => {
@@ -330,23 +379,38 @@ export function useFeedSignals<T extends HTMLElement = HTMLElement>(
       for (const card of cardsRef.current.values()) clearViewTimer(card);
       finalizeAllCards();
       flushQueue();
+      flushViews();
       if (flushTimerRef.current) {
         clearTimeout(flushTimerRef.current);
         flushTimerRef.current = null;
       }
       cardsRef.current.clear();
     };
-  }, [clearViewTimer, finalizeAllCards, flushQueue]);
+  }, [clearViewTimer, finalizeAllCards, flushQueue, flushViews]);
 
   const flush = useCallback(() => {
     finalizeAllCards();
     flushQueue();
-  }, [finalizeAllCards, flushQueue]);
+    flushViews();
+  }, [finalizeAllCards, flushQueue, flushViews]);
 
   const sendSignal = useCallback(
     (postId: string, event: ChannelPostEvent, immediate = false) => {
       if (!postId) return;
-      if (event.type !== "view" && !userIdRef.current) return;
+      if (event.type === "view") {
+        if (!enabledRef.current) return;
+        const currentAccount = accountKeyRef.current;
+        const claimed = enqueueView(postId, {
+          accountKey: currentAccount,
+          userId: userIdRef.current,
+        });
+        const card = cardsRef.current.get(postId);
+        if (card && (claimed || hasClaimed(currentAccount, postId))) {
+          card.viewSent = true;
+        }
+        return;
+      }
+      if (!userIdRef.current) return;
       enqueue(postId, event, immediate);
     },
     [enqueue],
