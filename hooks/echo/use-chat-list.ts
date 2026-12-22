@@ -26,6 +26,14 @@ import {
   normalizeUnreadCount,
 } from "./messaging-keyset";
 import { listChatsRpc, type ChatSummaryRpcRow } from "./messaging-rpc";
+import {
+  applyTypingEvent,
+  fetchGatewayPresence,
+  gatewayChatId,
+  getMessagingGatewaySocket,
+  messagingGatewayEnabled,
+  type MessagingGatewayEvent,
+} from "@/lib/messaging-gateway";
 
 interface UseChatListReturn {
   chats: Chat[];
@@ -40,6 +48,8 @@ interface UseChatListReturn {
   loadDraft: (chatId: string) => string;
   onlineUsers: Set<string>;
   lastSeenMap: Record<string, string>;
+  /** Per-chat ephemeral typing state received via messaging gateway. */
+  typingByChat: Record<string, Record<string, number>>;
 }
 
 /**
@@ -488,9 +498,12 @@ export function useChatList(
   const fetchChatsInFlightRef = useRef<Promise<void> | null>(null);
   const fetchChatsInFlightUserRef = useRef<string | null>(null);
 
-  // === Online Presence ===
+  // === Online Presence / Typing (messaging gateway, Redis only) ===
   const [onlineUsers, setOnlineUsers] = useState<Set<string>>(new Set());
   const [lastSeenMap, setLastSeenMap] = useState<Record<string, string>>({});
+  const [typingByChat, setTypingByChat] = useState<
+    Record<string, Record<string, number>>
+  >({});
 
   // === Drafts ===
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -739,42 +752,128 @@ export function useChatList(
     });
   }, []);
 
-  // === Online Presence Subscription ===
+  // === Online Presence + Typing via echo-messaging-service ===
+  // Глобальный Supabase presence-канал `online-users` удалён (Phase 6 Stage 2):
+  // presence/typing живут только в Redis gateway с TTL. Начальный снимок —
+  // батчевый MGET по участникам чата через `GET /v1/chats/{id}/presence`,
+  // дальше — события `presence` / `typing` по WS-подписке `chat:{chat_id}`.
+  const gatewayChatIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const chat of chats) {
+      const id = gatewayChatId(chat);
+      if (id) ids.add(id);
+    }
+    return Array.from(ids).sort();
+  }, [chats]);
+  const gatewayChatIdsKey = gatewayChatIds.join(",");
+  const gatewayChatIdsRef = useRef<string[]>([]);
+  gatewayChatIdsRef.current = gatewayChatIds;
+
   useEffect(() => {
-    if (!user?.id) return;
+    if (!user?.id || !messagingGatewayEnabled()) return;
+    const ids = gatewayChatIdsRef.current;
+    if (ids.length === 0) return;
 
-    let isMounted = true;
-    let presenceChannel: any = null;
+    const socket = getMessagingGatewaySocket();
+    socket.ensureConnected();
+    const releases = ids.slice(0, 500).map((chatId) => socket.subscribe(chatId));
 
-    const init = async () => {
-      presenceChannel = supabase.channel("online-users", {
-        config: { presence: { key: user.id } },
-      });
-
-      presenceChannel.on("presence", { event: "sync" }, () => {
-        if (!isMounted) return;
-        const state = presenceChannel.presenceState();
-        const newUsers = new Set(Object.keys(state));
-        setOnlineUsers((prev) => {
-          if (prev.size === newUsers.size && Array.from(prev).every((u) => newUsers.has(u))) return prev;
-          return newUsers;
-        });
-      });
-
-      presenceChannel.subscribe((status: string) => {
-        if (status === "SUBSCRIBED" && isMounted) {
-          presenceChannel.track({ online_at: new Date().toISOString() });
+    const applySnapshot = (members: { user_id: string; online: boolean; last_seen: string | null }[]) => {
+      if (!members.length) return;
+      setOnlineUsers((prev) => {
+        let changed = false;
+        const next = new Set(prev);
+        for (const member of members) {
+          if (member.online) {
+            if (!next.has(member.user_id)) {
+              next.add(member.user_id);
+              changed = true;
+            }
+          } else if (next.delete(member.user_id)) {
+            changed = true;
+          }
         }
+        return changed ? next : prev;
+      });
+      setLastSeenMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const member of members) {
+          if (member.last_seen && next[member.user_id] !== member.last_seen) {
+            next[member.user_id] = member.last_seen;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
     };
 
-    init();
+    const refreshPresence = async () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const targets = gatewayChatIdsRef.current.slice(0, 100);
+      await Promise.allSettled(
+        targets.map(async (chatId) => {
+          const members = await fetchGatewayPresence(chatId);
+          applySnapshot(members);
+        }),
+      );
+    };
+
+    const listener = (event: MessagingGatewayEvent) => {
+      if (event.type === "presence") {
+        setOnlineUsers((prev) => {
+          const has = prev.has(event.user_id);
+          if (event.online === has) return prev;
+          const next = new Set(prev);
+          if (event.online) next.add(event.user_id);
+          else next.delete(event.user_id);
+          return next;
+        });
+        if (event.last_seen) {
+          setLastSeenMap((prev) =>
+            prev[event.user_id] === event.last_seen
+              ? prev
+              : { ...prev, [event.user_id]: event.last_seen as string },
+          );
+        }
+        return;
+      }
+      if (event.type === "typing") {
+        setTypingByChat((prev) =>
+          applyTypingEvent(prev, event.chat_id, event.user_id, event.ttl_ms),
+        );
+        return;
+      }
+      if (event.type === "authenticated") {
+        void refreshPresence();
+      }
+    };
+    const unsubscribe = socket.addListener(listener);
+    void refreshPresence();
+    const refreshTimer = setInterval(() => {
+      void refreshPresence();
+      const now = Date.now();
+      setTypingByChat((prev) => {
+        let changed = false;
+        const next: Record<string, Record<string, number>> = {};
+        for (const [chatId, users] of Object.entries(prev)) {
+          const alive: Record<string, number> = {};
+          for (const [uid, expiresAt] of Object.entries(users)) {
+            if (expiresAt > now) alive[uid] = expiresAt;
+            else changed = true;
+          }
+          if (Object.keys(alive).length > 0) next[chatId] = alive;
+        }
+        return changed ? next : prev;
+      });
+    }, 45_000);
 
     return () => {
-      isMounted = false;
-      if (presenceChannel) supabase.removeChannel(presenceChannel);
+      clearInterval(refreshTimer);
+      unsubscribe();
+      for (const release of releases) release();
     };
-  }, [user?.id]);
+  }, [user?.id, gatewayChatIdsKey]);
 
   // Sync selectedChat ref
   useEffect(() => {
@@ -798,5 +897,6 @@ export function useChatList(
     loadDraft,
     onlineUsers: stableOnlineUsers,
     lastSeenMap: stableLastSeenMap,
+    typingByChat,
   };
 }
