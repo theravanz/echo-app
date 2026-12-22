@@ -94,6 +94,11 @@ supabase secrets set FIREBASE_PROJECT_ID=echo-mes
 supabase secrets set FIREBASE_ACCESS_TOKEN=...
 ```
 
+> `send-message-push` is legacy: the client no longer invokes it. Message pushes
+> are delivered by the `echo-messaging-service` push worker from
+> `message_outbox` (presence-aware, coalesced); configure `PUSH_*` and
+> `FIREBASE_*` in its environment.
+
 ### Run
 
 ```bash

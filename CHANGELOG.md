@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Changed — Reliable per-item messaging queue, offline group voice and server push worker (Phase 6, Stage 3 scope)
+
+- **Per-item SQLCipher queue** (`hooks/echo/use-network-queue.ts`, `hooks/echo/chat-cache.ts`, `hooks/echo/types.ts`):
+  - each pending message is stored as its own key (`echo_queue_${uid}:item:${encodeURIComponent(id)}`) instead of one JSON blob; the legacy blob is read only for migration and deleted via `cacheDeleteBounded` after all per-item writes succeed;
+  - dedup uses `sender_id + client_message_id` only (content fallback removed; a duplicate is detected before media upload), `client_message_id` is generated once at enqueue time and persisted;
+  - retryable failures use exponential backoff with equal jitter (`queueBackoffDelayMs`, `attempts`/`next_attempt_at`); permanent errors drop the item with a toast;
+  - DM and group media are uploaded from the outbox ciphertext to the bucket matching `type` (`voice`/`file`) using `media.remotePath` (including group `g_<groupId>` paths);
+  - `cacheSetBounded` now returns a boolean confirming persistence, and `cacheDelete`/`cacheDeleteBounded` were added.
+- **Offline group voice** (`hooks/echo/use-messages.ts`, `lib/group-upload.ts`):
+  - the group branch of `handleSendVoice` now encrypts locally (`encryptGroupBytes`), writes ciphertext to the outbox (`putOutboxBlob`) and enqueues a `PendingMessage` with `GroupMediaMeta` (`v:3`, `enc:'group'`) and `media`, instead of uploading immediately;
+  - removed the client `send-message-push` invocation from `use-messages.ts` and `use-network-queue.ts` (the Edge Function stays as legacy).
+- **Push worker** (`echo-messaging-service`, see its own changelog): reads `message_outbox` insert events, skips online recipients via Redis presence, coalesces per recipient/chat and respects `chat_members.last_read_seq`.
+- **Tests** (`tests/network-queue.test.mjs`, `tests/stubs/*`): added queue keys/migration/retry/dedup/media upload tests, group media meta checks and static invariants for removed push calls and the group voice queue path. `pnpm test` (124/124) and `npx tsc --noEmit` pass; staging/device smoke remains pending.
+
 ### Added — Strict unique post views: DB migration and shared client tracker
 
 - **DB migration** (`supabase/migrations/0030_channel_post_views.sql`):
