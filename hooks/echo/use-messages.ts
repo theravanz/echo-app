@@ -871,33 +871,9 @@ export function useMessages(
         }
         if (!sendResult) throw new Error("send_message: empty result");
 
-        // FCM-пуш получателю — фоном, не блокирует отправку.
-        // Убирает задержку доставки в фоне (Android Doze): если вебсокет
-        // у получателя подвешен, push будит приложение и показывает
-        // уведомление мгновенно. Edge-функция прочитает его токен из
-        // device_tokens, чтобы контент (E2EE) в push не попадал.
-        try {
-          supabase.functions
-            .invoke("send-message-push", {
-              body: {
-                receiver_id: selectedChat.id,
-                sender_id: user.id,
-                sender_name: user.display_name || user.username || "",
-                sender_avatar: user.avatar_url || "",
-              },
-            })
-            .then((res) => {
-              console.log("[Push] send-message-push result:", res?.data ?? res);
-            })
-            .catch((e) => {
-              // Не глотаем — даём видимый, полный диагноз (404 = не задеплоена,
-              // 500 = секреты FCM, 200+skipped = у получателя нет токена).
-              console.error("[Push] send-message-push failed:", e?.context ?? e?.message ?? e);
-            });
-        } catch (e) {
-          console.error("[Push] failed to invoke send-message-push:", e);
-        }
-
+        // Push получателю теперь доставляет серверный push-worker из outbox
+        // (echo-messaging-service): presence-aware, с coalescing и ретраями.
+        // Клиент больше не вызывает Edge Function `send-message-push`.
         setMessages((prev) => applySendMessageResult(prev, tempId, sendResult!));
       } catch (err) {
         console.error("[QUEUE] text send failed, adding to offline queue:", err);
@@ -989,79 +965,60 @@ export function useMessages(
       void (async () => {
         // ГРУППА: голос шифруем msg_key_0 (один шифротекст для всех),
         // мета v=3/enc='group'. DM — прежний NaCl box (encryptVoicePayload).
+        // Как и у DM, шифруем ЛОКАЛЬНО → outbox-файл → единая очередь:
+        // upload в bucket `voice` и INSERT (send_message/legacy) делает
+        // очередь, поэтому групповой ГС досылается офлайн после рестарта.
         if (selectedChat.type === 'group' && selectedChat.msg_key_0) {
           try {
-            const { encryptAndUploadGroupVoice } = await import("@/lib/group-upload");
-            const gMeta = await encryptAndUploadGroupVoice(
-              user.id, receiverId, selectedChat.msg_key_0, blob, durationSec,
+            const { encryptGroupBytes, makeGroupMediaMeta } = await import("@/lib/group-media");
+            const { groupVoiceRemotePath } = await import("@/lib/group-upload");
+            const plain = new Uint8Array(await blob.arrayBuffer());
+            const { cipher, nonce } = await encryptGroupBytes(plain, selectedChat.msg_key_0);
+            const remotePath = groupVoiceRemotePath(user.id, receiverId);
+            const mime = blob.type || "audio/webm";
+            const duration = Math.max(0, Math.round(durationSec));
+            const gMeta = makeGroupMediaMeta(
+              { remotePath, nonce, mime, duration },
+              receiverId,
             );
+            const outboxPath = await putOutboxBlob(tempId, cipher);
+
             setMessages((prev) =>
               prev.map((m) =>
-                m.id === tempId ? { ...m, content: JSON.stringify(gMeta), voice: gMeta as any } : m,
+                m.id === tempId
+                  ? { ...m, content: JSON.stringify(gMeta), voice: gMeta as any }
+                  : m,
               ),
             );
-            // Групповой шифротекст уже залит — строку создаём сразу здесь
-            // через send_message (или legacy INSERT, если RPC не задеплоен;
-            // очередь для групп пока не умеет v=3 outbox; TODO: унификация).
-            try {
-              let sendResult: SendResultRow | null = null;
-              let usedV2Send = false;
-              if (isMessagingV2SendEnabled()) {
-                const conversationId = selectedChat.chat_id || receiverId;
-                try {
-                  sendResult = await sendMessageRpc({
-                    chatId: conversationId,
-                    content: JSON.stringify(gMeta),
-                    nonce: null,
-                    type: "voice",
-                    replyToId,
-                    clientMessageId,
-                  });
-                  usedV2Send = true;
-                } catch (v2Err) {
-                  if (!isMissingRpcError(v2Err)) throw v2Err;
-                  console.warn(
-                    "[MESSAGING-V2] group voice send_message missing, fallback legacy:",
-                    v2Err,
-                  );
-                }
-              }
-              if (!usedV2Send) {
-                const { data: inserted, error } = await supabase.from("messages").insert({
-                  sender_id: user.id,
-                  receiver_id: receiverId,
-                  type: "voice",
-                  content: JSON.stringify(gMeta),
-                  status: "sent",
-                  reply_to_id: replyToId,
-                }).select().single();
-                if (error) throw error;
-                sendResult = {
-                  id: inserted.id,
-                  chat_id: selectedChat.chat_id || receiverId,
-                  client_message_id: clientMessageId,
-                };
-              }
-              if (!sendResult) throw new Error("send_message: empty result");
-              setMessages((prev) => applySendMessageResult(prev, tempId, sendResult!));
-            } catch (e) {
-              console.warn("[GROUP-VOICE] insert failed → pending:", e);
-              if (onAddToQueue) {
-                onAddToQueue({
-                  ...optimistic,
-                  content: JSON.stringify(gMeta),
-                  voice: gMeta as any,
-                  chat_id: selectedChat.chat_id || receiverId,
-                  status: "pending",
-                  _pending: true,
-                  _pendingContent: "",
-                } as PendingMessage);
-              }
+
+            const pending: PendingMessage = {
+              ...optimistic,
+              content: JSON.stringify(gMeta),
+              voice: gMeta as any,
+              chat_id: selectedChat.chat_id || receiverId,
+              status: "pending",
+              _pending: true,
+              _pendingContent: "",
+              media: {
+                kind: "voice",
+                outboxPath,
+                remotePath,
+                nonce,
+                mime,
+                duration,
+              },
+            } as PendingMessage;
+
+            if (!onAddToQueue) {
+              console.error("[QUEUE] onAddToQueue не проброшен — групповое голосовое не будет дослано");
+              toast.error("Очередь отправки недоступна");
+              return;
             }
+            onAddToQueue(pending);
           } catch (e) {
-            console.error("[QUEUE] group voice encrypt failed:", e);
+            console.error("[QUEUE] group voice encrypt/queue failed:", e);
             setMessages((prev) => prev.filter((m) => m.id !== tempId));
-            toast.error("Не удалось зашифровать голосовое сообщение");
+            toast.error("Не удалось отправить голосовое сообщение");
           }
           return;
         }

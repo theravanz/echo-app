@@ -257,7 +257,12 @@ export interface PendingMedia {
   kind: 'voice' | 'file';
   /** Относительный путь шифротекста в AppCache — очередь хранит только путь. */
   outboxPath: string;
-  /** Планируемый путь в Storage (детерминирован локально, без сети). */
+  /**
+   * Планируемый путь в Storage (детерминирован локально, без сети).
+   * Для группы: `<senderId>/g_<groupId>/v_<ts>-<rand>.enc` (voice) или
+   * `<senderId>/g_<groupId>/f_<ts>-<rand>.enc` (file) — бакет выбирается
+   * по `PendingMessage.type`, одинаково для DM и групп.
+   */
   remotePath: string;
   nonce: string;
   mime: string;
@@ -281,6 +286,10 @@ export interface PendingMessage extends Message {
   _pending: true;
   status: 'pending' | 'sending';
   media?: PendingMedia;
+  /** Офлайн-очередь: число неудачных попыток отправки (экспоненциальный backoff). */
+  attempts?: number;
+  /** Офлайн-очередь: epoch ms, раньше которого ретраить нельзя. */
+  next_attempt_at?: number;
 }
 
 export type NetworkMode = 'direct' | 'relay' | 'normal';

@@ -78,9 +78,11 @@ export async function cacheGetBounded(key: string): Promise<string | null> {
   return withTimeout(cacheGet(key), `cacheGet(${key})`);
 }
 
-/** cacheSet с таймаутом — запись в фоне, не блокирует UI-поток вызова. */
-export async function cacheSetBounded(key: string, value: string): Promise<void> {
-  await withTimeout(cacheSet(key, value), `cacheSet(${key})`);
+/** cacheSet с таймаутом — запись в фоне, не блокирует UI-поток вызова.
+ *  Возвращает true только при подтверждённой записи в SQLCipher. */
+export async function cacheSetBounded(key: string, value: string): Promise<boolean> {
+  const result = await withTimeout(cacheSet(key, value), `cacheSet(${key})`);
+  return result === true;
 }
 
 /**
@@ -115,6 +117,38 @@ export async function cacheSetMedia(key: string, value: string): Promise<boolean
   }
   memoryCache.delete(key);
   return false;
+}
+
+/** Удалить запись кэша (через ту же очередь писателя, что и cacheSet). */
+export async function cacheDelete(key: string): Promise<boolean> {
+  const ok = await enqueueWrite(() => cacheDeleteUncached(key));
+  memoryCache.delete(key);
+  inFlightGet.delete(key);
+  return ok;
+}
+
+async function cacheDeleteUncached(key: string): Promise<boolean> {
+  if (hasTauri()) {
+    try {
+      await invoke("delete_auth_progress", { key });
+      return true;
+    } catch (e) {
+      console.warn("[CHAT-CACHE] invoke delete_auth_progress failed:", e);
+      return false;
+    }
+  }
+  try {
+    localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** cacheDelete с таймаутом — для поштучной очистки элементов очереди. */
+export async function cacheDeleteBounded(key: string): Promise<boolean> {
+  const result = await withTimeout(cacheDelete(key), `cacheDelete(${key})`);
+  return result === true;
 }
 
 /** Удалить медиа-запись (eviction). Чистит и L1 memoryCache. */

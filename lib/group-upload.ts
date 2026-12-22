@@ -27,9 +27,9 @@ export interface GroupUploadCallbacks {
  *   "<senderId>/g_<groupId>/v_<ts>.enc"  (voice)
  * Участники читают через signed-URL (SELECT разрешён всем authenticated).
  */
-const groupFileRemotePath = (senderId: string, groupId: string) =>
+export const groupFileRemotePath = (senderId: string, groupId: string) =>
   `${senderId}/g_${groupId}/f_${Date.now()}-${Math.random().toString(36).slice(2, 8)}.enc`;
-const groupVoiceRemotePath = (senderId: string, groupId: string) =>
+export const groupVoiceRemotePath = (senderId: string, groupId: string) =>
   `${senderId}/g_${groupId}/v_${Date.now()}-${Math.random().toString(36).slice(2, 8)}.enc`;
 
 /**
