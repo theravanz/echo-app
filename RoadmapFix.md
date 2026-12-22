@@ -659,6 +659,111 @@ services/channel-service/
 
 ---
 
+## ФАЗА 6: МАСШТАБИРОВАНИЕ СООБЩЕНИЙ, ГС И СИНХРОНИЗАЦИИ (100M DAU)
+**Цель:** довести DM, групповые чаты, голосовые сообщения и доставку/синхронизацию до профиля 100M DAU при сохранении E2EE: per-chat `seq_id`, keyset-история без `OFFSET`, курсоры прочтения, Rust Messaging Gateway с WS-хинтами и gap-fill, Redis для эфемерных статусов, чанковый пайплайн ГС (Opus 16–24 kbps, стриминговое шифрование/загрузка/воспроизведение, персистентный кэш, предзагрузка).
+**Срок:** ~3–4 недели (Этапы 0–4)
+**Зависимость:** Фаза 5 (эталон `0024_channels_scale.sql` и `echo-channel-service`), стабильная схема `messages`
+**Риск:** Высокий (изменение горячего пути переписки, партиционирование `messages`, новый Rust-сервис)
+
+> ⚠️ **E2EE не ослабляется.** Сервер по-прежнему видит только шифротекст и метаданные (`chat_id`, `seq_id`, `type`, `created_at`); `content`/`nonce`/ключи не попадают в хинты, outbox и push. Старые форматы ГС (`v:1` base64, `v:2` NaCl box, `v:3` group AES-GCM) читаются бессрочно; миграция только аддитивная, с dual-read/dual-write и обратимыми флагами.
+>
+> 📄 **Полная спецификация:** `echo-app/MESSAGING_100M_SPEC.md` (аудит, DDL, RPC, API/WS, SLO, риски, rollback).
+
+### Архитектурные решения
+
+1. **Модель данных:** `conversations` (DM по `dm_key`, группы с `id = group_id`), `chat_members(chat_id, user_id, last_read_seq)`, `chat_summary`, `message_outbox`; в `messages` добавляются `chat_id`, `seq_id`, `client_message_id`; уникальность `(chat_id, seq_id)` и `(sender_id, client_message_id)`.
+2. **Порядок и чтение:** `seq_id` аллоцируется атомарно в транзакции `send_message` (блокировка строки одного чата); вся история — keyset `before_seq`/`after_seq`/`window`, без `OFFSET` и `created_at`-курсоров.
+3. **Unread и прочтение:** `last_seq - last_read_seq` из `chat_members`/`chat_summary`; `mark_chat_read` монотонен через `GREATEST`, без `UPDATE` по каждому сообщению; у групп появляется per-user курсор.
+4. **Realtime:** Rust `echo-messaging-gateway` (Axum, JWT/JWKS, WS `/v1/ws`, Redis Pub/Sub только на активные чаты узла, bounded-очереди, `lagged`), outbox-воркер `FOR UPDATE SKIP LOCKED`; хинт содержит только `{chat_id, seq_id, message_id, event}`; пропуски лечатся `after_seq` gap-fill.
+5. **Эфемерное только в Redis:** `typing`, `presence`/`last_seen`, delivery/read-тики — TTL-ключи и Pub/Sub, без записи в Postgres; глобальный presence `online-users` и polling раз в 20 с удаляются.
+6. **Push:** переносится из клиентской Edge Function в outbox/push-worker: проверка presence, схлопывание нескольких сообщений в один push, батчи и ретраи.
+7. **Партиционирование:** `messages` — `HASH(chat_id)` на 64–256 партиций (виртуальные шарды) либо Citus по `chat_id`; PK/уникальность включают `chat_id`; точечные операции по `id` идут через RPC с `chat_id`; холодная история старше 90 дней — в архив.
+8. **Очередь:** нормализованные записи в SQLCipher вместо одного JSON-блоба; `client_message_id` вместо дедупа по `content`; независимые воркеры текста и медиа; унификация DM и групп (чинит офлайн-досыл групповых ГС).
+9. **ГС:** Opus mono 16 kHz 16–24 kbps с явным битрейтом; формат `v:4` — чанковый AEAD (DM: X25519+HKDF+AEAD-чанки; группа: AES-GCM-чанки на `msg_key_0`); потоковое шифрование и resumable-загрузка (TUS/multipart presigned); старт воспроизведения по первому чанку, Range-догрузка; L1 LRU blob URL + L2 ciphertext-кэш (AppCache/Cache API/IndexedDB) с лимитом и очисткой при logout; предзагрузка первого чанка следующего ГС и мягкий префетч последнего непрослушанного.
+10. **Флаги и обратимость:** `MESSAGING_V2_READ`, `MESSAGING_V2_SEND`, `MESSAGING_GATEWAY_ENABLED`, `VOICE_V4_ENABLED`; поэтапный rollout 5% → 25% → 100%; legacy-колонки и старый путь живут до стабилизационного окна (≥ 2 недели).
+
+### Пошаговый чек-лист (Этапы 0–4)
+
+#### Этап 0 — Аудит, baseline, индексы (1–2 дня)
+
+- [ ] Снять `pg_dump --schema-only` для `messages`, `profiles`, `groups`, `group_members`, существующих индексов, RLS и триггеров; зафиксировать baseline-миграцию. — Baseline-миграция добавлена: `supabase/migrations/0031_messaging_baseline.sql` (идемпотентные `CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`, безопасные индексы; существующая `messages`, её данные и RLS-политики не переписываются). Схема собрана из миграций 0004–0030 и всех обращений клиента (`hooks/`, `lib/`, `components/`, `app/`, Edge Functions); фактический `pg_dump --schema-only` не снят — в окружении нет `psql`/Docker и подтверждённого доступа к linked-проекту.
+- [ ] Снять baseline: `EXPLAIN (ANALYZE, BUFFERS)` для истории/списка/unread, размеры таблиц, p95 latency, число Realtime-событий. — Требует запущенного PostgreSQL/Supabase-стенда (в текущем окружении нет `psql`/Docker); запросы для замеров и план проверки зафиксированы в `MESSAGING_100M_SPEC.md` §2.2–2.3/§4.
+- [ ] Добавить отсутствующие безопасные индексы под текущие OR-запросы (`messages(receiver_id, created_at)`, `(sender_id, created_at)`, `(created_at)`), проверить планы. — Индексы `idx_messages_receiver_created_at`, `idx_messages_sender_created_at`, `idx_messages_created_at_desc` добавлены аддитивно в `0031_messaging_baseline.sql`; проверка `EXPLAIN` старых запросов остаётся на стенде.
+- [x] Зафиксировать все точки записи в `messages`: `use-messages.ts` (send/edit/voice), `use-network-queue.ts`, групповой ГС, forward, Edge Function push. — Аудит зафиксирован в шапке `0031_messaging_baseline.sql`: прямые записи из `hooks/echo/use-messages.ts` (send/edit/status-read/group voice), `hooks/echo/use-network-queue.ts`, `hooks/echo/use-pinned-messages.ts` (fallback), `components/echo/app/chat-area.tsx` (file upload, clear chat / delete), `app/app/page.tsx` (call_log insert), `lib/forward.ts`, `lib/forward-message.ts`; `send-message-push` читает только `device_tokens` и `messages` не пишет; `profiles.last_seen` пишет `use-realtime.ts`, профиль напрямую обновляют `profile-edit-panel.tsx` и `app/auth/page.tsx`; запись `groups`/`group_members`/`group_key_mailbox` — только через SECURITY DEFINER RPC.
+- [x] Проверить совместимость путей Storage (`<auth.uid()>/...` из `0007`/`0009`) с будущими presigned multipart-загрузками. — Проверено по `0007_media_privacy.sql`/`0009_voice_bucket.sql`: политики требуют первый сегмент пути = `auth.uid()`; миграции 0031/0032 Storage/политики не меняют, требование зафиксировано для presigned multipart в Stages 2–3.
+
+**Критерии готовности:**
+- [ ] Фактическая схема `messages` задокументирована, schema drift устранён, baseline-числа сохранены. — Схема задокументирована и drift-гард добавлен в `0031_messaging_baseline.sql`; сверка с живой БД и baseline-числа требуют прогона на стенде.
+- [ ] Ни один существующий экран не сломан, `EXPLAIN` старых запросов не ухудшился. — Миграции только аддитивные, legacy-колонки/RLS/пути записи сохранены; проверка `EXPLAIN` старых запросов требует стенда.
+
+#### Этап 1 — `chat_id`/`seq_id`, курсоры, RPC, keyset (3–5 дней)
+
+- [ ] Миграция `0032_conversations_scale.sql`: `conversations`, `chat_members`, `chat_summary`, `message_outbox`, колонки `chat_id`/`seq_id`/`client_message_id`/`edited_at`, индексы и RLS. — Схема, строгие RLS-политики и идемпотентные backfill-функции подготовлены в `0032_conversations_scale.sql` на Этапе 0; RPC/keyset/клиент остаются на Этап 1.
+- [ ] Реализовать идемпотентные RPC: `ensure_direct_chat`, `send_message` (с `client_message_id`), `fetch_messages_before`, `fetch_messages_after`, `fetch_message_window`, `list_chats`, `mark_chat_read`, `edit_message`, `delete_message`, `pin_message`, `fetch_reply_targets`.
+- [ ] Бэкфилл батчами: DM-пары и группы → `conversations`/`chat_members`; `chat_id`/`seq_id` для истории по `(created_at, id)`; `chat_summary`; временный триггер аллокации `seq_id` для legacy-INSERT.
+- [ ] Клиент: `fetchMessages` → keyset limit 50 с подгрузкой вверх; `loadMessageWindow` → `fetch_message_window`; отправка/очередь → `send_message`; прочтение → `mark_chat_read`; `fetchChats` → `list_chats` с unread из курсоров.
+- [ ] Флаги `MESSAGING_V2_READ`/`MESSAGING_V2_SEND`, dual-read сверка счётчиков и последнего сообщения; выключение флага возвращает старый путь.
+
+**Критерии готовности:**
+- [ ] История любого чата грузится страницами, p95 < 80 мс на стенде; запросов без `limit`/с `OFFSET` в коде нет.
+- [ ] Unread корректен при >100 непрочитанных и у групп; повторная отправка с тем же `client_message_id` не создаёт дубль.
+- [ ] Старые сообщения и ГС читаются; ни одно сообщение не потеряно при бэкфилле (сверка counts по чатам).
+
+#### Этап 2 — Партиционирование, outbox, Messaging Gateway (4–7 дней)
+
+- [ ] Создать `echo-messaging-gateway/` по образцу `echo-channel-service`: Axum, JWT/JWKS, HTTP (`send/list/history/read/typing/media`), WS `/v1/ws` (auth, sub/unsub, heartbeat, bounded-очередь, `lagged`), Redis-мост с refcount активных чатов.
+- [ ] Реализовать outbox-воркер `FOR UPDATE SKIP LOCKED`, публикацию `chat:{chat_id}` хинтов и метрики/алерты лага; `payload` без `content`/`nonce`.
+- [ ] Перенести `typing`, `presence`/`last_seen`, delivery/read-тики в Redis (TTL); удалить глобальный `online-users`, polling 20 с и запись `last_seen` в `profiles`.
+- [ ] Клиент: подключить WS gateway, обработку `hint`/`lagged` и `after_seq` gap-fill во всех открытых/недавних чатах; удалить глобальные `postgres_changes`-подписки после стабилизации.
+- [ ] Push: outbox/push-worker с проверкой presence, coalescing и ретраями; убрать клиентский вызов `send-message-push`.
+- [ ] Партиционирование `messages` по `HASH(chat_id)` (или Citus): новая таблица, dual-write/бэкфилл, сверка, атомарный rename по playbook; outbox — range-партиции + retention.
+
+**Критерии готовности:**
+- [ ] p95 `send_message` < 50 мс, p95 history < 80 мс, p95 list_chats < 80 мс на целевом стенде (staging/Docker).
+- [ ] Reconnect после пропуска хинтов (в т.ч. `lagged`) даёт полную историю без дублей и пропусков.
+- [ ] Outbox lag p95 < 1 с; падение Redis не теряет сообщения и хинты (доставка восстанавливается gap-fill).
+- [ ] 100k WS-соединений на кластер gateway без роста памяти и блокировок других клиентов; 0 UPDATE в Postgres на typing/presence/read-тик.
+- [ ] Партиционированная `messages` сохраняет все запросы через RPC, холодная история доступна.
+
+#### Этап 3 — ГС: Opus, чанковый E2EE v4, стриминг, кэш, предзагрузка (4–6 дней)
+
+- [ ] Запись: Opus mono 16 kHz 16–24 kbps с явным `audioBitsPerSecond`/нативным энкодером; чанки пишутся в outbox-файл по мере записи; лимит 300 с и показ размера.
+- [ ] Rust stream-команды `v:4`: DM — X25519 shared secret → HKDF → чанковый AEAD; группа — AES-256-GCM чанки на `msg_key_0`; чтение `v:1`/`v:2`/`v:3` без изменений; флаг `VOICE_V4_ENABLED`.
+- [ ] Загрузка: потоковое шифрование, TUS/multipart presigned, прогресс и resume после обрыва/рестарта; единая очередь для DM и групп (групповой ГС досылается офлайн).
+- [ ] Очередь: нормализованные записи в SQLCipher, `client_message_id`, независимые воркеры текста и медиа; убрать дедуп по `content`.
+- [ ] Воспроизведение: Range/чанковая загрузка, старт по первому чанку, буферизация/прогресс в `VoiceBubble`/`AudioPlayerProvider`, seek в незагруженную область.
+- [ ] Кэш: L1 LRU blob URL с `revokeObjectURL`; L2 ciphertext-кэш AppCache (Tauri) и Cache API/IndexedDB (browser) с лимитом, LRU-эвикцией и очисткой при logout.
+- [ ] Предзагрузка: первый чанк следующего ГС из очереди при старте воспроизведения (+1–2 на Wi-Fi/зарядке), мягкий префетч последнего непрослушанного ГС в открытом чате.
+
+**Критерии готовности:**
+- [ ] 60 с ГС занимает ≤ ~200 КБ; пиковая память при записи/отправке 5-минутного ГС не растёт линейно полному размеру.
+- [ ] p95 первого звука < 300 мс (из кэша < 150 мс); автопереход к следующему ГС без паузы > 150 мс.
+- [ ] Обрыв загрузки продолжается с чанка; рестарт приложения не перекачивает закэшированные ГС; v1–v3 читаются.
+- [ ] Групповой ГС, отправленный офлайн, досылается очередью и расшифровывается участниками.
+
+#### Этап 4 — Нагрузка, rollout, вывод legacy (3–5 дней)
+
+- [ ] Подготовить k6-сценарии (HTTP history/list 10k rps, send 5k rps, 100k WS на кластер, reconnect storm, hint latency) и pgbench-скрипты (`fetch_messages_before/after`, `list_chats`, `send_message`).
+- [ ] Прогнать нагрузочные и soak-тесты с обрывами сети/рестартами (на staging/Docker; при недоступности среды явно зафиксировать как невыполненное).
+- [ ] Постепенный rollout флагов 5% → 25% → 100%, мониторинг SLO/ошибок; проверить rollback каждого этапа.
+- [ ] После стабилизационного окна (≥ 2 недели): закрыть прямой INSERT в `messages` для `authenticated`, отключить legacy Realtime/polling, решить вопрос архивации/удаления устаревших колонок и outbox-партиций.
+- [ ] Обновить документацию: `MESSAGING_100M_SPEC.md`, `RoadmapFix.md`, `CHANGELOG.md`, README gateway, `.env.example` (без секретов).
+
+**Критерии готовности:**
+- [ ] SLO из `MESSAGING_100M_SPEC.md` §1 подтверждены на стенде: send p95 < 50 мс, history p95 < 80 мс, WS-хинт p95 < 200 мс, gap-fill p99 < 500 мс.
+- [ ] 0 потерь и дублей сообщений/ГС в soak-тесте с обрывами; при выключении любого флага переписка продолжает работать.
+- [ ] Нет глобальных `postgres_changes` на `messages`/`profiles`, polling 20 с и UPDATE-шторма от прочтений/статусов.
+- [ ] Метрики и алерты gateway/outbox/voice покрыты; E2E-тесты DM и групп проходят без изменений.
+
+#### Общие критерии завершения Фазы 6
+
+- [ ] E2EE-инварианты сохранены: сервер не получает plaintext/ключи, хинты и outbox не содержат `content`/`nonce`.
+- [ ] Ни одно существующее сообщение или ГС не потеряно; чтение v1–v4 работает.
+- [ ] Все изменения закрыты флагами с проверенным rollback; legacy-путь удаляется только после стабилизационного окна.
+- [ ] Нагрузочные критерии подтверждены на staging/Docker (или явно помечены как ожидающие стенд).
+
+---
+
 ## ⚡ ОБЩИЕ ПРАВИЛА ВЫПОЛНЕНИЯ
 
 1.  **Каждая фаза = отдельная ветка + PR + code review (самим собой).**
