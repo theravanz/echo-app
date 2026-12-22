@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed — Messaging v2 reads and Tauri LogBridge
+
+- Disabled direct `messages` table reads from chat history and chat-list fallback/dual-read paths while messaging v2 reads are enabled. RPC errors no longer trigger a legacy SELECT; an empty `list_chats` response is treated as an empty v2 result.
+- Added a regression assertion for the empty `list_chats` behavior.
+- Guarded LogBridge installation to Tauri WebViews and made plugin-log delivery failures silent and recursion-safe. The default capability already includes `log:default`.
+
 ### Added — Messaging Stage 4 load-test and rollout runbook
 
 - Added k6 HTTP history/list/send, sharded WebSocket capacity, reconnect, and hint diagnostic scenarios plus pgbench RPC scripts under `echo-messaging-service/loadtest/`.

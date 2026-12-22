@@ -365,6 +365,7 @@ export function useMessages(
       }
 
       if (!usedV2) {
+        if (isMessagingV2ReadEnabled()) throw new Error("MESSAGING_V2_HISTORY_UNAVAILABLE");
         const baseSelect = supabase.from("messages").select("*");
         const filtered = isGroupChat
           ? baseSelect.eq("receiver_id", chatId)
@@ -642,6 +643,7 @@ export function useMessages(
     }
 
     if (!usedV2Window) {
+      if (isMessagingV2ReadEnabled()) return [];
       const applyChatFilter = (query: any) => (
         isGroupChat
           ? query.eq("receiver_id", chatId)

@@ -652,17 +652,22 @@ export function useChatList(
       if (isMessagingV2ReadEnabled()) {
         try {
           const v2 = await fetchChatListV2(currentUserId, signal, decryptMessageRef.current);
-          dmChats = v2.dmChats;
           groupSummaries = v2.groupSummaries;
-          usedV2List = true;
+          if (v2.dmChats.length > 0) {
+            dmChats = v2.dmChats;
+            usedV2List = true;
+          } else {
+            usedV2List = true;
+          }
         } catch (v2Err) {
-          console.warn("[MESSAGING-V2] list_chats failed, fallback legacy:", v2Err);
+          console.warn("[MESSAGING-V2] list_chats failed:", v2Err);
+          usedV2List = true;
         }
       }
 
       if (!usedV2List) {
         dmChats = await fetchLegacyDmChats(currentUserId, signal, decryptMessageRef.current);
-      } else if (isMessagingV2DualReadEnabled()) {
+      } else if (isMessagingV2DualReadEnabled() && !isMessagingV2ReadEnabled()) {
         // Dual-read (rollout): сравниваем счётчики/последнее сообщение старого
         // пайплайна с list_chats; расхождения — только warning, UI на v2.
         try {

@@ -21,6 +21,7 @@ import { info, warn as logWarn, error as logError } from "@tauri-apps/plugin-log
  */
 export function LogBridge() {
   useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     const fmt = (args: unknown[]): string =>
       args
         .map((a) => {
@@ -33,11 +34,16 @@ export function LogBridge() {
         })
         .join(" ");
 
+    let forwarding = false;
     const forward = (send: (msg: string) => Promise<void>) =>
       (...args: unknown[]) => {
-        // Сам invoke внутри плагина console.* не вызывает — рекурсии нет;
-        // ошибки доставки молча глотаем: лог-мост не должен ломать приложение.
-        void send(fmt(args)).catch(() => {});
+        if (forwarding) return;
+        try {
+          forwarding = true;
+          void send(fmt(args)).catch(() => {}).finally(() => { forwarding = false; });
+        } catch {
+          forwarding = false;
+        }
       };
 
     const orig = {

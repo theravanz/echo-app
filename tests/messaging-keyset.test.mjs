@@ -30,6 +30,7 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const migrationPath = path.resolve(here, "../supabase/migrations/0033_messaging_keyset_rpc.sql");
 const migrationSql = fs.readFileSync(migrationPath, "utf8");
+const chatListSource = fs.readFileSync(path.resolve(here, "../hooks/echo/use-chat-list.ts"), "utf8");
 
 /** Симулятор keyset-выборки на сервере: WHERE seq_id < cursor ORDER BY DESC LIMIT n. */
 function serverFetchBefore(dataset, beforeSeq, limit) {
@@ -428,4 +429,10 @@ test("SQL-контракт 0033: SECURITY DEFINER RPC, проверка учас
   assert.match(migrationSql, /CREATE TRIGGER messages_after_insert_sync_trg/);
   assert.match(migrationSql, /AFTER INSERT ON public\.messages/);
   assert.match(migrationSql, /echo\.messages_skip_sync/);
+});
+
+test("empty list_chats result does not read legacy DM rows while v2 is enabled", () => {
+  assert.match(chatListSource, /if \(v2\.dmChats\.length > 0\)/);
+  assert.match(chatListSource, /\} else \{\s*usedV2List = true;/);
+  assert.match(chatListSource, /if \(!usedV2List\)\s*\{\s*dmChats = await fetchLegacyDmChats/);
 });
