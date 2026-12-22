@@ -38,6 +38,34 @@ export function useRef(initial) {
   return hooks[i];
 }
 
+export function useCallback(fn, deps) {
+  const i = cursor++;
+  const prev = hooks[i];
+  if (
+    !prev ||
+    !deps ||
+    deps.length !== prev.deps.length ||
+    deps.some((d, j) => !Object.is(d, prev.deps[j]))
+  ) {
+    hooks[i] = { fn, deps };
+  }
+  return hooks[i].fn;
+}
+
+export function useMemo(factory, deps) {
+  const i = cursor++;
+  const prev = hooks[i];
+  if (
+    !prev ||
+    !deps ||
+    deps.length !== prev.deps.length ||
+    deps.some((d, j) => !Object.is(d, prev.deps[j]))
+  ) {
+    hooks[i] = { value: factory(), deps };
+  }
+  return hooks[i].value;
+}
+
 export function useEffect(effect, deps) {
   const i = cursor++;
   const prev = hooks[i];

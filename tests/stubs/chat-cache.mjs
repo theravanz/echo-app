@@ -2,15 +2,20 @@
 export const chatCacheStore = new Map();
 export const chatCacheOps = {
   deleted: [],
+  deletedKeys: [],
   clearedPrefixes: [],
   sets: [],
 };
+/** Ключи, запись/удаление которых должна упасть (тесты миграции/ошибок). */
+export const chatCacheFailKeys = new Set();
 
 export function resetChatCacheStub() {
   chatCacheStore.clear();
   chatCacheOps.deleted.length = 0;
+  chatCacheOps.deletedKeys.length = 0;
   chatCacheOps.clearedPrefixes.length = 0;
   chatCacheOps.sets.length = 0;
+  chatCacheFailKeys.clear();
 }
 
 export async function cacheDeleteMedia(key) {
@@ -23,6 +28,7 @@ export async function cacheGetMediaBounded(key) {
 }
 
 export async function cacheSetMedia(key, value) {
+  if (chatCacheFailKeys.has(key)) return false;
   chatCacheOps.sets.push(key);
   chatCacheStore.set(key, {
     value,
@@ -54,6 +60,11 @@ export async function cacheGetBounded(key) {
 }
 
 export async function cacheSet(key, value) {
+  return cacheSetBounded(key, value);
+}
+
+export async function cacheSetBounded(key, value) {
+  if (chatCacheFailKeys.has(key)) return false;
   chatCacheOps.sets.push(key);
   chatCacheStore.set(key, {
     value,
@@ -61,4 +72,15 @@ export async function cacheSet(key, value) {
     updated_at: Date.now(),
   });
   return true;
+}
+
+export async function cacheDeleteBounded(key) {
+  if (chatCacheFailKeys.has(key)) return false;
+  chatCacheOps.deletedKeys.push(key);
+  chatCacheStore.delete(key);
+  return true;
+}
+
+export async function cacheDelete(key) {
+  return cacheDeleteBounded(key);
 }
