@@ -5,6 +5,7 @@ import { supabase } from "@/lib/supabase";
 import { base64ToBytes, bytesToBase64 } from "@/lib/media";
 import { decryptBytes, encryptBytes, MEDIA_VERSION_RAW } from "@/lib/crypto";
 import { normalizeForwardMeta, type ForwardMeta } from "@/lib/forward-meta";
+import { Upload } from "tus-js-client";
 
 /** Диагностические логи (размеры пейлоада) — только на время отладки. */
 const DEBUG = false;
@@ -26,6 +27,7 @@ export interface VoiceMeta {
    * (plaintext был base64-строкой) — они читаются legacy-командой crypto_decrypt.
    */
   v?: number;
+  enc?: "group";
 }
 
 export const VOICE_BUCKET = "voice";
@@ -44,6 +46,7 @@ export function parseVoiceMeta(content: unknown): VoiceMeta | null {
         to: typeof raw.to === "string" ? raw.to : undefined,
         forward: normalizeForwardMeta(raw.forward),
         v: typeof raw.v === "number" && Number.isFinite(raw.v) ? raw.v : undefined,
+        enc: raw.enc === "group" ? "group" : undefined,
       };
     }
   } catch (e) {
@@ -107,6 +110,25 @@ export async function encryptAndUploadVoice(
 }
 
 const voiceUrlCache = new Map<string, Promise<string | null>>();
+const VOICE_URL_CACHE_LIMIT = 12;
+
+/** Drop cached decrypted URLs on logout or when an entry is evicted. */
+export function clearVoiceUrlCache(): void {
+  for (const pending of voiceUrlCache.values()) {
+    void pending.then((url) => { if (url) URL.revokeObjectURL(url); });
+  }
+  voiceUrlCache.clear();
+}
+
+function evictVoiceUrlCache(): void {
+  while (voiceUrlCache.size > VOICE_URL_CACHE_LIMIT) {
+    const oldest = voiceUrlCache.keys().next().value as string | undefined;
+    if (!oldest) return;
+    const pending = voiceUrlCache.get(oldest);
+    voiceUrlCache.delete(oldest);
+    if (pending) void pending.then((url) => { if (url) URL.revokeObjectURL(url); });
+  }
+}
 
 // ═══════════════════════════════════════════════════════════════════
 // Payload-разделение: шифруем ЛОКАЛЬНО (офлайн-ок, IPC), заливаем ПОТОМ.
@@ -121,6 +143,8 @@ export interface VoicePayload {
   duration: number;
   /** Планируемый путь в бакете — детерминирован локально, без сети. */
   remotePath: string;
+  v: number;
+  enc?: "group";
 }
 
 /**
@@ -138,9 +162,23 @@ export async function encryptVoicePayload(
   const pubkey = pubkeyOverride || (await getPublicKey(receiverId));
   if (!pubkey) throw new Error("Публичный ключ получателя не найден");
 
-  const plain = new Uint8Array(await blob.arrayBuffer());
-  const { cipher, nonce } = await encryptBytes(pubkey, plain);
-  dbg("payload: plain", plain.length, "→ cipher", cipher.length);
+  const v4Enabled = process.env.NEXT_PUBLIC_VOICE_V4_ENABLED === "true" || process.env.NEXT_PUBLIC_VOICE_V4_ENABLED === "1";
+  let cipher: Uint8Array;
+  let nonce: string;
+  let v: number;
+  if (v4Enabled) {
+    const { encryptVoiceV4 } = await import("@/lib/voice-v4");
+    cipher = await encryptVoiceV4(blob, { recipientPublicKey: pubkey });
+    nonce = "v4-container";
+    v = 4;
+  } else {
+    const plain = new Uint8Array(await blob.arrayBuffer());
+    const encrypted = await encryptBytes(pubkey, plain);
+    cipher = encrypted.cipher;
+    nonce = encrypted.nonce;
+    v = MEDIA_VERSION_RAW;
+  }
+  dbg("payload: cipher", cipher.length, "v", v);
 
   return {
     cipher,
@@ -148,6 +186,7 @@ export async function encryptVoicePayload(
     mime: blob.type || "audio/webm",
     duration: Math.min(Math.round(durationSec), MAX_VOICE_SECONDS),
     remotePath: `${senderId}/voice-${Date.now()}.enc`,
+    v,
   };
 }
 
@@ -159,19 +198,49 @@ export function buildVoiceMeta(payload: VoicePayload, receiverId: string): Voice
     mime: payload.mime,
     duration: payload.duration,
     to: receiverId,
-    v: MEDIA_VERSION_RAW,
+    v: payload.v,
+    ...(payload.enc ? { enc: payload.enc } : {}),
   };
 }
 
 /** Загрузить готовый шифротекст (путь досылки очереди). */
 export async function uploadVoiceCipher(cipher: Uint8Array, remotePath: string): Promise<void> {
-  const { error } = await supabase.storage
-    .from(VOICE_BUCKET)
-    .upload(remotePath, new Blob([cipher as unknown as BlobPart], { type: "application/octet-stream" }), {
-      upsert: true,
-      contentType: "application/octet-stream",
+  const isV4 = cipher.length >= 4 && cipher[0] === 0x45 && cipher[1] === 0x43 && cipher[2] === 0x56 && cipher[3] === 0x34;
+  if (!isV4) {
+    const { error } = await supabase.storage.from(VOICE_BUCKET).upload(
+      remotePath,
+      new Blob([cipher as unknown as BlobPart], { type: "application/octet-stream" }),
+      { upsert: true, contentType: "application/octet-stream" },
+    );
+    if (error) throw error;
+    return;
+  }
+  const projectUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!projectUrl || !session?.access_token) throw new Error("Voice upload requires Supabase URL and an active session");
+  const blob = new Blob([cipher as unknown as BlobPart], { type: "application/octet-stream" });
+  await new Promise<void>((resolve, reject) => {
+    const upload = new Upload(blob, {
+      endpoint: `${projectUrl.replace(/\/$/, "")}/storage/v1/upload/resumable`,
+      headers: {
+        authorization: `Bearer ${session.access_token}`,
+        apikey: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "",
+        "x-upsert": "true",
+      },
+      metadata: {
+        bucketName: VOICE_BUCKET,
+        objectName: remotePath,
+        contentType: "application/octet-stream",
+        cacheControl: "3600",
+      },
+      chunkSize: 5 * 1024 * 1024,
+      retryDelays: [0, 1000, 3000, 5000, 10000],
+      removeFingerprintOnSuccess: true,
+      onError: reject,
+      onSuccess: () => resolve(),
     });
-  if (error) throw error;
+    void upload.start();
+  });
 }
 
 /**
@@ -196,6 +265,10 @@ export async function downloadVoiceBytes(
     const res = await fetch(signed.signedUrl);
     if (!res.ok) throw new Error(`Скачивание: ${res.status}`);
     const buf = new Uint8Array(await res.arrayBuffer());
+    if (meta.v === 4) {
+      const { decryptVoiceV4 } = await import("@/lib/voice-v4");
+      return await decryptVoiceV4(buf, { groupKeyB64 });
+    }
     return await decryptGroupBytes(buf, meta.nonce, groupKeyB64);
   }
 
@@ -215,6 +288,11 @@ export async function downloadVoiceBytes(
   const buf = new Uint8Array(await res.arrayBuffer());
   dbg("download: cipher", buf.length, "| v", meta.v, "| mime", meta.mime);
 
+  if (meta.v === 4) {
+    const { decryptVoiceV4 } = await import("@/lib/voice-v4");
+    return await decryptVoiceV4(buf, { senderPublicKey: pubkey });
+  }
+
   // v:2 → СЫРЫЕ байты (raw-bytes IPC / json-вариант на Android).
   // Иначе — legacy-медиа: plaintext был base64-строкой.
   if (meta.v === MEDIA_VERSION_RAW) {
@@ -231,7 +309,12 @@ export async function downloadVoiceBytes(
 export function loadVoiceUrl(meta: VoiceMeta, senderId: string, groupKeyB64?: string | null): Promise<string | null> {
   const key = `${VOICE_BUCKET}/${meta.path}`;
   const cached = voiceUrlCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    // Map insertion order is the LRU order.
+    voiceUrlCache.delete(key);
+    voiceUrlCache.set(key, cached);
+    return cached;
+  }
 
   const pending = (async (): Promise<string | null> => {
     try {
@@ -248,6 +331,7 @@ export function loadVoiceUrl(meta: VoiceMeta, senderId: string, groupKeyB64?: st
   // Кэшируем только успехи
   pending.then((u) => { if (!u) voiceUrlCache.delete(key); });
   voiceUrlCache.set(key, pending);
+  evictVoiceUrlCache();
   return pending;
 }
 

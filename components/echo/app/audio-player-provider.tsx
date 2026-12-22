@@ -124,6 +124,14 @@ export function AudioPlayerProvider({ children }: { children: React.ReactNode })
         el.currentTime = 0;
         loadingRef.current = false;
         setIsLoading(false);
+        // Warm the next queue item while this one plays. The track owns its
+        // cache/object URL and will dispose it when it is replaced or closed.
+        const nextTrack = queueRef.current[0];
+        if (nextTrack) {
+          void nextTrack.load().catch((err) => {
+            console.debug("[AUDIO-PLAYER] next-track prefetch skipped:", err);
+          });
+        }
         await el.play();
         if (token !== loadTokenRef.current) return;
         setIsPlaying(true);

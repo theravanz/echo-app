@@ -32,7 +32,7 @@ export interface GroupMediaMeta {
   size?: number;
   duration?: number;
   to: string;
-  v: typeof GROUP_MEDIA_VERSION;
+  v: 3 | 4;
   enc: 'group';
   /** Источник пересылки: подпись «Переслано от …» на медиа-пузыре. */
   forward?: ForwardMeta | null;
@@ -61,7 +61,7 @@ export function parseGroupMediaMeta(content: unknown): GroupMediaMeta | null {
       size: typeof raw.size === 'number' ? raw.size : undefined,
       duration: typeof raw.duration === 'number' ? raw.duration : undefined,
       to: typeof raw.to === 'string' ? raw.to : '',
-      v: GROUP_MEDIA_VERSION,
+      v: raw.v === 4 ? 4 : GROUP_MEDIA_VERSION,
       enc: 'group',
     };
   } catch {
@@ -107,7 +107,7 @@ export async function decryptGroupBytes(
 
 /** Собрать мету группового файла/голосового для колонки content. */
 export function makeGroupMediaMeta(
-  p: { remotePath: string; nonce: string; mime: string; name?: string; size?: number; duration?: number },
+  p: { remotePath: string; nonce: string; mime: string; name?: string; size?: number; duration?: number; v?: 3 | 4 },
   groupId: string,
 ): GroupMediaMeta {
   return {
@@ -118,7 +118,7 @@ export function makeGroupMediaMeta(
     ...(p.size !== undefined ? { size: p.size } : {}),
     ...(p.duration !== undefined ? { duration: p.duration } : {}),
     to: groupId,
-    v: GROUP_MEDIA_VERSION,
+    v: p.v ?? GROUP_MEDIA_VERSION,
     enc: 'group',
   };
 }

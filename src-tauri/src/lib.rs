@@ -187,6 +187,8 @@ pub fn run() {
             crypto::crypto_decrypt_bytes,
             crypto::crypto_encrypt_bytes_json,
             crypto::crypto_decrypt_bytes_json,
+            crypto::voice_v4_encrypt_chunk,
+            crypto::voice_v4_decrypt_chunk,
             crypto::crypto_sign,
             crypto::crypto_verify,
             crypto::crypto_clear,

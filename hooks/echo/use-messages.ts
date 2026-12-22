@@ -964,7 +964,7 @@ export function useMessages(
       // 2) Фон: шифруем локально → outbox → очередь (она же делает отправку).
       void (async () => {
         // ГРУППА: голос шифруем msg_key_0 (один шифротекст для всех),
-        // мета v=3/enc='group'. DM — прежний NaCl box (encryptVoicePayload).
+        // мета v=4/enc='group' за флагом, иначе legacy v=3.
         // Как и у DM, шифруем ЛОКАЛЬНО → outbox-файл → единая очередь:
         // upload в bucket `voice` и INSERT (send_message/legacy) делает
         // очередь, поэтому групповой ГС досылается офлайн после рестарта.
@@ -972,13 +972,18 @@ export function useMessages(
           try {
             const { encryptGroupBytes, makeGroupMediaMeta } = await import("@/lib/group-media");
             const { groupVoiceRemotePath } = await import("@/lib/group-upload");
-            const plain = new Uint8Array(await blob.arrayBuffer());
-            const { cipher, nonce } = await encryptGroupBytes(plain, selectedChat.msg_key_0);
+            const v4Enabled = process.env.NEXT_PUBLIC_VOICE_V4_ENABLED === "true" || process.env.NEXT_PUBLIC_VOICE_V4_ENABLED === "1";
+            const { cipher, nonce } = v4Enabled
+              ? await (async () => {
+                  const { encryptVoiceV4 } = await import("@/lib/voice-v4");
+                  return { cipher: await encryptVoiceV4(blob, { groupKeyB64: selectedChat.msg_key_0! }), nonce: "v4-container" };
+                })()
+              : await encryptGroupBytes(new Uint8Array(await blob.arrayBuffer()), selectedChat.msg_key_0);
             const remotePath = groupVoiceRemotePath(user.id, receiverId);
             const mime = blob.type || "audio/webm";
             const duration = Math.max(0, Math.round(durationSec));
             const gMeta = makeGroupMediaMeta(
-              { remotePath, nonce, mime, duration },
+              { remotePath, nonce, mime, duration, ...(v4Enabled ? { v: 4 as const } : {}) },
               receiverId,
             );
             const outboxPath = await putOutboxBlob(tempId, cipher);

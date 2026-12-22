@@ -19,10 +19,9 @@
 use aes_gcm::aead::{Aead as AesAead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use crypto_box::{
-    aead::{AeadCore as _, OsRng},
-    PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey,
-};
+use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
+#[cfg(test)]
+use crypto_box::aead::{AeadCore as _, OsRng};
 use hkdf::Hkdf;
 use rand::{rngs::OsRng as SaltOsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -30,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::Manager;
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -227,12 +226,6 @@ pub struct MediaKeyRequest {
     pub public_key: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MediaKeyRequestFinish {
-    pub ok: bool,
-    pub request_id: String,
-}
-
 /// Одноразовые X25519-пары для запроса ключа. Живут только в памяти Rust.
 struct PendingKeyRequest {
     secret: Zeroizing<[u8; KEY_SIZE]>,
@@ -376,6 +369,7 @@ fn open_wrapped_dek(
 }
 
 /// Развернуть обёрнутый DEK сервисным приватным ключом (для ротации/тестов).
+#[allow(dead_code)] // Admin key-rotation helper; exercised by the module tests.
 pub fn unwrap_dek_v2(
     wrapped_json: &str,
     service_sk_b64: &str,
@@ -388,6 +382,7 @@ pub fn unwrap_dek_v2(
 }
 
 /// Переупаковать DEK под новый ключ обёртки без перешифрования файла.
+#[allow(dead_code)] // Admin key-rotation helper; exercised by the module tests.
 pub fn rewrap_dek_v2(
     wrapped_json: &str,
     old_service_sk_b64: &str,
@@ -739,6 +734,7 @@ pub async fn media_decrypt_v2(
 }
 
 /// Упаковать готовый DEK под одноразовый публичный ключ клиента (edge/test helper).
+#[allow(dead_code)] // Edge/test helper; exercised by the module tests.
 pub fn seal_dek_for_client(
     dek: &[u8; KEY_SIZE],
     client_pub: &[u8; 32],

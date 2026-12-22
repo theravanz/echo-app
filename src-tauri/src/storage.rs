@@ -537,6 +537,7 @@ impl StorageManager {
     }
 
     /// Удалить запись E2EE-ключа (logout/purge).
+    #[allow(dead_code)] // Kept for account-wide purge/recovery paths; current logout clears KeyStore directly.
     pub(crate) fn e2ee_key_clear(&self, user_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM e2ee_keys WHERE user_id = ?1", params![user_id])

@@ -13,7 +13,7 @@ use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use bip39::{Language, Mnemonic};
 use crypto_box::{
-    aead::{Aead as _, AeadCore as _, OsRng},
+    aead::{AeadCore as _, OsRng},
     PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey,
 };
 use rand::{rngs::OsRng as SaltOsRng, RngCore};
@@ -717,6 +717,90 @@ pub async fn crypto_decrypt_bytes_json(
 
     let pt = decrypt_inner(&store, sender_pub, nonce_bytes, &ct)?;
     Ok(BASE64.encode(&pt))
+}
+
+#[derive(Debug, Serialize)]
+pub struct VoiceV4ChunkResult {
+    pub ciphertext: String,
+}
+
+fn voice_v4_key(
+    store: &KeyStore,
+    peer_pubkey: &str,
+    stream_salt: &str,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let peer = XPublic::from(b64_to_32(peer_pubkey)?);
+    let secret = StaticSecret::from(store.private_scalar()?);
+    let shared = secret.diffie_hellman(&peer);
+    let salt = BASE64
+        .decode(stream_salt)
+        .map_err(|e| format!("[voice-v4] salt decode: {e}"))?;
+    if salt.len() != 16 {
+        return Err("[voice-v4] stream salt must be 16 bytes".into());
+    }
+    let hk = hkdf::Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"echo/voice/v4/chunk-aes-256-gcm", &mut key[..])
+        .map_err(|_| "[voice-v4] HKDF expand failed".to_string())?;
+    Ok(key)
+}
+
+fn voice_v4_nonce(encoded: &str) -> Result<[u8; 12], String> {
+    let bytes = BASE64.decode(encoded).map_err(|e| format!("[voice-v4] nonce decode: {e}"))?;
+    if bytes.len() != 12 { return Err("[voice-v4] nonce must be 12 bytes".into()); }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&bytes);
+    Ok(nonce)
+}
+
+/// Encrypt one voice-v4 DM chunk. The shared secret and HKDF-derived key never leave Rust.
+#[tauri::command]
+pub async fn voice_v4_encrypt_chunk(
+    app: tauri::AppHandle,
+    recipient_pubkey: String,
+    stream_salt: String,
+    nonce: String,
+    plaintext: String,
+) -> Result<VoiceV4ChunkResult, String> {
+    let store = app.state::<KeyStore>();
+    let key = voice_v4_key(&store, &recipient_pubkey, &stream_salt)?;
+    let nonce = voice_v4_nonce(&nonce)?;
+    let plain = Zeroizing::new(
+        BASE64
+            .decode(&plaintext)
+            .map_err(|e| format!("[voice-v4] plaintext decode: {e}"))?,
+    );
+    let cipher = Aes256Gcm::new_from_slice(&key[..])
+        .map_err(|e| format!("[voice-v4] key: {e}"))?
+        .encrypt(AesNonce::from_slice(&nonce), plain.as_slice())
+        .map_err(|e| format!("[voice-v4] encrypt: {e}"))?;
+    Ok(VoiceV4ChunkResult {
+        ciphertext: BASE64.encode(cipher),
+    })
+}
+
+/// Decrypt one voice-v4 DM chunk. Legacy v1-v3 commands remain unchanged.
+#[tauri::command]
+pub async fn voice_v4_decrypt_chunk(
+    app: tauri::AppHandle,
+    sender_pubkey: String,
+    stream_salt: String,
+    nonce: String,
+    ciphertext: String,
+) -> Result<String, String> {
+    let store = app.state::<KeyStore>();
+    let key = voice_v4_key(&store, &sender_pubkey, &stream_salt)?;
+    let nonce = voice_v4_nonce(&nonce)?;
+    let cipher = Zeroizing::new(
+        BASE64
+            .decode(&ciphertext)
+            .map_err(|e| format!("[voice-v4] ciphertext decode: {e}"))?,
+    );
+    let plain = Aes256Gcm::new_from_slice(&key[..])
+        .map_err(|e| format!("[voice-v4] key: {e}"))?
+        .decrypt(AesNonce::from_slice(&nonce), cipher.as_slice())
+        .map_err(|_| "[voice-v4] authentication failed".to_string())?;
+    Ok(BASE64.encode(plain))
 }
 
 /// Zero-ить E2EE-ключ в памяти (logout).

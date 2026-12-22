@@ -345,6 +345,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS messages_client_id_uidx
 - Rust-команды: `crypto_stream_encrypt_begin/write/finalize` и `crypto_stream_decrypt_range(path, offset, len)` (или чтение чанка по индексу) — без копирования всего файла через IPC; границы чанков позволяют расшифровать первый чанк и начать воспроизведение до окончания загрузки.
 - Legacy `v:1` (base64), `v:2` (NaCl box raw), `v:3` (group AES-GCM) остаются в `lib/voice.ts`/`lib/group-media.ts` без изменений; новые ГС пишутся как `v:4` за флагом `VOICE_V4_ENABLED` (клиентский и серверный rollout).
 
+**Реализация v4 (первый инкремент):** `lib/voice-v4.ts` записывает ECV4-контейнер с 256-КБ аутентифицированными блоками и зашифрованным порядковым номером. Для DM Tauri-команды `voice_v4_encrypt_chunk`/`voice_v4_decrypt_chunk` выводят AES-256-GCM ключ из X25519 shared secret через HKDF-SHA256 и случайную 16-байтовую соль потока; группы используют AES-GCM с `msg_key_0`. `NEXT_PUBLIC_VOICE_V4_ENABLED` выключен по умолчанию. Сейчас блоки вызываются по IPC по одному, весь контейнер собирается в памяти, а скачивание/дешифрование для playback остаётся цельным. Поэтому описанные выше file-stream команды, Range playback и bounds памяти остаются работой этапа, а не свойствами текущего инкремента.
+
 **Загрузка:**
 - Шифрование чанков потоково (Rust читает файл чанками 64 КБ → шифрует → пишет в outbox-файл/стрим). Для DM ключ/шифр живут в Rust; JS оперирует только метаданными.
 - Загрузка resumable: TUS или S3 multipart через presigned URLs (gateway выдаёт URL для пути `<uid>/voice/<uuid>.enc`, сохраняя RLS-требование). Прогресс по чанкам, продолжение после обрыва/рестарта, параллельная загрузка 2–4 частей.

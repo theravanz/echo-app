@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { clearCryptoKeys, clearPersistedIdentity } from "@/lib/db";
 import { clearAuthProgress } from "@/lib/auth-storage";
+import { clearVoiceUrlCache } from "@/lib/voice";
 import { registerNavLayer } from "@/lib/back-nav";
 
 import { useNotificationSettings } from "@/hooks/echo/use-notification-settings";
@@ -67,6 +68,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ user, onClose, isQuaranti
   const { settings: notifSettings, updateSetting: updateNotifSetting } = useNotificationSettings(user!);
 
   const handleLogout = async () => {
+    clearVoiceUrlCache();
     try {
       await supabase.auth.signOut();
     } catch (e) {

@@ -156,6 +156,7 @@ export function ChatInput({
   type RecState = "idle" | "rec" | "locked";
   const [rec, setRec] = useState<RecState>("idle");
   const [recSec, setRecSec] = useState(0);
+  const [recBytes, setRecBytes] = useState(0);
   const [willLock, setWillLock] = useState(false);
   const [willCancel, setWillCancel] = useState(false);
 
@@ -288,13 +289,22 @@ export function ChatInput({
 
       const mime = pickRecorderMime();
       console.log("[VOICE] mime:", mime);
-      const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      // 20 kbps is the middle of the voice target range. Browsers may ignore
+      // this hint, so show the observed byte count rather than estimating size.
+      const mr = new MediaRecorder(stream, {
+        ...(mime ? { mimeType: mime } : {}),
+        audioBitsPerSecond: 20_000,
+      });
       mediaRecorderRef.current = mr;
       audioChunksRef.current = [];
+      setRecBytes(0);
       cancelRef.current = false;
 
       mr.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) audioChunksRef.current.push(e.data);
+        if (e.data && e.data.size > 0) {
+          audioChunksRef.current.push(e.data);
+          setRecBytes((size) => size + e.data.size);
+        }
       };
       mr.onstop = () => {
         const chunks = audioChunksRef.current;
@@ -710,6 +720,9 @@ export function ChatInput({
                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-red-500" />
                 </span>
                 <span className="text-sm font-mono tabular-nums text-zinc-100 shrink-0">{fmtTime(recSec)}</span>
+                <span className="text-xs tabular-nums text-zinc-400 shrink-0" aria-label="Размер записи">
+                  {(recBytes / 1024).toFixed(0)} КБ
+                </span>
 
                 {rec === "rec" ? (
                   <div className="flex items-center min-w-0 overflow-hidden">

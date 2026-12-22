@@ -12,14 +12,6 @@ pub struct StickerInfo {
     pub is_animated: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct StickerFrame {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<u8>,
-    pub duration_ms: u32,
-}
-
 // WEBP
 #[command]
 pub async fn decode_webp_info(path: String) -> Result<StickerInfo, String> {
