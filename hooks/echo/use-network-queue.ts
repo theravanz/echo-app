@@ -8,6 +8,16 @@ import { deleteOutboxBlob, readOutboxBlob } from "@/lib/outbox-media";
 import { parseVoiceMeta, uploadVoiceCipher } from "@/lib/voice";
 import { isPermanentMediaError, uploadFileCipher } from "@/lib/files";
 import type { PendingMessage } from "./types";
+import {
+  ensureClientMessageId,
+  isMessagingV2SendEnabled,
+} from "./messaging-keyset";
+import {
+  ensureDirectChatRpc,
+  isMissingRpcError,
+  isPeerNotFoundError,
+  sendMessageRpc,
+} from "./messaging-rpc";
 
 /**
  * Офлайн-очередь отправки (модель Telegram): сообщение показывается мгновенно
@@ -134,12 +144,30 @@ function isOfflineNow(): boolean {
 }
 
 /**
- * Идемпотентность: если строка с таким же content уже есть в БД — значит
- * приложение умерло между INSERT и удалением из очереди. Возвращаем её id,
- * чтобы не создать дубль (content уникален: шифротекст/путь меты).
+ * Идемпотентность после краша: приложение могло умереть между INSERT и
+ * удалением из очереди.
+ *  1) Основной ключ — `client_message_id` (уникален для отправителя,
+ *     partial unique index `messages_client_id_uidx` из 0032);
+ *  2) fallback для старых элементов очереди без client_message_id — прежний
+ *     поиск по content (шифротекст/мета).
  */
-async function findExistingRowId(msg: PendingMessage): Promise<string | null> {
-  if (!msg.content) return null;
+async function findExistingRowId(
+  msg: PendingMessage,
+  clientMessageId?: string | null,
+): Promise<string | null> {
+  const cid = clientMessageId || msg.client_message_id || "";
+  if (cid) {
+    const { data, error } = await supabase
+      .from("messages")
+      .select("id")
+      .eq("sender_id", msg.sender_id)
+      .eq("client_message_id", cid)
+      .limit(1);
+    if (!error && data?.[0]?.id) return data[0].id as string;
+    // Колонка/индекс отсутствуют (старый сервер) — уходим в content-fallback.
+    if (error && !isMissingColumnError(error)) throw error;
+  }
+  if (!msg.content || cid) return null;
   const { data, error } = await supabase
     .from("messages")
     .select("id")
@@ -147,12 +175,27 @@ async function findExistingRowId(msg: PendingMessage): Promise<string | null> {
     .eq("receiver_id", msg.receiver_id)
     .eq("content", msg.content)
     .limit(1);
-  if (error) throw error;
+  if (error) {
+    if (isMissingColumnError(error)) return null;
+    throw error;
+  }
   return data?.[0]?.id ?? null;
 }
 
-/** Отправить одно сообщение: медиа → Storage, затем строка в messages. */
-async function sendQueuedMessage(msg: PendingMessage, isCancelled: () => boolean): Promise<string> {
+function isMissingColumnError(err: unknown): boolean {
+  const e = err as any;
+  const code = typeof e?.code === "string" ? e.code : "";
+  if (code === "42703" || code === "42P01" || code === "PGRST204") return true;
+  const text = `${e?.message ?? ""}`.toLowerCase();
+  return text.includes("column") && text.includes("does not exist");
+}
+
+/** Отправить одно сообщение: медиа → Storage, затем send_message RPC / INSERT. */
+async function sendQueuedMessage(
+  msg: PendingMessage,
+  isCancelled: () => boolean,
+  clientMessageId: string,
+): Promise<string> {
   if (isCancelled()) throw new CancelledSendError();
   // 1) Медиа: шифротекст из outbox-файла → Storage (фоновая часть отправки).
   if (msg.type === "voice" || msg.type === "file") {
@@ -168,8 +211,8 @@ async function sendQueuedMessage(msg: PendingMessage, isCancelled: () => boolean
     else await uploadFileCipher(cipher, media.remotePath);
   }
 
-  // 2) Дедупликация после краша (до INSERT — экономим и Storage, и БД).
-  const existingId = await findExistingRowId(msg);
+  // 2) Дедупликация после краша (до отправки — экономим и Storage, и БД).
+  const existingId = await findExistingRowId(msg, clientMessageId);
   if (existingId) {
     console.log(`[QUEUE] уже в БД, дубль не создаём: ${msg.id} → ${existingId}`);
     return existingId;
@@ -178,8 +221,39 @@ async function sendQueuedMessage(msg: PendingMessage, isCancelled: () => boolean
   // Юзер мог нажать «Отменить отправку», пока шёл upload/дедуп.
   if (isCancelled()) throw new CancelledSendError();
 
-  // 3) Строка сообщения: ровно то, что было в оптимистичном сообщении
-  //    (для текста content — E2EE-шифротекст, для медиа — plaintext-мета).
+  // 3) Отправка. Phase 6 Stage 1: send_message RPC с client_message_id
+  //    (атомарный seq_id + chat_summary + outbox). Если RPC ещё не задеплоен
+  //    или диалог не забэкфиллен — legacy INSERT без потери сообщения.
+  if (isMessagingV2SendEnabled()) {
+    let conversationId: string | null = msg.chat_id ?? null;
+    try {
+      if (!conversationId) {
+        conversationId = await ensureDirectChatRpc(msg.receiver_id);
+      }
+      const result = await sendMessageRpc({
+        chatId: conversationId,
+        content: msg.content,
+        nonce: msg.nonce ?? null,
+        type: msg.type || "text",
+        replyToId: msg.reply_to_id || null,
+        clientMessageId,
+      });
+      if (isCancelled()) throw new CancelledSendError();
+      return String(result.id);
+    } catch (err) {
+      if (err instanceof CancelledSendError) throw err;
+      const recoverable =
+        isMissingRpcError(err) ||
+        isPeerNotFoundError(err) ||
+        isMissingColumnError(err) ||
+        isChatNotFoundError(err);
+      if (!recoverable) throw err;
+      console.warn("[MESSAGING-V2] queue send_message unavailable, fallback legacy:", err);
+    }
+  }
+
+  // Legacy-строка: ровно то, что было в оптимистичном сообщении
+  // (для текста content — E2EE-шифротекст, для медиа — plaintext-мета).
   const row: Record<string, any> = {
     sender_id: msg.sender_id,
     receiver_id: msg.receiver_id,
@@ -189,10 +263,26 @@ async function sendQueuedMessage(msg: PendingMessage, isCancelled: () => boolean
     reply_to_id: msg.reply_to_id || null,
   };
   if (msg.nonce) row.nonce = msg.nonce;
+  if (clientMessageId) row.client_message_id = clientMessageId;
 
   const { data, error } = await supabase.from("messages").insert(row).select("id").single();
-  if (error) throw error;
+  if (error) {
+    // Старый сервер без колонки client_message_id: повторяем без неё.
+    if (row.client_message_id && isMissingColumnError(error)) {
+      delete row.client_message_id;
+      const retry = await supabase.from("messages").insert(row).select("id").single();
+      if (retry.error) throw retry.error;
+      return retry.data.id as string;
+    }
+    throw error;
+  }
   return data.id as string;
+}
+
+function isChatNotFoundError(err: unknown): boolean {
+  const e = err as any;
+  const text = `${e?.message ?? ""} ${e?.details ?? ""}`.toLowerCase();
+  return text.includes("chat_not_found") || text.includes("dm_peer_missing");
 }
 
 /** Push получателю — фоном, как в онлайн-флоу (контент E2EE в push не идёт). */
@@ -332,13 +422,24 @@ export function useNetworkQueue(userId?: string | null): UseNetworkQueueReturn {
         console.error("[QUEUE] addToQueue: сообщение без id, пропуск");
         return;
       }
+      // Один client_message_id на логическое сообщение: персистим в SQLCipher,
+      // чтобы рестарт приложения/повтор не создали дубль на сервере.
+      const { clientMessageId, generated } = ensureClientMessageId(msg.client_message_id);
+      const stamped: PendingMessage = generated
+        ? { ...msg, client_message_id: clientMessageId }
+        : msg;
       const existing = pendingQueueRef.current.find((m) => m.id === msg.id);
       if (existing) {
         console.warn(`[QUEUE] дедупликация: ${msg.id} уже в очереди — обновляю мету`);
-        applyQueue(pendingQueueRef.current.map((m) => (m.id === msg.id ? { ...m, ...msg } : m)));
+        const keepCid = existing.client_message_id || stamped.client_message_id;
+        applyQueue(
+          pendingQueueRef.current.map((m) =>
+            m.id === msg.id ? { ...m, ...stamped, client_message_id: keepCid } : m,
+          ),
+        );
         return;
       }
-      applyQueue([...pendingQueueRef.current, msg]);
+      applyQueue([...pendingQueueRef.current, stamped]);
     },
     [applyQueue],
   );
@@ -410,7 +511,21 @@ export function useNetworkQueue(userId?: string | null): UseNetworkQueueReturn {
         inFlightRef.current.add(item.id);
 
         try {
-          const realId = await sendQueuedMessage(item, () => cancelledIdsRef.current.has(item.id));
+          // Старые элементы очереди (до Phase 6) не имели client_message_id:
+          // генерируем один раз и сохраняем в SQLCipher ДО отправки.
+          const { clientMessageId, generated } = ensureClientMessageId(item.client_message_id);
+          if (generated) {
+            applyQueue(
+              pendingQueueRef.current.map((m) =>
+                m.id === item.id ? { ...m, client_message_id: clientMessageId } : m,
+              ),
+            );
+          }
+          const realId = await sendQueuedMessage(
+            item,
+            () => cancelledIdsRef.current.has(item.id),
+            clientMessageId,
+          );
           settledIdsRef.current.add(item.id);
           applyQueue(pendingQueueRef.current.filter((m) => m.id !== item.id));
           await cleanupOutbox(item);

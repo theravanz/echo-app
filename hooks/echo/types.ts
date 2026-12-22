@@ -107,6 +107,8 @@ export interface Chat {
   public_key?: string;
   /** Кто может добавлять этого пользователя в группы (профиль). */
   group_invite_policy?: 'everyone' | 'contacts' | 'nobody' | null;
+  /** conversations.id для RPC Phase 6 (DM — UUID диалога, группа == id). */
+  chat_id?: string | null;
   creator_id?: string;
   member_ids?: string[];
   member_count?: number;
@@ -190,6 +192,12 @@ export interface Message {
   id: string;
   sender_id: string;
   receiver_id: string;
+  /** conversations.id (Phase 6 Stage 1 keyset/RPC). */
+  chat_id?: string | null;
+  /** Монотонный номер сообщения внутри чата. */
+  seq_id?: number | null;
+  /** Идемпотентный ключ отправки (повтор из очереди не создаёт дубль). */
+  client_message_id?: string | null;
   content: string;
   nonce?: string;
   type?: 'text' | 'sticker' | 'gif' | 'voice' | 'call_log' | 'file';

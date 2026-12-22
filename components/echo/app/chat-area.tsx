@@ -130,6 +130,10 @@ interface ChatAreaProps {
   newMessage: string;
   setNewMessage: React.Dispatch<React.SetStateAction<string>>;
   fetchMessages: (chatId: string, userId: string) => void;
+  /** Phase 6 Stage 1: есть ли ещё страницы keyset-истории (before_seq). */
+  hasMoreHistory?: boolean;
+  /** Догрузить предыдущую страницу keyset-истории при скролле вверх. */
+  loadOlderMessages?: (chatId: string, userId: string) => Promise<number>;
   loadMessageWindow: (
     chatId: string,
     userId: string,
@@ -166,7 +170,7 @@ export function ChatArea({
   user, selectedChat, isMobile, activeMode, activeTab, onlineUsers, chats, onBack, onCall, onMentionClick,
   onOpenForwardSource,
   onForwardMessage,
-  messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, loadMessageWindow, handleSendMessage, handleSendVoice, onOpenChat,
+  messages, setMessages, historyLoading, replyingTo, setReplyingTo, editingMessage, setEditingMessage, newMessage, setNewMessage, fetchMessages, hasMoreHistory = false, loadOlderMessages, loadMessageWindow, handleSendMessage, handleSendVoice, onOpenChat,
   rightPanel, layout, onOpenRightPanel, onCloseRightPanel,
   onChatUpdated, onChatRemoved,
   enqueuePending, onCancelPending,
@@ -1488,7 +1492,8 @@ export function ChatArea({
 
   // ─── Ленивая подгрузка истории при скролле вверх ───
   useEffect(() => {
-    if (!selectedChat || !historyReady || !hasOlderMessages) return;
+    if (!selectedChat || !historyReady || !user?.id) return;
+    if (!hasOlderMessages && !hasMoreHistory) return;
     const anchor = topAnchorRef.current;
     const root = scrollRef.current;
     if (!anchor || !root || typeof IntersectionObserver === "undefined") return;
@@ -1498,6 +1503,26 @@ export function ChatArea({
         if (!entries.some((entry) => entry.isIntersecting)) return;
         const el = scrollRef.current;
         if (!el || loadingOlderRef.current) return;
+
+        // Локальное окно уже показано полностью — догружаем страницу с сервера
+        // по keyset before_seq (limit 50), удерживая позицию скролла.
+        if (!hasOlderMessages) {
+          if (!hasMoreHistory || !loadOlderMessages) return;
+          loadingOlderRef.current = true;
+          pendingPrependRef.current = el.scrollHeight - el.scrollTop;
+          void loadOlderMessages(selectedChat.id, user.id)
+            .then((added) => {
+              if (added === 0) {
+                pendingPrependRef.current = null;
+                loadingOlderRef.current = false;
+              }
+            })
+            .catch(() => {
+              pendingPrependRef.current = null;
+              loadingOlderRef.current = false;
+            });
+          return;
+        }
 
         const windowState = renderWindowRef.current;
         if (windowState && windowState.chatId === selectedChat.id) {
@@ -1530,6 +1555,9 @@ export function ChatArea({
     selectedChat?.id,
     historyReady,
     hasOlderMessages,
+    hasMoreHistory,
+    loadOlderMessages,
+    user?.id,
     messages.length,
     visibleCount,
     renderWindow,

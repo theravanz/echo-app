@@ -27,6 +27,26 @@ import {
 } from "./reply-targets";
 import { decodeMessageRows } from "./message-decode";
 import { encodeForwardedContent, splitForwardedContent } from "@/lib/forward-meta";
+import {
+  MESSAGES_PAGE_SIZE,
+  applySendMessageResult,
+  ensureClientMessageId,
+  isMessagingV2ReadEnabled,
+  isMessagingV2SendEnabled,
+  mergeMessagePages,
+  normalizeBeforePage,
+  normalizeMessageWindow,
+  readCursorForRows,
+  type SendResultRow,
+} from "./messaging-keyset";
+import {
+  ensureDirectChatRpc,
+  fetchMessageWindowRpc,
+  fetchMessagesBeforeRpc,
+  isMissingRpcError,
+  markChatReadRpc,
+  sendMessageRpc,
+} from "./messaging-rpc";
 
 /** Сетевой запрос истории чата не должен висеть: жёсткий abort-таймаут. */
 const MESSAGES_NET_TIMEOUT_MS = 8000;
@@ -119,6 +139,10 @@ interface UseMessagesReturn {
   messagesCacheKey: string;
   /** true, пока для активного чата ещё нет готового списка (память/диск). */
   historyLoading: boolean;
+  /** Есть ли ещё более старые страницы (keyset before_seq). */
+  hasMoreHistory: boolean;
+  /** Догрузить предыдущую страницу истории (keyset, без OFFSET). */
+  loadOlderMessages: (chatId: string, currentUserId: string) => Promise<number>;
 }
 
 export function useMessages(
@@ -139,8 +163,13 @@ export function useMessages(
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
   const [newMessage, setNewMessage] = useState("");
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
+  // Keyset-состояние на чат: conversations.id, самый старый seq и has_more.
+  const historyPagingRef = useRef<
+    Map<string, { conversationId: string; oldestSeq: number | null; hasMore: boolean }>
+  >(new Map());
   // Активный чат нужен внутри fetchMessages (колбэк стабилен), чтобы
   // поздний ответ старого чата не перезаписал список нового.
   const activeChatIdRef = useRef<string | null>(activeChatId);
@@ -188,6 +217,49 @@ export function useMessages(
         merged.push(isText ? { ...p, content: p._pendingContent || p.content } : { ...p });
       }
       return sortByCreatedAt(merged);
+    },
+    [],
+  );
+
+  /**
+   * Найти conversations.id для RPC: у групп id == groups.id, у DM — UUID
+   * диалога из list_chats (chat.chat_id) либо ensure_direct_chat для нового
+   * / старого кэшированного чата без маппинга. null → fallback на legacy.
+   */
+  const resolveConversationId = useCallback(
+    async (chatId: string, _currentUserId: string): Promise<string | null> => {
+      const chat = chats.find((c) => c.id === chatId);
+      if (chat?.type === "group") return chat.chat_id || chatId;
+      if (chat?.chat_id) return chat.chat_id;
+      try {
+        return await ensureDirectChatRpc(chatId);
+      } catch (e) {
+        console.warn("[MESSAGING-V2] ensure_direct_chat failed, fallback legacy:", e);
+        return null;
+      }
+    },
+    [chats],
+  );
+
+  /** Legacy-путь прочтения (до 0033 / при выключенном флаге): только DM. */
+  const markLegacyUnread = useCallback(
+    async (rows: any[], currentUserId: string, isGroupChat: boolean): Promise<void> => {
+      const unreadIds = (rows || [])
+        .filter(
+          (m: any) =>
+            !isGroupChat && m.receiver_id === currentUserId && m.status !== "read",
+        )
+        .map((m: any) => m.id)
+        .filter(Boolean);
+      if (unreadIds.length === 0) return;
+      try {
+        await supabase
+          .from("messages")
+          .update({ status: "read", read_at: new Date().toISOString() })
+          .in("id", unreadIds);
+      } catch (e) {
+        console.warn("[MESSAGING-V2] legacy read update failed:", e);
+      }
     },
     [],
   );
@@ -253,25 +325,65 @@ export function useMessages(
     const netAbort = new AbortController();
     const netTimeout = setTimeout(() => netAbort.abort(), MESSAGES_NET_TIMEOUT_MS);
     try {
-      // ГРУППА: выбираем ВСЕ сообщения с receiver_id = groupId — всех
-      // отправителей, не только свои (DM-фильтр 1-на-1 их бы отрезал).
       // chats в deps ниже: нужен, чтобы узнать type + передать groupId
       // в decryptMessage (групповой ключ msg_key_0).
       const isGroupChat = chats.some((c) => c.id === chatId && c.type === 'group');
-      const baseSelect = supabase.from("messages").select("*");
-      const filtered = isGroupChat
-        ? baseSelect.eq("receiver_id", chatId)
-        : baseSelect.or(
-          `and(sender_id.eq.${currentUserId},receiver_id.eq.${chatId}),and(sender_id.eq.${chatId},receiver_id.eq.${currentUserId})`,
-        );
-      const { data, error } = await filtered
-        .order("created_at", { ascending: true })
-        .abortSignal(netAbort.signal);
+      let data: any[] | null = null;
+      let usedV2 = false;
+      let conversationId: string | null = null;
 
-      if (error) throw error;
+      // Phase 6 Stage 1: последняя страница keyset (limit 50) через RPC.
+      // При отсутствии RPC/флага — прежний путь без изменений.
+      if (isMessagingV2ReadEnabled()) {
+        try {
+          conversationId = await resolveConversationId(chatId, currentUserId);
+          if (conversationId) {
+            const rawPage = await fetchMessagesBeforeRpc(
+              conversationId,
+              null,
+              MESSAGES_PAGE_SIZE,
+              netAbort.signal,
+            );
+            const page = normalizeBeforePage(rawPage || [], MESSAGES_PAGE_SIZE);
+            data = page.messages as any[];
+            usedV2 = true;
+            historyPagingRef.current.set(chatId, {
+              conversationId,
+              oldestSeq: page.nextBeforeSeq,
+              hasMore: page.hasMore,
+            });
+            if (activeChatIdRef.current === chatId) setHasMoreHistory(page.hasMore);
+          }
+        } catch (v2Err) {
+          console.warn(
+            "[MESSAGING-V2] keyset history failed, fallback legacy:",
+            v2Err,
+          );
+          usedV2 = false;
+          data = null;
+        }
+      }
+
+      if (!usedV2) {
+        const baseSelect = supabase.from("messages").select("*");
+        const filtered = isGroupChat
+          ? baseSelect.eq("receiver_id", chatId)
+          : baseSelect.or(
+            `and(sender_id.eq.${currentUserId},receiver_id.eq.${chatId}),and(sender_id.eq.${chatId},receiver_id.eq.${currentUserId})`,
+          );
+        const { data: legacyData, error } = await filtered
+          .order("created_at", { ascending: true })
+          .abortSignal(netAbort.signal);
+
+        if (error) throw error;
+        data = legacyData || [];
+        historyPagingRef.current.delete(chatId);
+        if (activeChatIdRef.current === chatId) setHasMoreHistory(false);
+      }
+      const rows = data || [];
 
       const processed = await Promise.all(
-        (data || []).map(async (m: any) => {
+        rows.map(async (m: any) => {
           // Публичный канал: открытый контент без `nonce`. Выходим ДО
           // любого E2EE-дешифрования (каналы не должны касаться crypto.rs).
           if (m.kind === "channel_post") {
@@ -325,7 +437,7 @@ export function useMessages(
       // берём его без повторного decrypt. Если строки на сервере нет —
       // значит сообщение удалено, показываем заглушку, а не теряем плашку.
       const replyIds = [...new Set(
-        (data || []).map((m: any) => m.reply_to_id).filter(Boolean)
+        rows.map((m: any) => m.reply_to_id).filter(Boolean)
       )] as string[];
 
       if (replyIds.length > 0) {
@@ -388,16 +500,21 @@ export function useMessages(
         JSON.stringify({ messages: withPending, timestamp: new Date().toISOString() }),
       ).catch((e) => console.warn("[CHAT-CACHE] messages cache write failed:", e));
 
-      // 4. Mark unread as read (только DM: у групп нет per-user статуса;
-      //    точный read-receipt — будущая таблица user_reads, см. 0012).
-      const unreadIds = (data || [])
-        .filter((m: any) => !isGroupChat && m.receiver_id === currentUserId && m.status !== "read")
-        .map((m: any) => m.id);
-      if (unreadIds.length > 0) {
-        await supabase
-          .from("messages")
-          .update({ status: "read", read_at: new Date().toISOString() })
-          .in("id", unreadIds);
+      // 4. Read cursor: mark_chat_read RPC (per-user last_read_seq, без
+      //    массового UPDATE messages ... WHERE id IN). Для групп курсор
+      //    тоже серверный; при ошибке RPC — legacy fallback для DM.
+      const maxSeq = readCursorForRows(rows);
+      if (usedV2 && conversationId) {
+        if (maxSeq > 0) {
+          try {
+            await markChatReadRpc(conversationId, maxSeq);
+          } catch (readErr) {
+            console.warn("[MESSAGING-V2] mark_chat_read failed:", readErr);
+            await markLegacyUnread(rows, currentUserId, isGroupChat);
+          }
+        }
+      } else {
+        await markLegacyUnread(rows, currentUserId, isGroupChat);
       }
     } catch (err) {
       console.warn("[CHAT-CACHE] messages fetch failed, using cached:", err);
@@ -415,7 +532,73 @@ export function useMessages(
         fetchMessagesInFlightRef.current.delete(inFlightKey);
       }
     });
-  }, [decryptMessage, withPendingForChat, chats]);
+  }, [decryptMessage, withPendingForChat, chats, resolveConversationId, markLegacyUnread]);
+
+  /**
+   * Догрузка предыдущей страницы keyset `before_seq` (без OFFSET).
+   * Возвращает число добавленных сообщений (0 — страниц больше нет/ошибка).
+   */
+  const loadOlderMessages = useCallback(
+    async (chatId: string, currentUserId: string): Promise<number> => {
+      const info = historyPagingRef.current.get(chatId);
+      if (!info?.conversationId || info.oldestSeq === null || !info.hasMore) return 0;
+      const netAbort = new AbortController();
+      const netTimeout = setTimeout(() => netAbort.abort(), MESSAGES_NET_TIMEOUT_MS);
+      try {
+        const rawPage = await fetchMessagesBeforeRpc(
+          info.conversationId,
+          info.oldestSeq,
+          MESSAGES_PAGE_SIZE,
+          netAbort.signal,
+        );
+        const page = normalizeBeforePage(rawPage || [], MESSAGES_PAGE_SIZE);
+        if (page.messages.length === 0) {
+          historyPagingRef.current.set(chatId, {
+            conversationId: info.conversationId,
+            oldestSeq: info.oldestSeq,
+            hasMore: false,
+          });
+          if (activeChatIdRef.current === chatId) setHasMoreHistory(false);
+          return 0;
+        }
+        const isGroupChat = chats.some((c) => c.id === chatId && c.type === "group");
+        const decoded = await decodeMessageRows(page.messages, {
+          currentUserId,
+          chatId,
+          isGroupChat,
+          decryptMessage,
+        });
+        const existing =
+          activeChatIdRef.current === chatId
+            ? messagesRef.current
+            : messageMemoryCache.get(chatId) ?? [];
+        const merged = mergeMessagePages(existing, decoded as Message[]);
+        if (activeChatIdRef.current === chatId) {
+          setMessages(merged);
+          setHasMoreHistory(page.hasMore);
+        } else {
+          messageMemoryCache.set(chatId, merged);
+        }
+        historyPagingRef.current.set(chatId, {
+          conversationId: info.conversationId,
+          oldestSeq: page.nextBeforeSeq,
+          hasMore: page.hasMore,
+        });
+        const cacheKey = `echo_msgs_cache_${currentUserId}_${chatId}`;
+        void cacheSetBounded(
+          cacheKey,
+          JSON.stringify({ messages: merged, timestamp: new Date().toISOString() }),
+        ).catch((e) => console.warn("[CHAT-CACHE] messages cache write failed:", e));
+        return decoded.length;
+      } catch (e) {
+        console.warn("[MESSAGING-V2] load older messages failed:", e);
+        return 0;
+      } finally {
+        clearTimeout(netTimeout);
+      }
+    },
+    [chats, decryptMessage],
+  );
 
   /**
    * Загружает и расшифровывает компактное окно вокруг целевого сообщения.
@@ -430,53 +613,80 @@ export function useMessages(
     after = 15,
   ): Promise<Message[]> => {
     const isGroupChat = chats.some((c) => c.id === chatId && c.type === 'group');
-    const applyChatFilter = (query: any) => (
-      isGroupChat
-        ? query.eq("receiver_id", chatId)
-        : query.or(
-          `and(sender_id.eq.${currentUserId},receiver_id.eq.${chatId}),and(sender_id.eq.${chatId},receiver_id.eq.${currentUserId})`,
-        )
-    );
-
-    const { data: targetRows, error: targetError } = await applyChatFilter(
-      supabase.from("messages").select("*"),
-    ).eq("id", targetMessageId).limit(1);
-    if (targetError) throw targetError;
-    const target = targetRows?.[0];
-    if (!target) return [];
-
     const beforeLimit = Math.max(0, Math.floor(before));
     const afterLimit = Math.max(0, Math.floor(after));
-    const [beforeResult, afterResult] = await Promise.all([
-      beforeLimit > 0
-        ? applyChatFilter(supabase.from("messages").select("*"))
-          .lt("created_at", target.created_at)
-          .order("created_at", { ascending: false })
-          .limit(beforeLimit)
-        : Promise.resolve({ data: [], error: null } as any),
-      afterLimit > 0
-        ? applyChatFilter(supabase.from("messages").select("*"))
-          .gt("created_at", target.created_at)
-          .order("created_at", { ascending: true })
-          .limit(afterLimit)
-        : Promise.resolve({ data: [], error: null } as any),
-    ]);
-    if (beforeResult?.error) throw beforeResult.error;
-    if (afterResult?.error) throw afterResult.error;
+    let uniqueRows: any[] = [];
+    let usedV2Window = false;
 
-    // before пришёл в обратном порядке (DESC) — разворачиваем к хронологии.
-    const rows = [
-      ...((beforeResult?.data || []).slice().reverse()),
-      target,
-      ...(afterResult?.data || []),
-    ];
-    const uniqueRows: any[] = [];
-    const seen = new Set<string>();
-    for (const row of rows) {
-      const id = String((row as any)?.id ?? "");
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      uniqueRows.push(row);
+    if (isMessagingV2ReadEnabled()) {
+      const conversationId = await resolveConversationId(chatId, currentUserId);
+      if (conversationId) {
+        try {
+          const windowRows = await fetchMessageWindowRpc(
+            conversationId,
+            targetMessageId,
+            beforeLimit,
+            afterLimit,
+          );
+          if (!windowRows || windowRows.length === 0) return [];
+          uniqueRows = normalizeMessageWindow(windowRows) as any[];
+          usedV2Window = true;
+        } catch (v2Err) {
+          console.warn(
+            "[MESSAGING-V2] fetch_message_window failed, fallback legacy:",
+            v2Err,
+          );
+          usedV2Window = false;
+        }
+      }
+    }
+
+    if (!usedV2Window) {
+      const applyChatFilter = (query: any) => (
+        isGroupChat
+          ? query.eq("receiver_id", chatId)
+          : query.or(
+            `and(sender_id.eq.${currentUserId},receiver_id.eq.${chatId}),and(sender_id.eq.${chatId},receiver_id.eq.${currentUserId})`,
+          )
+      );
+
+      const { data: targetRows, error: targetError } = await applyChatFilter(
+        supabase.from("messages").select("*"),
+      ).eq("id", targetMessageId).limit(1);
+      if (targetError) throw targetError;
+      const target = targetRows?.[0];
+      if (!target) return [];
+
+      const [beforeResult, afterResult] = await Promise.all([
+        beforeLimit > 0
+          ? applyChatFilter(supabase.from("messages").select("*"))
+            .lt("created_at", target.created_at)
+            .order("created_at", { ascending: false })
+            .limit(beforeLimit)
+          : Promise.resolve({ data: [], error: null } as any),
+        afterLimit > 0
+          ? applyChatFilter(supabase.from("messages").select("*"))
+            .gt("created_at", target.created_at)
+            .order("created_at", { ascending: true })
+            .limit(afterLimit)
+          : Promise.resolve({ data: [], error: null } as any),
+      ]);
+      if (beforeResult?.error) throw beforeResult.error;
+      if (afterResult?.error) throw afterResult.error;
+
+      // before пришёл в обратном порядке (DESC) — разворачиваем к хронологии.
+      const rows = [
+        ...((beforeResult?.data || []).slice().reverse()),
+        target,
+        ...(afterResult?.data || []),
+      ];
+      const seen = new Set<string>();
+      for (const row of rows) {
+        const id = String((row as any)?.id ?? "");
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        uniqueRows.push(row);
+      }
     }
 
     const decoded = await decodeMessageRows(uniqueRows, {
@@ -526,7 +736,7 @@ export function useMessages(
     }
 
     return sortByCreatedAt(decoded);
-  }, [chats, decryptMessage]);
+  }, [chats, decryptMessage, resolveConversationId]);
 
   const handleEditMessage = useCallback(
     async (selectedChat: Chat, text: string) => {
@@ -589,10 +799,17 @@ export function useMessages(
 
       // === Оптимистичное обновление ===
       const tempId = generateTempId();
+      const { clientMessageId } = ensureClientMessageId(undefined);
+      const optimisticChatId =
+        selectedChat.type === "group"
+          ? selectedChat.chat_id || selectedChat.id
+          : selectedChat.chat_id ?? null;
       const optimisticMsg: Message = {
         id: tempId,
         sender_id: user.id,
         receiver_id: selectedChat.id,
+        chat_id: optimisticChatId,
+        client_message_id: clientMessageId,
         content: content,
         nonce: encrypted.nonce,
         type: type,
@@ -607,21 +824,52 @@ export function useMessages(
       setReplyingTo(null);
 
       try {
-        const { data, error } = await supabase
-          .from("messages")
-          .insert({
-            sender_id: user.id,
-            receiver_id: selectedChat.id,
-            content: encrypted.content,
-            nonce: encrypted.nonce,
-            type: type,
-            status: "sent",
-            reply_to_id: replyingTo?.id || null,
-          })
-          .select("id")
-          .single();
+        let sendResult: SendResultRow | null = null;
+        let usedV2Send = false;
 
-        if (error) throw error;
+        if (isMessagingV2SendEnabled()) {
+          const conversationId = await resolveConversationId(selectedChat.id, user.id);
+          if (conversationId) {
+            try {
+              sendResult = await sendMessageRpc({
+                chatId: conversationId,
+                content: encrypted.content,
+                nonce: encrypted.nonce,
+                type,
+                replyToId: replyingTo?.id ?? null,
+                clientMessageId,
+              });
+              usedV2Send = true;
+            } catch (v2Err) {
+              if (!isMissingRpcError(v2Err)) throw v2Err;
+              console.warn("[MESSAGING-V2] send_message RPC missing, fallback legacy:", v2Err);
+            }
+          }
+        }
+
+        if (!usedV2Send) {
+          const { data, error } = await supabase
+            .from("messages")
+            .insert({
+              sender_id: user.id,
+              receiver_id: selectedChat.id,
+              content: encrypted.content,
+              nonce: encrypted.nonce,
+              type: type,
+              status: "sent",
+              reply_to_id: replyingTo?.id || null,
+            })
+            .select("id")
+            .single();
+
+          if (error) throw error;
+          sendResult = {
+            id: data.id,
+            chat_id: optimisticChatId,
+            client_message_id: clientMessageId,
+          };
+        }
+        if (!sendResult) throw new Error("send_message: empty result");
 
         // FCM-пуш получателю — фоном, не блокирует отправку.
         // Убирает задержку доставки в фоне (Android Doze): если вебсокет
@@ -650,13 +898,7 @@ export function useMessages(
           console.error("[Push] failed to invoke send-message-push:", e);
         }
 
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === tempId
-              ? { ...m, id: data.id, status: "sent" as const, _pending: false, content: content }
-              : m,
-          ),
-        );
+        setMessages((prev) => applySendMessageResult(prev, tempId, sendResult!));
       } catch (err) {
         console.error("[QUEUE] text send failed, adding to offline queue:", err);
 
@@ -681,7 +923,7 @@ export function useMessages(
         }
       }
     },
-    [editingMessage, replyingTo, encryptMessage, handleEditMessage],
+    [editingMessage, replyingTo, encryptMessage, handleEditMessage, resolveConversationId],
   );
 
   /**
@@ -708,6 +950,11 @@ export function useMessages(
       const tempId = generateTempId();
       const createdAt = new Date().toISOString();
       const replyToId = replyingTo?.id || null;
+      const { clientMessageId } = ensureClientMessageId(undefined);
+      const optimisticChatId =
+        selectedChat.type === "group"
+          ? selectedChat.chat_id || selectedChat.id
+          : selectedChat.chat_id ?? null;
 
       // 1) Мгновенный пузырь. duration берём из рекордера → волна и время
       //    рендерятся сразу, без ожидания шифрования/сети.
@@ -723,6 +970,8 @@ export function useMessages(
         id: tempId,
         sender_id: user.id,
         receiver_id: receiverId,
+        chat_id: optimisticChatId,
+        client_message_id: clientMessageId,
         content: JSON.stringify(placeholder),
         voice: placeholder,
         type: "voice",
@@ -751,24 +1000,50 @@ export function useMessages(
                 m.id === tempId ? { ...m, content: JSON.stringify(gMeta), voice: gMeta as any } : m,
               ),
             );
-            // Групповой шифротекст уже залит — INSERT делаем сразу здесь
-            // (очередь для групп пока не умеет v=3 outbox; TODO: унификация).
+            // Групповой шифротекст уже залит — строку создаём сразу здесь
+            // через send_message (или legacy INSERT, если RPC не задеплоен;
+            // очередь для групп пока не умеет v=3 outbox; TODO: унификация).
             try {
-              const { supabase } = await import("@/lib/supabase");
-              const { data: inserted, error } = await supabase.from("messages").insert({
-                sender_id: user.id,
-                receiver_id: receiverId,
-                type: "voice",
-                content: JSON.stringify(gMeta),
-                status: "sent",
-                reply_to_id: replyToId,
-              }).select().single();
-              if (error) throw error;
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === tempId ? { ...m, id: inserted.id, status: "sent" as const, _pending: false } : m,
-                ),
-              );
+              let sendResult: SendResultRow | null = null;
+              let usedV2Send = false;
+              if (isMessagingV2SendEnabled()) {
+                const conversationId = selectedChat.chat_id || receiverId;
+                try {
+                  sendResult = await sendMessageRpc({
+                    chatId: conversationId,
+                    content: JSON.stringify(gMeta),
+                    nonce: null,
+                    type: "voice",
+                    replyToId,
+                    clientMessageId,
+                  });
+                  usedV2Send = true;
+                } catch (v2Err) {
+                  if (!isMissingRpcError(v2Err)) throw v2Err;
+                  console.warn(
+                    "[MESSAGING-V2] group voice send_message missing, fallback legacy:",
+                    v2Err,
+                  );
+                }
+              }
+              if (!usedV2Send) {
+                const { data: inserted, error } = await supabase.from("messages").insert({
+                  sender_id: user.id,
+                  receiver_id: receiverId,
+                  type: "voice",
+                  content: JSON.stringify(gMeta),
+                  status: "sent",
+                  reply_to_id: replyToId,
+                }).select().single();
+                if (error) throw error;
+                sendResult = {
+                  id: inserted.id,
+                  chat_id: selectedChat.chat_id || receiverId,
+                  client_message_id: clientMessageId,
+                };
+              }
+              if (!sendResult) throw new Error("send_message: empty result");
+              setMessages((prev) => applySendMessageResult(prev, tempId, sendResult!));
             } catch (e) {
               console.warn("[GROUP-VOICE] insert failed → pending:", e);
               if (onAddToQueue) {
@@ -776,6 +1051,7 @@ export function useMessages(
                   ...optimistic,
                   content: JSON.stringify(gMeta),
                   voice: gMeta as any,
+                  chat_id: selectedChat.chat_id || receiverId,
                   status: "pending",
                   _pending: true,
                   _pendingContent: "",
@@ -866,6 +1142,8 @@ export function useMessages(
     newMessage,
     setNewMessage,
     fetchMessages,
+    loadOlderMessages,
+    hasMoreHistory,
     loadMessageWindow,
     handleSendMessage,
     handleEditMessage,

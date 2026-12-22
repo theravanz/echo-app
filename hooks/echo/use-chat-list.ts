@@ -16,6 +16,16 @@ import {
 } from "@/lib/groups";
 import { forwardPreviewLabel, splitForwardedContent } from "@/lib/forward-meta";
 import type { Chat, UserProfile, Message, ConnectionStatus } from "./types";
+import {
+  CHAT_LIST_PAGE_SIZE,
+  chatListHasMore,
+  compareChatLists,
+  isMessagingV2DualReadEnabled,
+  isMessagingV2ReadEnabled,
+  nextChatListCursor,
+  normalizeUnreadCount,
+} from "./messaging-keyset";
+import { listChatsRpc, type ChatSummaryRpcRow } from "./messaging-rpc";
 
 interface UseChatListReturn {
   chats: Chat[];
@@ -69,6 +79,230 @@ function repairOwnGroupKeyPacket(groupId: string, keys: GroupSeedBundle): void {
     .finally(() => {
       groupPacketInFlight.delete(groupId);
     });
+}
+
+type ChatDecryptFn = (cipher: string, nonce: string, otherId: string) => Promise<string>;
+
+/**
+ * Превью последнего сообщения для сайдбара. content остаётся E2EE-шифротекстом
+ * (кроме voice/file/call_log/каналов) — расшифровка только на клиенте.
+ */
+async function buildChatPreview(
+  lastMsgRaw: any,
+  peerId: string,
+  decrypt: ChatDecryptFn,
+): Promise<{ preview: string; msgType: string }> {
+  const msgType = lastMsgRaw?.type || "text";
+  let preview: string;
+  if (msgType === "voice") {
+    preview = "🎙 Голосовое сообщение";
+  } else if (msgType === "file") {
+    let meta: any = null;
+    try {
+      meta = JSON.parse(lastMsgRaw?.content || "{}");
+    } catch {
+      /* ignore */
+    }
+    preview = meta?.name ? `📎 ${meta.name}` : "📎 Файл";
+  } else if (msgType === "call_log") {
+    const cs = lastMsgRaw?.call_status || "missed";
+    preview =
+      cs === "missed"
+        ? "📞 Пропущенный звонок"
+        : cs === "incoming"
+          ? "📞 Входящий звонок"
+          : "📞 Исходящий звонок";
+  } else if (msgType === "sticker") {
+    preview = "📸 Sticker";
+  } else if (msgType === "gif") {
+    preview = "🎥 GIF";
+  } else if (lastMsgRaw?.kind === "channel_post") {
+    preview = lastMsgRaw?.content || "Канал";
+  } else {
+    const decrypted = await decrypt(
+      lastMsgRaw?.content || "",
+      lastMsgRaw?.nonce || "",
+      peerId,
+    );
+    const split = splitForwardedContent(decrypted);
+    preview = split.content || forwardPreviewLabel(split.forward);
+  }
+  return { preview, msgType };
+}
+
+/**
+ * Phase 6 Stage 1: список чатов через keyset RPC `list_chats` (страницами,
+ * без LIMIT 100 по сообщениям и без клиентского подсчёта unread). Сервер
+ * отдаёт точный unread из курсоров chat_members/chat_summary и превью
+ * последнего сообщения (шифротекст).
+ */
+async function fetchChatListV2(
+  currentUserId: string,
+  signal: AbortSignal,
+  decrypt: ChatDecryptFn,
+): Promise<{
+  dmChats: Chat[];
+  groupSummaries: Map<string, ChatSummaryRpcRow>;
+}> {
+  const rows: ChatSummaryRpcRow[] = [];
+  let beforeTs: string | null = null;
+  let beforeChatId: string | null = null;
+  // Keyset-пагинация: пока страница полная, курсор = (last_message_at, chat_id).
+  for (let page = 0; page < 50; page++) {
+    const batch = await listChatsRpc({
+      beforeTs,
+      limit: CHAT_LIST_PAGE_SIZE,
+      beforeChatId,
+      signal,
+    });
+    rows.push(...batch);
+    if (!chatListHasMore(batch, CHAT_LIST_PAGE_SIZE)) break;
+    const cursor = nextChatListCursor(batch);
+    if (!cursor) break;
+    if (cursor.beforeTs === beforeTs && cursor.beforeChatId === beforeChatId) break;
+    beforeTs = cursor.beforeTs;
+    beforeChatId = cursor.beforeChatId;
+  }
+
+  const groupSummaries = new Map<string, ChatSummaryRpcRow>();
+  const dmRows: ChatSummaryRpcRow[] = [];
+  for (const row of rows) {
+    if (!row?.chat_id) continue;
+    if (row.type === "group") {
+      groupSummaries.set(row.group_id || row.chat_id, row);
+    } else if (row.type === "dm") {
+      dmRows.push(row);
+    }
+  }
+
+  const participantIds = Array.from(
+    new Set(
+      dmRows
+        .map((r) => r.peer_user_id)
+        .filter((id): id is string => Boolean(id) && id !== currentUserId),
+    ),
+  );
+
+  let dmChats: Chat[] = [];
+  if (participantIds.length > 0) {
+    const profileMap = await fetchProfiles(participantIds, { signal });
+    const profiles = Array.from(profileMap.values());
+    rememberProfiles(profiles);
+    const profileById = new Map<string, any>(profiles.map((p: any) => [p.id, p]));
+
+    const finalChats = await Promise.all(
+      dmRows.map(async (row) => {
+        if (!row.peer_user_id || row.peer_user_id === currentUserId) return null;
+        const p = profileById.get(row.peer_user_id);
+        if (!p) return null;
+        const lastMsgRaw = row.last_message_id
+          ? {
+              id: row.last_message_id,
+              sender_id: row.last_sender_id,
+              receiver_id: row.last_message_receiver_id,
+              content: row.last_message_content,
+              nonce: row.last_message_nonce,
+              type: row.last_type,
+              kind: row.last_message_kind,
+              status: row.last_message_status,
+              created_at: row.last_message_at,
+            }
+          : null;
+        let preview = "";
+        let msgType = row.last_type || "text";
+        if (lastMsgRaw) {
+          const built = await buildChatPreview(lastMsgRaw, row.peer_user_id, decrypt);
+          preview = built.preview;
+          msgType = built.msgType;
+        }
+        return {
+          ...p,
+          id: p.id,
+          type: "direct",
+          chat_id: row.chat_id,
+          lastMessage: preview,
+          lastMessageType: msgType,
+          lastMessageTime: row.last_message_at ?? row.created_at ?? null,
+          // Точный unread из курсоров: работает и при >100 непрочитанных.
+          unreadCount: normalizeUnreadCount(row.unread_count),
+        } as Chat;
+      }),
+    );
+    dmChats = finalChats.filter((c): c is Chat => c !== null);
+  }
+
+  return { dmChats, groupSummaries };
+}
+
+/**
+ * Legacy-пайплайн DM (флаг выключен / RPC не задеплоен): последние 100
+ * сообщений, unread считается на клиенте. Возвращает готовые Chat[].
+ */
+async function fetchLegacyDmChats(
+  currentUserId: string,
+  signal: AbortSignal,
+  decrypt: ChatDecryptFn,
+): Promise<Chat[]> {
+  const { data: recentMessages, error: msgError } = await supabase
+    .from("messages")
+    .select("*")
+    .or(`sender_id.eq.${currentUserId},receiver_id.eq.${currentUserId}`)
+    .order("created_at", { ascending: false })
+    .limit(100)
+    .abortSignal(signal);
+
+  if (msgError) throw msgError;
+
+  const chatMap: Record<string, any> = {};
+  const participantIds: string[] = [];
+
+  for (const m of recentMessages || []) {
+    if (!m || !m.sender_id || !m.receiver_id) continue;
+    const otherId = m.sender_id === currentUserId ? m.receiver_id : m.sender_id;
+    if (!chatMap[otherId]) {
+      participantIds.push(otherId);
+      chatMap[otherId] = {
+        lastMsgRaw: m,
+        lastMessageTime: m.created_at,
+        chatId: m.chat_id ?? null,
+        unreadCount: m.receiver_id === currentUserId && m.status !== "read" ? 1 : 0,
+      };
+    } else if (m.receiver_id === currentUserId && m.status !== "read") {
+      chatMap[otherId].unreadCount++;
+    }
+  }
+
+  if (participantIds.length === 0) return [];
+
+  // Кэш профилей: уже известные люди не перезапрашиваются, новые грузятся
+  // ОДНИМ батчем.
+  const profileMap = await fetchProfiles(participantIds, { signal });
+  const profiles = Array.from(profileMap.values());
+  rememberProfiles(profiles);
+  if (profiles.length === 0) return [];
+
+  const finalChats = await Promise.all(
+    profiles.map(async (p: any) => {
+      const chatData = chatMap[p.id];
+      if (!chatData?.lastMsgRaw) return null;
+      const { preview, msgType } = await buildChatPreview(
+        chatData.lastMsgRaw,
+        p.id,
+        decrypt,
+      );
+      return {
+        ...p,
+        id: p.id,
+        type: "direct",
+        chat_id: chatData.chatId ?? null,
+        lastMessage: preview,
+        lastMessageType: msgType,
+        lastMessageTime: chatData.lastMessageTime,
+        unreadCount: chatData.unreadCount,
+      } as Chat;
+    }),
+  );
+  return finalChats.filter((c): c is Chat => c !== null);
 }
 
 /**
@@ -191,6 +425,7 @@ async function buildGroupChats(userId: string, signal: AbortSignal): Promise<Gro
       return {
         id: g.id,
         type: "group",
+        chat_id: g.id,
         creator_id: g.creator_id,
         display_name: meta.name || "Группа",
         bio: meta.bio || "",
@@ -394,98 +629,39 @@ export function useChatList(
       const signal = netAbort.signal;
       // Группы тянем ПАРАЛЛЕЛЬНО с пайплайном DM (Promise.all внутри buildGroupChats).
       const groupChatsPromise = buildGroupChats(currentUserId, signal);
-      const { data: recentMessages, error: msgError } = await supabase
-        .from("messages")
-        .select("*")
-        .or(`sender_id.eq.${currentUserId},receiver_id.eq.${currentUserId}`)
-        .order("created_at", { ascending: false })
-        .limit(100)
-        .abortSignal(signal);
 
-      if (msgError) throw msgError;
+      let dmChats: Chat[] = [];
+      let groupSummaries = new Map<string, ChatSummaryRpcRow>();
+      let usedV2List = false;
 
-      const chatMap: Record<string, any> = {};
-      const participantIds: string[] = [];
-
-      for (const m of recentMessages || []) {
-        if (!m || !m.sender_id || !m.receiver_id) continue;
-        const otherId = m.sender_id === currentUserId ? m.receiver_id : m.sender_id;
-        if (!chatMap[otherId]) {
-          participantIds.push(otherId);
-          chatMap[otherId] = {
-            lastMsgRaw: m,
-            lastMessageTime: m.created_at,
-            unreadCount: m.receiver_id === currentUserId && m.status !== "read" ? 1 : 0,
-          };
-        } else if (m.receiver_id === currentUserId && m.status !== "read") {
-          chatMap[otherId].unreadCount++;
+      // Phase 6 Stage 1: список чатов из chat_summary/chat_members (keyset-
+      // страницы, точный unread из курсоров, превью — шифротекст).
+      if (isMessagingV2ReadEnabled()) {
+        try {
+          const v2 = await fetchChatListV2(currentUserId, signal, decryptMessageRef.current);
+          dmChats = v2.dmChats;
+          groupSummaries = v2.groupSummaries;
+          usedV2List = true;
+        } catch (v2Err) {
+          console.warn("[MESSAGING-V2] list_chats failed, fallback legacy:", v2Err);
         }
       }
 
-      let dmChats: Chat[] = [];
-      if (participantIds.length > 0) {
-        // Кэш профилей: уже известные люди не перезапрашиваются,
-        // новые грузятся ОДНИМ батчем.
-        const profileMap = await fetchProfiles(participantIds, { signal });
-        const profiles = Array.from(profileMap.values());
-        rememberProfiles(profiles);
-
-        if (profiles.length > 0) {
-  const decrypt = decryptMessageRef.current;
-  const finalChats = await Promise.all(
-    profiles.map(async (p: any) => {
-      const chatData = chatMap[p.id];
-      if (!chatData?.lastMsgRaw) return null;
-      
-      const msgType = chatData.lastMsgRaw.type || 'text';
-      
-      // voice/file/call_log: content — plaintext JSON-мета (или системные данные),
-      // decrypt НЕ вызываем. Превью строим из меты напрямую.
-      let preview: string;
-      if (msgType === 'voice') {
-        preview = '🎙 Голосовое сообщение';
-      } else if (msgType === 'file') {
-        let meta: any = null;
+      if (!usedV2List) {
+        dmChats = await fetchLegacyDmChats(currentUserId, signal, decryptMessageRef.current);
+      } else if (isMessagingV2DualReadEnabled()) {
+        // Dual-read (rollout): сравниваем счётчики/последнее сообщение старого
+        // пайплайна с list_chats; расхождения — только warning, UI на v2.
         try {
-          meta = JSON.parse(chatData.lastMsgRaw.content || '{}');
-        } catch { /* ignore */ }
-        preview = meta?.name ? `📎 ${meta.name}` : '📎 Файл';
-      } else if (msgType === 'call_log') {
-        const cs = chatData.lastMsgRaw.call_status || 'missed';
-        preview = cs === 'missed' ? '📞 Пропущенный звонок' : cs === 'incoming' ? '📞 Входящий звонок' : '📞 Исходящий звонок';
-      } else if (msgType === 'sticker') {
-        preview = '📸 Sticker';
-      } else if (msgType === 'gif') {
-        preview = '🎥 GIF';
-      } else if (chatData.lastMsgRaw.kind === 'channel_post') {
-        // Публичный канал: открытый текст, не гоняем через E2EE-дешифратор.
-        preview = chatData.lastMsgRaw.content || 'Канал';
-      } else {
-        // Только текст прогоняем через E2EE-дешифратор. Пересылка едет
-        // конвертом (см. lib/forward-meta.ts) — в превью берём тело поста,
-        // а не служебный JSON.
-        const decrypted = await decrypt(
-          chatData.lastMsgRaw.content || "",
-          chatData.lastMsgRaw.nonce || "",
-          p.id,
-        );
-        const split = splitForwardedContent(decrypted);
-        preview = split.content || forwardPreviewLabel(split.forward);
-      }
-      
-      return {
-        ...p,
-        id: p.id,
-        type: 'direct',
-        lastMessage: preview,
-        lastMessageType: msgType,
-        lastMessageTime: chatData.lastMessageTime,
-        unreadCount: chatData.unreadCount,
-      } as Chat;
-    }),
-  );
-
-          dmChats = finalChats.filter((c): c is Chat => c !== null);
+          const legacy = await fetchLegacyDmChats(currentUserId, signal, decryptMessageRef.current);
+          const diff = compareChatLists(dmChats, legacy);
+          if (diff.hasDiff) {
+            console.warn("[MESSAGING-V2] dual-read mismatch (v2 vs legacy):", diff);
+          } else {
+            console.info(`[MESSAGING-V2] dual-read ok (${dmChats.length} dm chats)`);
+          }
+        } catch (e) {
+          console.warn("[MESSAGING-V2] dual-read legacy fetch failed:", e);
         }
       }
 
@@ -502,7 +678,19 @@ export function useChatList(
         if (groupResult.memberGroupIds === null) return true; // состав неизвестен
         return groupResult.memberGroupIds.has(c.id);
       });
-      const groupChats = [...groupResult.chats, ...preservedGroups];
+      const baseGroupChats = [...groupResult.chats, ...preservedGroups];
+      // Per-user unread групп из курсоров list_chats (раньше всегда был 0).
+      const groupChats = baseGroupChats.map((g) => {
+        const summary = groupSummaries.get(g.id);
+        if (!summary) return g;
+        return {
+          ...g,
+          chat_id: g.chat_id || summary.chat_id || g.id,
+          unreadCount: normalizeUnreadCount(summary.unread_count),
+          lastMessageTime: summary.last_message_at || g.lastMessageTime,
+          lastMessageType: (summary.last_type as Chat["lastMessageType"]) || g.lastMessageType,
+        };
+      });
       const allChats = [...dmChats, ...groupChats];
       allChats.sort(
         (a, b) =>
