@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added — Messaging Stage 4 load-test and rollout runbook
+
+- Added k6 HTTP history/list/send, sharded WebSocket capacity, reconnect, and hint diagnostic scenarios plus pgbench RPC scripts under `echo-messaging-service/loadtest/`.
+- Documented synthetic staging setup, 5% → 25% → 100% release-cohort rollout, flag rollback, SLO collection, and legacy retirement gates in the gateway README/loadtest runbook.
+- Execution is pending: local Docker/k6/pgbench/psql and staging access are unavailable. No SLO, soak, live rollout, rollback, or two-week stabilization result is claimed; legacy paths remain available.
+
+
 ### Changed — Reliable per-item messaging queue, offline group voice and server push worker (Phase 6, Stage 3 scope)
 
 - **Per-item SQLCipher queue** (`hooks/echo/use-network-queue.ts`, `hooks/echo/chat-cache.ts`, `hooks/echo/types.ts`):

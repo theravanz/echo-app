@@ -414,10 +414,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS messages_client_id_uidx
 
 ### Этап 4 — Нагрузка, rollout, вывод legacy (3–5 дней)
 - k6: HTTP keyset list/history (10k rps), send (5k rps), WS 100k соединений/кластер, hint latency, reconnect storm; pgbench на `fetch_messages_before/after`, `list_chats`, `send_message`; сценарий ГС: параллельные upload/download, first-play.
-- Проверить SLO из §1 на staging/проде (Docker/staging требуются; в локальном окружении без Docker прогоны помечаются как невыполненные, как в `echo-channel-service/loadtest/README.md`).
-- Постепенный rollout флагов 5% → 25% → 100%, мониторинг ошибок/латентности; rollback каждого флага.
-- Вывод legacy: отключить прямой INSERT в `messages` для `authenticated`, старые Realtime-подписки и polling; оставить read-only совместимость колонок (`receiver_id`, `status`, `read_at`) на срок ≥ 2 недели, затем отдельным решением — архивация/удаление.
-- Критерии: SLO достигнуты под нагрузкой; 0 потерь сообщений в soak-тесте с обрывами; rollback-план проверен; документация (`MESSAGING_100M_SPEC.md`, `RoadmapFix.md`, `CHANGELOG.md`, README сервиса) обновлена.
+- Подготовлены k6/pgbench сценарии в `echo-messaging-service/loadtest/`; локальные прогоны не выполнены (нет Docker, k6, pgbench, psql и staging доступа). Требуемые команды, ограничения измерения hint и execution record — в его README. SLO остаются неподтверждёнными до staging.
+- План rollout 5% → 25% → 100% и rollback описан в loadtest runbook. Клиентские `NEXT_PUBLIC_*` флаги build-time; cohort rollout и rollback требуют release оператора, live evidence отсутствует.
+- Вывод legacy остаётся заблокирован до ≥2 недель стабильности и отдельного review: прямой INSERT, Realtime/polling, legacy-колонки и outbox-партиции пока не меняются.
+- Статус: артефакты и документация подготовлены; SLO, soak с обрывами, rollout/rollback и legacy retirement не подтверждены/не выполнены без staging и стабилизационного окна.
 
 ### Rollback по этапам
 - Этап 1: флаги чтения/отправки выключаются независимо; legacy-колонки и пути записи живы; backfill идемпотентен и перезапускаем.

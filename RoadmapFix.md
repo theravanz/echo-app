@@ -745,11 +745,11 @@ services/channel-service/
 
 #### Этап 4 — Нагрузка, rollout, вывод legacy (3–5 дней)
 
-- [ ] Подготовить k6-сценарии (HTTP history/list 10k rps, send 5k rps, 100k WS на кластер, reconnect storm, hint latency) и pgbench-скрипты (`fetch_messages_before/after`, `list_chats`, `send_message`).
-- [ ] Прогнать нагрузочные и soak-тесты с обрывами сети/рестартами (на staging/Docker; при недоступности среды явно зафиксировать как невыполненное).
-- [ ] Постепенный rollout флагов 5% → 25% → 100%, мониторинг SLO/ошибок; проверить rollback каждого этапа.
-- [ ] После стабилизационного окна (≥ 2 недели): закрыть прямой INSERT в `messages` для `authenticated`, отключить legacy Realtime/polling, решить вопрос архивации/удаления устаревших колонок и outbox-партиций.
-- [ ] Обновить документацию: `MESSAGING_100M_SPEC.md`, `RoadmapFix.md`, `CHANGELOG.md`, README gateway, `.env.example` (без секретов).
+- [x] Подготовить k6-сценарии (HTTP history/list 10k rps, send 5k rps, 100k WS на кластер, reconnect storm, hint latency) и pgbench-скрипты (`fetch_messages_before/after`, `list_chats`, `send_message`). — Добавлены `echo-messaging-service/loadtest/k6/*`, `loadtest/pgbench/*` и `loadtest/README.md`; send идёт в текущий Supabase RPC, WS 100k требует shard worker-ы. Сценарии подготовлены, не запускались.
+- [ ] Прогнать нагрузочные и soak-тесты с обрывами сети/рестартами (на staging/Docker; при недоступности среды явно зафиксировать как невыполненное). — Не выполнено: локально нет Docker/k6/pgbench/psql и staging-доступа; SLO и 2-недельный soak ожидают стенд (см. `echo-messaging-service/loadtest/README.md`).
+- [ ] Постепенный rollout флагов 5% → 25% → 100%, мониторинг SLO/ошибок; проверить rollback каждого этапа. — Live rollout и rollback не выполнены. Подготовлен runbook; `NEXT_PUBLIC_*` — build-time boolean, процентное распределение должен выполнять release cohort механизм, которого в репозитории нет.
+- [ ] После стабилизационного окна (≥ 2 недели): закрыть прямой INSERT в `messages` для `authenticated`, отключить legacy Realtime/polling, решить вопрос архивации/удаления устаревших колонок и outbox-партиций. — Не выполнялось: окно не начато; legacy остаётся для rollback. Решение по колонкам/партициям отложено до отдельного review.
+- [x] Обновить документацию: `MESSAGING_100M_SPEC.md`, `RoadmapFix.md`, `CHANGELOG.md`, README gateway, `.env.example` (без секретов). — Обновлены Stage 4 статус и runbook; SLO/rollout/retirement явно указаны как ожидающие стенд/окно.
 
 **Критерии готовности:**
 - [ ] SLO из `MESSAGING_100M_SPEC.md` §1 подтверждены на стенде: send p95 < 50 мс, history p95 < 80 мс, WS-хинт p95 < 200 мс, gap-fill p99 < 500 мс.
