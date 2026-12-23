@@ -1,4 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Echo</string>
+    <string name="title_activity_main">Echo</string>
     <string name="main_activity_title">Echo</string>
+    <string name="custom_url_scheme">com.theravanz.echo.tauri</string>
 </resources>
