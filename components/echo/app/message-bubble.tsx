@@ -22,6 +22,8 @@ import {
 } from "react-icons/tb";
 import { TbX as X, TbDownload, TbPhoto, TbVideo, TbMusic, TbFile, TbFileText, TbFileZip, TbRefresh } from "react-icons/tb";
 import { parseFileMeta, type UploadStatus } from "@/lib/files";
+import { getImageAttachment } from "@/lib/image-attachment";
+import { ImageBubble } from "./image-bubble";
 import { AudioFileBubble } from "./audio-file-bubble";
 import { ForwardedHeader } from "./forwarded-header";
 import { messagePreview } from "@/lib/utils";
@@ -482,10 +484,6 @@ function VideoNoteBubble({ msg, onContextMenu, innerRef }: { msg: any; onContext
   );
 }
 
-function ImageBubble({ msg, onContextMenu, innerRef }: { msg: any; onContextMenu: (e: React.MouseEvent) => void; innerRef: React.RefObject<HTMLDivElement | null> }) {
-  return <div ref={innerRef} onContextMenu={onContextMenu} className="rounded-2xl overflow-hidden max-w-[240px] cursor-pointer border border-white/5 shadow-lg"><img src={msg.media_url} alt="" className="w-full h-auto object-cover" loading="lazy" decoding="async" /></div>;
-}
-
 type GroupSenderAvatarInfo = NonNullable<MessageBubbleProps["groupSenderAvatar"]>;
 
 /** Аватар отправителя в группе (слева от пузыря, только чужие сообщения). */
@@ -638,7 +636,7 @@ export const MessageBubble = memo(({
 }: MessageBubbleProps) => {
   const bubbleRef = useRef<HTMLDivElement>(null);
   const isJumbo = isJumboEmoji(msg.content, msg.type);
-  const isMedia = msg.type === "sticker" || msg.type === "gif" || msg.type === "image" || msg.type === "video_note";
+  const isMedia = msg.type === "sticker" || msg.type === "gif" || msg.type === "video_note";
   // Группа: чужие сообщения — слева с авой/ником отправителя.
   const showGroupSender = !isMe && Boolean(groupSenderName);
   const time = new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -721,8 +719,106 @@ export const MessageBubble = memo(({
     );
   }
 
+  // 0. ФОТО-ВЛОЖЕНИЯ (type:"image" legacy/будущие клиенты)
+  if (msg.type === "image") {
+    const attachment = getImageAttachment(msg, isMe, otherPartyId);
+    if (!attachment) {
+      return (
+        <div
+          data-message-id={String(msg.id)}
+          className={cn(
+            "flex items-end gap-2 group relative select-none",
+            isMe ? "flex-row-reverse" : "flex-row",
+            isDimmed ? "blur-[4px] opacity-20 pointer-events-none" : "z-50",
+          )}
+        >
+          <div className="flex items-center gap-2 rounded-2xl px-3.5 py-2.5 bg-zinc-800/80 border border-white/5 text-zinc-400 text-[13px]">
+            <TbAlertCircle className="w-4 h-4 text-red-400" />
+            Изображение недоступно
+          </div>
+        </div>
+      );
+    }
+    return (
+      <ImageBubble
+        msg={msg}
+        isMe={isMe}
+        attachment={attachment}
+        upload={uploadState}
+        groupKeyB64={groupKeyB64}
+        showGroupSender={showGroupSender}
+        groupSenderName={groupSenderName}
+        groupSenderColor={groupSenderColor}
+        groupSenderAvatar={groupSenderAvatar}
+        onOpenSenderProfile={onOpenSenderProfile}
+        onContextMenu={onContextMenu}
+        innerRef={bubbleRef}
+        onOpenForwardSource={onOpenForwardSource}
+        onJumpToMessage={onJumpToMessage}
+        resolveSenderName={resolveSenderName}
+        localPreviewUrl={(msg as any)?._localPreviewUrl}
+        onFileCancel={onFileCancel}
+        onFileResume={onFileResume}
+        replyNode={
+          msg.reply_to ? (
+            <div className="w-full max-w-[280px]">
+              <ReplyQuote
+                reply={msg.reply_to}
+                isMe={isMe}
+                user={user}
+                activeChat={activeChat}
+                resolveSenderName={resolveSenderName}
+                onJumpToMessage={onJumpToMessage}
+              />
+            </div>
+          ) : null
+        }
+      />
+    );
+  }
+
+  // 1. ДЛЯ ФАЙЛОВ (включая фото: file + mime image/*)
   if (msg.type === "file") {
     const meta = parseFileMeta(msg?.content);
+    const imageAttachment = getImageAttachment(msg, isMe, otherPartyId);
+    if (imageAttachment && (meta || imageAttachment.meta.path)) {
+      return (
+        <ImageBubble
+          msg={msg}
+          isMe={isMe}
+          attachment={imageAttachment}
+          upload={uploadState}
+          groupKeyB64={groupKeyB64}
+          showGroupSender={showGroupSender}
+          groupSenderName={groupSenderName}
+          groupSenderColor={groupSenderColor}
+          groupSenderAvatar={groupSenderAvatar}
+          onOpenSenderProfile={onOpenSenderProfile}
+          onContextMenu={onContextMenu}
+          innerRef={bubbleRef}
+          onOpenForwardSource={onOpenForwardSource}
+          onJumpToMessage={onJumpToMessage}
+          resolveSenderName={resolveSenderName}
+          localPreviewUrl={(msg as any)?._localPreviewUrl}
+          onFileCancel={onFileCancel}
+          onFileResume={onFileResume}
+          replyNode={
+            msg.reply_to ? (
+              <div className="w-full max-w-[280px]">
+                <ReplyQuote
+                  reply={msg.reply_to}
+                  isMe={isMe}
+                  user={user}
+                  activeChat={activeChat}
+                  resolveSenderName={resolveSenderName}
+                  onJumpToMessage={onJumpToMessage}
+                />
+              </div>
+            ) : null
+          }
+        />
+      );
+    }
     // Аудио-ФАЙЛЫ (mime audio/*, честный mime из File.type при отправке)
     // получают встроенный мини-плеер — как mp3 в Telegram. Видео остаётся
     // обычным файл-бабблом с системным открытием.

@@ -34,6 +34,13 @@ export const messagePreview = (msg: any): string => {
     if (!meta && typeof msg.content === "string") {
       try { meta = JSON.parse(msg.content); } catch { /* ignore */ }
     }
+    const mime = String(meta?.mime || "").toLowerCase();
+    if (meta?.mediaKind === "image" || mime.startsWith("image/")) {
+      return meta?.caption?.trim?.() || "🖼 Фото";
+    }
+    if (meta?.mediaKind === "video" || mime.startsWith("video/")) {
+      return meta?.caption?.trim?.() || "🎬 Видео";
+    }
     return meta?.name ? `📎 ${meta.name}` : "📎 Файл";
   }
   if (msg.type === "call_log") {

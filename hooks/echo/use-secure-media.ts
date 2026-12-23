@@ -242,6 +242,8 @@ function clearAllL0(): void {
   signedCache.clear();
   expiredSignedUrls.clear();
   signedUrlExpiry.clear();
+  // Attachment blob LRU (chat images) — отдельный кэш, чистим вместе с L0.
+  clearAttachmentBlobCache();
   lastStaleNotified.clear();
   emitCacheEvent({ kind: "clear", reload: boundAccountId !== null });
 }
@@ -1369,3 +1371,367 @@ export function useAvatarMediaV2(
 
 /** Событие «метаданные аватара устарели» — для sync-слоя (перечитать строку). */
 export const AVATAR_META_STALE_EVENT = STALE_META_EVENT;
+
+/* ═══════════════════════════════════════════════════════════════════
+ * Chat image attachments (E2EE files)
+ *
+ * Blob-URL LRU (макс. 24 записи / ~96 МБ) + single-flight + не более 2
+ * параллельных расшифровок. При смене аккаунта/очистке кэша URL
+ * отзываются, незавершённые результаты не применяются.
+ * ═══════════════════════════════════════════════════════════════════ */
+
+export type AttachmentMediaStatus =
+  | "loading"
+  | "ready"
+  | "offline"
+  | "denied"
+  | "corrupted"
+  | "unsupported";
+
+export interface AttachmentLoadResult {
+  url: string | null;
+  status: Exclude<AttachmentMediaStatus, "loading">;
+}
+
+export interface AttachmentLoadState {
+  status: AttachmentMediaStatus;
+  url: string | null;
+}
+
+const ATTACHMENT_LRU_MAX_ENTRIES = 24;
+const ATTACHMENT_LRU_MAX_BYTES = 96 * 1024 * 1024;
+const ATTACHMENT_MAX_CONCURRENT = 2;
+
+type AttachmentBlobEntry = {
+  url: string;
+  bytes: number;
+  keyUserId: string;
+};
+
+const attachmentBlobLru = new Map<string, AttachmentBlobEntry>();
+const attachmentInFlight = new Map<string, Promise<AttachmentLoadResult>>();
+let attachmentLruBytes = 0;
+
+// Очередь ограничителя параллелизма (не более 2 расшифровок одновременно).
+let attachmentActive = 0;
+const attachmentQueue: Array<() => void> = [];
+
+function attachmentKey(meta: {
+  path: string;
+  nonce: string;
+  v?: number;
+}): string {
+  return `${meta.path}#${meta.nonce}#${meta.v ?? 1}`;
+}
+
+function revokeAttachmentEntry(key: string): void {
+  const entry = attachmentBlobLru.get(key);
+  if (!entry) return;
+  attachmentBlobLru.delete(key);
+  attachmentLruBytes = Math.max(0, attachmentLruBytes - entry.bytes);
+  try {
+    if (entry.url.startsWith("blob:")) URL.revokeObjectURL(entry.url);
+  } catch {
+    /* ignore */
+  }
+}
+
+function touchAttachmentEntry(key: string): void {
+  const entry = attachmentBlobLru.get(key);
+  if (!entry) return;
+  attachmentBlobLru.delete(key);
+  attachmentBlobLru.set(key, entry);
+}
+
+function putAttachmentBlob(
+  key: string,
+  url: string,
+  bytes: number,
+  keyUserId: string,
+): void {
+  revokeAttachmentEntry(key);
+  attachmentBlobLru.set(key, { url, bytes, keyUserId });
+  attachmentLruBytes += bytes;
+  while (
+    attachmentBlobLru.size > ATTACHMENT_LRU_MAX_ENTRIES ||
+    (attachmentLruBytes > ATTACHMENT_LRU_MAX_BYTES && attachmentBlobLru.size > 1)
+  ) {
+    const oldest = attachmentBlobLru.keys().next().value as string | undefined;
+    if (!oldest || oldest === key) break;
+    revokeAttachmentEntry(oldest);
+  }
+}
+
+/** Полностью очистить кэш blob-URL вложений (смена аккаунта/выход). */
+export function clearAttachmentBlobCache(): void {
+  for (const key of Array.from(attachmentBlobLru.keys())) {
+    revokeAttachmentEntry(key);
+  }
+  attachmentBlobLru.clear();
+  attachmentLruBytes = 0;
+  attachmentInFlight.clear();
+  // Ожидающие в очереди сами увидят смену epoch и завершатся denied.
+}
+
+/** Синхронный peek готового blob-URL вложения. */
+export function peekAttachmentImageUrl(
+  meta: { path: string; nonce: string; v?: number } | null | undefined,
+): string | null {
+  if (!meta?.path || !meta.nonce) return null;
+  const key = attachmentKey(meta);
+  const entry = attachmentBlobLru.get(key);
+  if (!entry) return null;
+  touchAttachmentEntry(key);
+  return entry.url;
+}
+
+/** Сбросить кэш одного вложения (например, после ошибки декодирования). */
+export function invalidateAttachmentImage(
+  meta: { path: string; nonce: string; v?: number } | null | undefined,
+): void {
+  if (!meta?.path || !meta.nonce) return;
+  const key = attachmentKey(meta);
+  attachmentInFlight.delete(key);
+  revokeAttachmentEntry(key);
+}
+
+function attachmentAcquire(): Promise<() => void> {
+  return new Promise((resolve) => {
+    const grant = () => {
+      attachmentActive++;
+      let released = false;
+      resolve(() => {
+        if (released) return;
+        released = true;
+        attachmentActive = Math.max(0, attachmentActive - 1);
+        const next = attachmentQueue.shift();
+        if (next) next();
+      });
+    };
+    if (attachmentActive < ATTACHMENT_MAX_CONCURRENT) grant();
+    else attachmentQueue.push(grant);
+  });
+}
+
+function classifyAttachmentError(e: any): Exclude<AttachmentMediaStatus, "loading"> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "offline";
+  const msg = String(e?.message ?? e ?? "").toLowerCase();
+  if (e?.name === "TypeError" && (msg.includes("fetch") || msg.includes("network"))) return "offline";
+  if (msg.includes("не удалось получить ссылку") || msg.includes("failed to fetch") || msg.includes("network")) {
+    return "offline";
+  }
+  const status = typeof e?.status === "number" ? e.status : typeof e?.statusCode === "number" ? e.statusCode : undefined;
+  if (typeof status === "number") {
+    if (status === 401 || status === 403) return "denied";
+    if (status === 404) return "corrupted";
+  }
+  if (msg.includes("скачивание: 401") || msg.includes("скачивание: 403")) return "denied";
+  if (msg.includes("скачивание: 404")) return "corrupted";
+  if (msg.includes("нет публичного ключа") || msg.includes("нет группового ключа")) return "denied";
+  return "corrupted";
+}
+
+/**
+ * Загрузить и расшифровать фото-вложение в blob: URL.
+ * Single-flight по path#nonce, ограничитель параллелизма (2).
+ */
+export function loadAttachmentImageUrl(
+  meta: any,
+  keyUserId: string,
+  groupKeyB64?: string | null,
+): Promise<AttachmentLoadResult> {
+  if (!meta?.path || !meta?.nonce) {
+    return Promise.resolve({ url: null, status: "unsupported" });
+  }
+  const key = attachmentKey(meta);
+  const cached = attachmentBlobLru.get(key);
+  if (cached) {
+    touchAttachmentEntry(key);
+    return Promise.resolve({ url: cached.url, status: "ready" });
+  }
+  const existing = attachmentInFlight.get(key);
+  if (existing) return existing;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return Promise.resolve({ url: null, status: "offline" });
+  }
+
+  const epoch = cacheEpoch;
+  const pending: Promise<AttachmentLoadResult> = (async () => {
+    const release = await attachmentAcquire();
+    try {
+      // Пока ждали слот, кэш могли очистить или запись уже положили.
+      if (epoch !== cacheEpoch) return { url: null, status: "denied" };
+      const again = attachmentBlobLru.get(key);
+      if (again) {
+        touchAttachmentEntry(key);
+        return { url: again.url, status: "ready" };
+      }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return { url: null, status: "offline" };
+      }
+      const { downloadFileBytes } = await import("@/lib/files");
+      const plain = await downloadFileBytes(meta, keyUserId, groupKeyB64);
+      if (epoch !== cacheEpoch) return { url: null, status: "denied" };
+      const mime = meta.mime || "application/octet-stream";
+      const blob = new Blob([plain as unknown as BlobPart], { type: mime });
+      const url = URL.createObjectURL(blob);
+      if (epoch !== cacheEpoch) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          /* ignore */
+        }
+        return { url: null, status: "denied" };
+      }
+      putAttachmentBlob(key, url, plain.byteLength, keyUserId);
+      return { url, status: "ready" as const };
+    } catch (e) {
+      if (epoch !== cacheEpoch) return { url: null, status: "denied" };
+      console.warn("[MEDIA-CACHE] attachment load failed:", e);
+      return { url: null, status: classifyAttachmentError(e) };
+    } finally {
+      release();
+    }
+  })();
+
+  attachmentInFlight.set(key, pending);
+  void pending.finally(() => {
+    if (attachmentInFlight.get(key) === pending) attachmentInFlight.delete(key);
+  });
+  return pending;
+}
+
+function attachmentIdentity(
+  meta: any,
+  keyUserId: string,
+  groupKeyB64?: string | null,
+): string | null {
+  if (!meta?.path || !meta?.nonce || !keyUserId) return null;
+  return `${attachmentKey(meta)}|${keyUserId}|${groupKeyB64 ?? ""}|${meta.mime ?? ""}`;
+}
+
+/**
+ * React-хук blob-URL фото-вложения. Устаревшие результаты не применяются
+ * при смене path#nonce; при offline — повтор по событию `online`.
+ */
+export function useAttachmentImageUrl(
+  meta: any,
+  keyUserId: string,
+  groupKeyB64?: string | null,
+  enabled = true,
+  localPreviewUrl?: string | null,
+): AttachmentLoadState & { refresh: () => void } {
+  const activeMeta = enabled && meta?.path && meta?.nonce ? meta : null;
+  const identity = activeMeta ? attachmentIdentity(activeMeta, keyUserId, groupKeyB64) : null;
+  const preview =
+    localPreviewUrl ?? (activeMeta as any)?._localPreviewUrl ?? null;
+
+  const metaRef = useRef<any>(activeMeta);
+  metaRef.current = activeMeta;
+  const keyUserRef = useRef(keyUserId);
+  keyUserRef.current = keyUserId;
+  const groupKeyRef = useRef(groupKeyB64);
+  groupKeyRef.current = groupKeyB64;
+  const runGenRef = useRef(0);
+  const [tick, setTick] = useState(0);
+  const [state, setState] = useState<{
+    identity: string | null;
+    status: AttachmentMediaStatus;
+    url: string | null;
+  }>(() => {
+    if (preview) return { identity, status: "ready", url: preview };
+    const peeked = activeMeta ? peekAttachmentImageUrl(activeMeta) : null;
+    return {
+      identity,
+      status: !identity ? "unsupported" : peeked ? "ready" : "loading",
+      url: peeked,
+    };
+  });
+
+  const peeked = activeMeta ? peekAttachmentImageUrl(activeMeta) : null;
+  const stateMatches = identity !== null && state.identity === identity;
+  let status: AttachmentMediaStatus;
+  let url: string | null;
+  if (preview) {
+    status = "ready";
+    url = preview;
+  } else if (peeked) {
+    status = "ready";
+    url = peeked;
+  } else if (identity === null) {
+    status = "unsupported";
+    url = null;
+  } else {
+    status = stateMatches ? state.status : "loading";
+    url = stateMatches ? state.url : null;
+  }
+
+  useEffect(() => {
+    if (preview) return;
+    if (!enabled || !activeMeta || !identity) return;
+    if (peekAttachmentImageUrl(activeMeta)) return;
+    let cancelled = false;
+    const runGen = ++runGenRef.current;
+    const currentIdentity = identity;
+    setState((prev) =>
+      prev.identity === currentIdentity && prev.status === "loading" && prev.url === null
+        ? prev
+        : { identity: currentIdentity, status: "loading", url: null },
+    );
+    void loadAttachmentImageUrl(
+      activeMeta,
+      keyUserId,
+      groupKeyB64,
+    ).then((res) => {
+      if (cancelled || runGenRef.current !== runGen) return;
+      const latest = metaRef.current;
+      if (!latest) return;
+      if (
+        attachmentIdentity(latest, keyUserRef.current, groupKeyRef.current) !==
+        currentIdentity
+      ) {
+        return;
+      }
+      setState({ identity: currentIdentity, status: res.status, url: res.url });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [identity, enabled, tick, preview]);
+
+  // Очистка аккаунта/кэша — сбросить state (URL уже отозваны).
+  useEffect(() => {
+    const onCacheEvent = (event: MediaCacheEvent) => {
+      if (event.kind !== "clear") return;
+      const current = metaRef.current;
+      const id = current
+        ? attachmentIdentity(current, keyUserRef.current, groupKeyRef.current)
+        : null;
+      runGenRef.current++;
+      setState({ identity: id, status: id ? "loading" : "unsupported", url: null });
+      if (event.reload) setTick((t) => t + 1);
+    };
+    cacheEventListeners.add(onCacheEvent);
+    return () => {
+      cacheEventListeners.delete(onCacheEvent);
+    };
+  }, []);
+
+  // Возврат сети: одна повторная попытка из offline.
+  useEffect(() => {
+    if (!identity || status !== "offline") return;
+    const onOnline = () => setTick((t) => t + 1);
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [identity, status]);
+
+  return {
+    status,
+    url,
+    refresh: () => {
+      if (activeMeta) invalidateAttachmentImage(activeMeta);
+      setTick((t) => t + 1);
+    },
+  };
+}

@@ -57,13 +57,15 @@ interface ChatInputProps {
   onToggleFullPicker: () => void;
   onSendVoice?: (blob: Blob, durationSec: number) => void;
   onSendFile?: (file: File) => void;
+  /** Этап 1: image/* из скрепки открывает редактор (позже — шторка/меню). */
+  onImageSelected?: (file: File) => void;
   /** Имя автора reply в группе (в DM достаточно названия чата). */
   resolveReplySenderName?: (senderId: string) => string;
 }
 
 export function ChatInput({
   newMessage, setNewMessage, replyingTo, setReplyingTo, editingMessage, setEditingMessage,
-  onSend, selectedChat, user, isMobile, textareaRef, isFullPickerOpen, onToggleFullPicker, onSendVoice, onSendFile,
+  onSend, selectedChat, user, isMobile, textareaRef, isFullPickerOpen, onToggleFullPicker, onSendVoice, onSendFile, onImageSelected,
   resolveReplySenderName,
 }: ChatInputProps) {
   const localTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -587,7 +589,11 @@ export function ChatInput({
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) onSendFile?.(f);
+                    if (f && f.type.toLowerCase().startsWith("image/") && onImageSelected) {
+                      onImageSelected(f);
+                    } else if (f) {
+                      onSendFile?.(f);
+                    }
                     e.currentTarget.value = ""; // сброс — повторный выбор того же файла тоже сработает
                   }}
                 />

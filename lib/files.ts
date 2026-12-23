@@ -39,6 +39,17 @@ export interface FileMeta {
    * (plaintext был base64-строкой) — они читаются legacy-командой crypto_decrypt.
    */
   v?: number;
+  /** Точные финальные пиксели (для фото/видео; опционально у старых). */
+  width?: number;
+  height?: number;
+  /** Подпись к медиа (только у первого элемента батча). */
+  caption?: string;
+  /** Длительность видео, мс. */
+  durationMs?: number;
+  /** Применялись ли правки редактора. */
+  edited?: boolean;
+  quality?: "sd" | "hd" | "original";
+  mediaKind?: "image" | "video";
 }
 
 export type UploadStatus = "uploading" | "paused" | "error";
@@ -89,6 +100,29 @@ export async function deleteMessageMedia(msg: any): Promise<void> {
   }
 }
 
+function optionalMediaFields(raw: any): Partial<FileMeta> {
+  const out: Partial<FileMeta> = {};
+  const posNum = (v: unknown) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : undefined;
+  };
+  const width = posNum(raw?.width);
+  const height = posNum(raw?.height);
+  if (width) out.width = width;
+  if (height) out.height = height;
+  if (typeof raw?.caption === "string") out.caption = raw.caption.slice(0, 1024);
+  const durationMs = posNum(raw?.durationMs);
+  if (durationMs) out.durationMs = durationMs;
+  if (typeof raw?.edited === "boolean") out.edited = raw.edited;
+  if (raw?.quality === "sd" || raw?.quality === "hd" || raw?.quality === "original") {
+    out.quality = raw.quality;
+  }
+  if (raw?.mediaKind === "image" || raw?.mediaKind === "video") {
+    out.mediaKind = raw.mediaKind;
+  }
+  return out;
+}
+
 export function parseFileMeta(content: unknown): FileMeta | null {
   if (typeof content !== "string" || !content.startsWith("{")) return null;
   try {
@@ -102,6 +136,7 @@ export function parseFileMeta(content: unknown): FileMeta | null {
         to: raw.to, kind: "file",
         forward: normalizeForwardMeta(raw.forward),
         v: typeof raw.v === "number" && Number.isFinite(raw.v) ? raw.v : undefined,
+        ...optionalMediaFields(raw),
       };
     }
   } catch (e) {
@@ -404,6 +439,13 @@ export interface FilePayload {
   size: number;
   /** Планируемый путь в бакете — детерминирован локально, без сети. */
   remotePath: string;
+  width?: number;
+  height?: number;
+  caption?: string;
+  durationMs?: number;
+  edited?: boolean;
+  quality?: "sd" | "hd" | "original";
+  mediaKind?: "image" | "video";
 }
 
 /**
@@ -415,6 +457,9 @@ export async function encryptFilePayload(
   receiverId: string,
   file: File,
   pubkeyOverride?: string | null,
+  extraMeta?: Partial<
+    Pick<FilePayload, "width" | "height" | "caption" | "durationMs" | "edited" | "quality" | "mediaKind">
+  >,
 ): Promise<FilePayload> {
   const pubkey = pubkeyOverride || (await getPublicKey(receiverId));
   if (!pubkey) throw new Error("Публичный ключ получателя не найден");
@@ -430,15 +475,29 @@ export async function encryptFilePayload(
     name: file.name,
     size: file.size,
     remotePath: `${senderId}/file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.enc`,
+    ...(extraMeta ?? {}),
   };
 }
 
 /** Собрать FileMeta из локально известных частей (без сети). */
 export function makeFileMeta(
-  p: { remotePath: string; nonce: string; mime: string; name: string; size: number },
+  p: {
+    remotePath: string;
+    nonce: string;
+    mime: string;
+    name: string;
+    size: number;
+    width?: number;
+    height?: number;
+    caption?: string;
+    durationMs?: number;
+    edited?: boolean;
+    quality?: "sd" | "hd" | "original";
+    mediaKind?: "image" | "video";
+  },
   receiverId: string,
 ): FileMeta {
-  return {
+  const meta: FileMeta = {
     path: p.remotePath,
     nonce: p.nonce,
     mime: p.mime,
@@ -448,6 +507,14 @@ export function makeFileMeta(
     kind: "file",
     v: MEDIA_VERSION_RAW,
   };
+  if (Number.isFinite(p.width) && (p.width as number) > 0) meta.width = Math.round(p.width as number);
+  if (Number.isFinite(p.height) && (p.height as number) > 0) meta.height = Math.round(p.height as number);
+  if (typeof p.caption === "string" && p.caption.length > 0) meta.caption = p.caption.slice(0, 1024);
+  if (Number.isFinite(p.durationMs) && (p.durationMs as number) > 0) meta.durationMs = Math.round(p.durationMs as number);
+  if (typeof p.edited === "boolean") meta.edited = p.edited;
+  if (p.quality === "sd" || p.quality === "hd" || p.quality === "original") meta.quality = p.quality;
+  if (p.mediaKind === "image" || p.mediaKind === "video") meta.mediaKind = p.mediaKind;
+  return meta;
 }
 
 export function buildFileMeta(payload: FilePayload, receiverId: string): FileMeta {
@@ -467,7 +534,7 @@ export async function uploadFileCipher(cipher: Uint8Array, remotePath: string): 
 
 // ─── Скачивание / открытие / сохранение ───
 
-async function downloadFileBytes(
+export async function downloadFileBytes(
   meta: FileMeta,
   keyUserId: string,
   groupKeyB64?: string | null,
@@ -597,5 +664,3 @@ export async function saveFileToDownloads(name: string, bytes: Uint8Array): Prom
   await writeFile(stamped, bytes, { baseDir: BaseDirectory.Download });
   return stamped;
 }
-
-export { downloadFileBytes };

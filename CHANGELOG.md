@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added — Photo editor Stage 1: adaptive ImageBubble, secure attachment loader and canvas editor
+
+- **Extended file metadata** (`lib/files.ts`, `hooks/echo/types.ts`):
+  - added optional `width`, `height`, `caption`, `durationMs`, `edited`, `quality` and `mediaKind` to `FileMeta`/`FilePayload`; `makeFileMeta`, `buildFileMeta` and `parseFileMeta` pass them through before encryption, and `PendingMessage` carries them into the offline queue;
+  - exported shared `downloadFileBytes` for attachment loading.
+- **Pure media logic and tests** (`lib/media-geometry.ts`, `lib/image-edit.ts`, `lib/image-attachment.ts`, `lib/media-dimensions.ts`, `lib/media-drafts.ts`, `tests/media-geometry.test.mjs`, `tests/image-edit.test.mjs`):
+  - adaptive bubble geometry (`fit` up to 420×480, `tall` cover with `50% 0%` for `h/w > 2.5`, minimum width floor 120 for small originals), rotation/crop/output size math, progressive downgrade steps and image-attachment parsing for `type:"file"` + `image/*` and legacy `type:"image"`;
+  - node tests cover geometry boundaries and edit calculations (24 new cases).
+- **Encrypted attachment loader** (`hooks/echo/use-secure-media.ts`):
+  - added `loadAttachmentImageUrl`/`useAttachmentImageUrl` with attachment-aware cache keys (`path#nonce#v`), LRU (24 entries / 96 MB), single-flight deduplication, concurrency limit 2, retry on `online` and cleanup on account switch.
+- **SecureImage and media rendering** (`components/echo/app/secure-image.tsx`, `image-bubble.tsx`, `media-lightbox.tsx`, `message-bubble.tsx`):
+  - `SecureImage` accepts attachment metadata, `onLoad`/`onDecoded`, `fetchPriority`, `style` and retries blob errors once;
+  - routed image attachments and legacy `type:"image"` to `ImageBubble` with adaptive aspect-ratio geometry, no-CLS dimension caching, caption block with inline footer, time/status badge, upload/paused/error overlays and forwarded/reply headers; removed the dead local `ImageBubble`; `MediaLightbox` adds full-screen fit/1:1, zoom, pan, Esc/backdrop/swipe close;
+  - removed `"image"` from the shared media flag so photos get their own bubble composition, and limited `content-visibility` rows to text messages (`app/globals.css`).
+- **Canvas editor and preview modal** (`lib/image-edit-canvas.ts`, `media-editor/editor-stage.tsx`, `crop-layer.tsx`, `brush-layer.tsx`, `media-preview-modal.tsx`):
+  - decode → rotate → crop → draw/blur → resize (SD 1600 / HD 2560 / original cap 4096, never upscaling) → WebP encode with JPEG/PNG fallback → dimension verification → five downgrade steps (SD, quality 0.8/0.72/0.64, max side 1280) when over 10 MB; GIF without edits stays byte-for-byte;
+  - desktop centered modal and mobile fullscreen shell with Crop/Rotate, Draw/Blur, Undo, SD/HD/original, caption up to 1024 chars with emoji picker, draft deletion, filmstrip/swipe navigation and “Отправить как файл”.
+- **Chat integration** (`components/echo/app/chat-area.tsx`, `chat-input.tsx`, `lib/utils.ts`):
+  - temporary Stage 1 hook: choosing an `image/*` file from the paperclip opens the editor (drop/paste interception stays for Stage 2); edited results are sent as encrypted `type:"file"` messages with dimensions/caption/quality/edited metadata, optimistic local previews and outbox meta preservation;
+  - chat list previews show photo captions or “🖼 Фото”/“🎬 Видео”.
+- **Verification:** `npx tsc --noEmit` passes; `pnpm test` passes 149/149 (including the new tests). Manual device/WebView scenarios remain pending.
+
 ### Fixed — Messaging v2 reads and Tauri LogBridge
 
 - Disabled direct `messages` table reads from chat history and chat-list fallback/dual-read paths while messaging v2 reads are enabled. RPC errors no longer trigger a legacy SELECT; an empty `list_chats` response is treated as an empty v2 result.

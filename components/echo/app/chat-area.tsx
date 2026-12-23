@@ -50,6 +50,10 @@ import { useFileDragDrop } from "@/hooks/echo/use-file-dragdrop";
 import { registerNavLayer } from "@/lib/back-nav";
 import { generateTempId } from "@/hooks/echo/use-network-queue";
 import { putOutboxBlob } from "@/lib/outbox-media";
+import { MediaPreviewModal } from "@/components/echo/app/media-preview-modal";
+import { createDraftFromFile, revokeDraftPreview, type DraftMedia } from "@/lib/media-drafts";
+import { canDecodeImage } from "@/lib/image-edit-canvas";
+import type { EditedMediaItem } from "@/lib/image-edit";
 import { insertByCreatedAt } from "@/hooks/echo/use-messages";
 import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
 import { messageMemoryCache } from "@/lib/message-memory-cache";
@@ -1176,6 +1180,8 @@ export function ChatArea({
   // ─── ФАЙЛЫ: upload-стейты + обработчики ───
   const [uploadStates, setUploadStates] = useState<Map<string, UploadUiState>>(new Map());
   const fileHandlesRef = useRef<Map<string, FileUploadHandle>>(new Map());
+  const [mediaDrafts, setMediaDrafts] = useState<DraftMedia[]>([]);
+  const [mediaPreviewOpen, setMediaPreviewOpen] = useState(false);
 
   const otherPartyId = (selectedChat as any)?.other_user_id
     ?? (selectedChat as any)?.peer_id
@@ -1183,14 +1189,53 @@ export function ChatArea({
     ?? (selectedChat as any)?.participant_id
     ?? selectedChat?.id;
 
-    const onSendFile = (file: File, targetChatId?: string) => {
-      if (!user) return;
-      const receiverId = targetChatId ?? otherPartyId ?? selectedChat?.id;
-      if (!receiverId) return;
-      if (file.size > MAX_FILE_BYTES) {
-        toast.error(`Файл больше 10 МБ (${(file.size / 1048576).toFixed(1)} МБ)`);
-        return;
+  const onSendFile = (
+    file: File,
+    targetChatId?: string,
+    extra?: {
+      width?: number;
+      height?: number;
+      caption?: string;
+      durationMs?: number;
+      edited?: boolean;
+      quality?: "sd" | "hd" | "original";
+      mediaKind?: "image" | "video";
+      localPreviewUrl?: string;
+      localWidth?: number;
+      localHeight?: number;
+    },
+  ) => {
+    if (!user) {
+      if (extra?.localPreviewUrl) {
+        try { URL.revokeObjectURL(extra.localPreviewUrl); } catch { /* ignore */ }
       }
+      return;
+    }
+    const receiverId = targetChatId ?? otherPartyId ?? selectedChat?.id;
+    if (!receiverId) {
+      if (extra?.localPreviewUrl) {
+        try { URL.revokeObjectURL(extra.localPreviewUrl); } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      if (extra?.localPreviewUrl) {
+        try { URL.revokeObjectURL(extra.localPreviewUrl); } catch { /* ignore */ }
+      }
+      toast.error(`Файл больше 10 МБ (${(file.size / 1048576).toFixed(1)} МБ)`);
+      return;
+    }
+    // Доп. поля меты (width/height/caption/...) — пробрасываем в JSON content
+    // ДО шифрования, в оптимистичный пузырь и в офлайн-очередь.
+    const metaExtra: Partial<typeof extra> = {};
+    if (Number.isFinite(extra?.width) && (extra!.width as number) > 0) metaExtra.width = Math.round(extra!.width as number);
+    if (Number.isFinite(extra?.height) && (extra!.height as number) > 0) metaExtra.height = Math.round(extra!.height as number);
+    if (typeof extra?.caption === "string" && extra.caption.length > 0) metaExtra.caption = extra.caption.slice(0, 1024);
+    if (Number.isFinite(extra?.durationMs) && (extra!.durationMs as number) > 0) metaExtra.durationMs = Math.round(extra!.durationMs as number);
+    if (typeof extra?.edited === "boolean") metaExtra.edited = extra.edited;
+    if (extra?.quality === "sd" || extra?.quality === "hd" || extra?.quality === "original") metaExtra.quality = extra.quality;
+    if (extra?.mediaKind === "image" || extra?.mediaKind === "video") metaExtra.mediaKind = extra.mediaKind;
+    const previewUrl = extra?.localPreviewUrl;
 
       // Оптимистичный UI только если файл летит в ОТКРЫТЫЙ чат.
       // Дроп на чат из списка → тихо грузим; пузырь появится при открытии
@@ -1223,6 +1268,7 @@ export function ChatArea({
             path: "", nonce: "",
             mime, name: file.name, size: file.size,
             to: receiverId, kind: "file",
+            ...metaExtra,
           }),
           created_at: createdAt,
           status: "sending",
@@ -1230,6 +1276,13 @@ export function ChatArea({
           reply_to: replyTo,
           _pending: true,
           _pendingContent: "",
+          ...(previewUrl
+            ? {
+                _localPreviewUrl: previewUrl,
+                _localWidth: extra?.localWidth ?? metaExtra.width,
+                _localHeight: extra?.localHeight ?? metaExtra.height,
+              }
+            : {}),
         } as Message;
         setMessages(prev => insertByCreatedAt(prev, optimistic));
         if (replyToId) setReplyingTo(null);
@@ -1282,7 +1335,8 @@ export function ChatArea({
         setUploadStates(prev => { const n = new Map(prev); n.delete(localId); return n; });
       };
 
-      handle.metaPromise.then(async (meta) => {
+      handle.metaPromise.then(async (baseMeta) => {
+        const meta = { ...baseMeta, ...metaExtra };
         const { data: inserted, error } = await supabase.from("messages").insert({
           sender_id: user.id,
           receiver_id: receiverId,
@@ -1296,9 +1350,21 @@ export function ChatArea({
         if (inView) {
           // temp-id → real-id (swap, а не второй пузырь).
           setMessages(prev => prev.map(m => m.id === localId
-            ? { ...m, id: inserted.id, status: "sent" as const, _pending: false, content: JSON.stringify(meta) }
+            ? {
+                ...m,
+                id: inserted.id,
+                status: "sent" as const,
+                _pending: false,
+                content: JSON.stringify(meta),
+                _localPreviewUrl: undefined,
+                _localWidth: undefined,
+                _localHeight: undefined,
+              }
             : m));
           clearUploadState();
+        }
+        if (previewUrl) {
+          try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
         }
         fileHandlesRef.current.delete(localId);
       }).catch(async (err) => {
@@ -1307,6 +1373,9 @@ export function ChatArea({
         // Отмена юзером — просто убираем пузырь.
         if (err?.cancelled) {
           if (inView) setMessages(prev => prev.filter(m => m.id !== localId));
+          if (previewUrl) {
+            try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+          }
           return;
         }
 
@@ -1314,6 +1383,9 @@ export function ChatArea({
         if (isPermanentMediaError(err)) {
           console.error("[FILE] upload rejected by server (permanent):", err);
           if (inView) setUploadStates(prev => new Map(prev).set(localId, { status: "error", loaded: 0, total: 0 }));
+          if (previewUrl) {
+            try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+          }
           toast.error("Файл отклонён сервером");
           return;
         }
@@ -1324,7 +1396,7 @@ export function ChatArea({
         try {
           const cp = await handle.cipherPromise; // шифротекст готов локально
           const realMeta = makeFileMeta(
-            { remotePath: cp.remotePath, nonce: cp.nonce, mime, name: file.name, size: file.size },
+            { remotePath: cp.remotePath, nonce: cp.nonce, mime, name: file.name, size: file.size, ...metaExtra },
             receiverId,
           );
           if (inView) {
@@ -1355,11 +1427,15 @@ export function ChatArea({
               mime,
               name: file.name,
               size: file.size,
+              ...metaExtra,
             },
           } as PendingMessage);
         } catch (e2) {
           console.error("[QUEUE] file queueing failed:", e2);
           if (inView) setUploadStates(prev => new Map(prev).set(localId, { status: "error", loaded: 0, total: 0 }));
+          if (previewUrl) {
+            try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+          }
           toast.error("Не удалось отправить файл");
         }
       });
@@ -1372,6 +1448,89 @@ export function ChatArea({
   const handleFileResume = useCallback((msg: any) => {
     fileHandlesRef.current.get(msg?.id)?.resume();
   }, []);
+
+  // ─── Фото-редактор (Этап 1: скрепка → image/* → MediaPreviewModal) ───
+  const openImagePreview = useCallback(async (file: File) => {
+    if (file.size > MAX_FILE_BYTES) {
+      toast.error(`Файл больше 10 МБ (${(file.size / 1048576).toFixed(1)} МБ)`);
+      return;
+    }
+    let width = 0;
+    let height = 0;
+    try {
+      if (typeof createImageBitmap === "function") {
+        const bmp = await createImageBitmap(file, { imageOrientation: "from-image" } as ImageBitmapOptions);
+        width = bmp.width;
+        height = bmp.height;
+        bmp.close?.();
+      }
+    } catch {
+      /* fallback ниже */
+    }
+    if (!width || !height) {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode().catch(() => {});
+        width = img.naturalWidth || 0;
+        height = img.naturalHeight || 0;
+      } catch {
+        /* ignore */
+      } finally {
+        try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+      }
+    }
+    const editable = await canDecodeImage(file);
+    const draft = createDraftFromFile(file, "file", {
+      kind: "image",
+      width,
+      height,
+      editable,
+    });
+    setMediaDrafts((prev) => {
+      for (const d of prev) revokeDraftPreview(d);
+      return [draft];
+    });
+    setMediaPreviewOpen(true);
+  }, []);
+
+  const closeMediaPreview = useCallback((_reason?: string) => {
+    setMediaPreviewOpen(false);
+    setMediaDrafts((prev) => {
+      for (const d of prev) revokeDraftPreview(d);
+      return [];
+    });
+  }, []);
+
+  const handleSendMediaResults = useCallback((results: EditedMediaItem[], caption: string) => {
+    const targetChatId = selectedChat?.id;
+    results.forEach((item, index) => {
+      const file = new File([item.blob], item.file_name, { type: item.mime });
+      if (file.size > MAX_FILE_BYTES) {
+        toast.error(`${item.file_name}: файл больше 10 МБ`);
+        return;
+      }
+      let localPreviewUrl: string | undefined;
+      if (item.kind === "image" || item.kind === "video") {
+        try { localPreviewUrl = URL.createObjectURL(item.blob); } catch { localPreviewUrl = undefined; }
+      }
+      onSendFile(file, targetChatId, {
+        width: item.width,
+        height: item.height,
+        caption: index === 0 ? caption : undefined,
+        durationMs: item.durationMs,
+        edited: item.edited,
+        quality: item.quality,
+        mediaKind: item.kind,
+        localPreviewUrl,
+        localWidth: item.width,
+        localHeight: item.height,
+      });
+    });
+    closeMediaPreview("sent");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedChat?.id, closeMediaPreview]);
 
   const handleFileOpen = useCallback(async (msg: any) => {
     if (!user) return;
@@ -1806,6 +1965,9 @@ export function ChatArea({
                     return (
                       <div
                         key={safeKey}
+                        data-row-kind={
+                          !msg.type || msg.type === "text" || msg.type === "call_log" ? "text" : "media"
+                        }
                         className={cn(
                           "chat-message-row transition-colors",
                           // Подсветка тянется до краёв контейнера ленты,
@@ -1888,6 +2050,7 @@ export function ChatArea({
             onSend={() => handleSendMessage(selectedChat, user!, newMessage, "text", undefined, enqueuePending)}
             onSendVoice={(blob, sec) => handleSendVoice(selectedChat, user!, blob, sec, enqueuePending)}
             onSendFile={onSendFile}
+            onImageSelected={openImagePreview}
             resolveReplySenderName={isGroupChat ? groupSenderName : undefined}
             selectedChat={selectedChat}
             user={user}
@@ -1897,6 +2060,16 @@ export function ChatArea({
             onToggleFullPicker={handleToggleFullPicker}
           />
         )}
+
+        <MediaPreviewModal
+          open={mediaPreviewOpen && mediaDrafts.length > 0}
+          drafts={mediaDrafts}
+          initialIndex={0}
+          chatName={selectedChat?.display_name || selectedChat?.username || ""}
+          isMobile={isMobile}
+          onClose={closeMediaPreview}
+          onSend={handleSendMediaResults}
+        />
 
           <AnimatePresence>
             {drag.active && drag.overChatArea && (

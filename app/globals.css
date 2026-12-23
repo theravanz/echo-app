@@ -251,10 +251,11 @@
     animation: chat-history-reveal 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
-  /* Длинная история: layout/paint для строк вне экрана не выполняется.
+  /* Длинная история: layout/paint для текстовых строк вне экрана не выполняется.
      auto в contain-intrinsic-size — браузер запоминает реальную высоту
-     после первого рендера, поэтому лента не «прыгает» при возврате. */
-  .chat-message-row {
+     после первого рендера. Медиа-строки (фото) НЕ прячем: у них своя
+     геометрия/подложка и иначе возможны скачки/перерисовка. */
+  .chat-message-row[data-row-kind="text"] {
     content-visibility: auto;
     contain-intrinsic-size: auto 76px;
   }

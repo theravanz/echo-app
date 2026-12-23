@@ -269,6 +269,13 @@ export interface PendingMedia {
   name?: string;
   size?: number;
   duration?: number;
+  width?: number;
+  height?: number;
+  caption?: string;
+  durationMs?: number;
+  edited?: boolean;
+  quality?: 'sd' | 'hd' | 'original';
+  mediaKind?: 'image' | 'video';
 }
 
 /**

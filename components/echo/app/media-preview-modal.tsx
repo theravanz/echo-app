@@ -1,0 +1,906 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  TbArrowLeft,
+  TbArrowBackUp,
+  TbBrush,
+  TbCheck,
+  TbCrop,
+  TbDots,
+  TbMoodSmile,
+  TbRotateClockwise,
+  TbSend,
+  TbTrash,
+  TbX,
+} from "react-icons/tb";
+import { cn } from "@/lib/utils";
+import {
+  revokeDraftPreview,
+  type DraftMedia,
+} from "@/lib/media-drafts";
+import type { EditedMediaItem, EditState, ImageQuality } from "@/lib/image-edit";
+import { measureVideoFile, renderEditedImage } from "@/lib/image-edit-canvas";
+import { EditorStage } from "./media-editor/editor-stage";
+
+export interface MediaPreviewModalProps {
+  open: boolean;
+  drafts: DraftMedia[];
+  initialIndex?: number;
+  chatName?: string;
+  isMobile?: boolean;
+  onClose: (reason?: string) => void;
+  onSend: (results: EditedMediaItem[], caption: string) => void | Promise<void>;
+}
+
+const MAX_CAPTION = 1024;
+const COLORS = ["#ff3b30", "#ffcc00", "#34c759", "#0a84ff", "#af52de", "#ffffff"];
+const EMOJIS = ["😀", "😂", "🥰", "😍", "😎", "🤔", "👍", "🔥", "❤️", "✨", "🎉", "🙏", "😭", "😡", "🥳", "📸"];
+
+function emptyEdit(): EditState {
+  return { crop: null, rotation: 0, ops: [] };
+}
+
+function hasAnyEdit(state: EditState | undefined): boolean {
+  if (!state) return false;
+  return state.rotation !== 0 || Boolean(state.crop) || state.ops.length > 0;
+}
+
+export function MediaPreviewModal({
+  open,
+  drafts,
+  initialIndex = 0,
+  chatName,
+  isMobile = false,
+  onClose,
+  onSend,
+}: MediaPreviewModalProps) {
+  const [localDrafts, setLocalDrafts] = useState<DraftMedia[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [states, setStates] = useState<Record<string, EditState>>({});
+  const [compression, setCompression] = useState(true);
+  const [quality, setQuality] = useState<ImageQuality>("hd");
+  const [caption, setCaption] = useState("");
+  const [activeTool, setActiveTool] = useState<"none" | "crop" | "draw" | "blur">("none");
+  const [brushMode, setBrushMode] = useState<"draw" | "blur">("draw");
+  const [color, setColor] = useState(COLORS[0]);
+  const [brushSize, setBrushSize] = useState(12);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const captionRef = useRef<HTMLTextAreaElement>(null);
+  const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const exportingRef = useRef(false);
+  exportingRef.current = exporting;
+
+  useEffect(() => {
+    if (!open) return;
+    const start = Math.max(0, Math.min(initialIndex, Math.max(0, drafts.length - 1)));
+    setLocalDrafts(drafts);
+    setActiveIndex(start);
+    const initialStates: Record<string, EditState> = {};
+    for (const d of drafts) initialStates[d.draftId] = emptyEdit();
+    setStates(initialStates);
+    setCompression(true);
+    setQuality("hd");
+    setCaption("");
+    setActiveTool("none");
+    setBrushMode("draw");
+    setMenuOpen(false);
+    setEmojiOpen(false);
+    setExporting(false);
+    setExportProgress("");
+    setError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const total = localDrafts.length;
+  const safeIndex = Math.min(activeIndex, Math.max(0, total - 1));
+  const current = localDrafts[safeIndex] ?? null;
+  const currentId = current?.draftId ?? "";
+  const edit = states[currentId] ?? emptyEdit();
+  const isVideo = current?.kind === "video";
+  const dirty = caption.length > 0 || Object.values(states).some((s) => hasAnyEdit(s));
+
+  const updateEdit = useCallback(
+    (updater: (prev: EditState) => EditState) => {
+      if (!currentId) return;
+      setStates((prev) => ({
+        ...prev,
+        [currentId]: updater(prev[currentId] ?? emptyEdit()),
+      }));
+    },
+    [currentId],
+  );
+
+  const requestClose = useCallback(() => {
+    if (exportingRef.current) return;
+    if (dirty) {
+      const ok = typeof window !== "undefined" ? window.confirm("Отменить изменения?") : true;
+      if (!ok) return;
+    }
+    onClose("close");
+  }, [dirty, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (menuOpen) {
+        setMenuOpen(false);
+        return;
+      }
+      if (emojiOpen) {
+        setEmojiOpen(false);
+        return;
+      }
+      if (activeTool !== "none") {
+        setActiveTool("none");
+        return;
+      }
+      requestClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, activeTool, menuOpen, emojiOpen, requestClose]);
+
+  const deleteCurrent = () => {
+    if (!current) return;
+    if (localDrafts.length <= 1) {
+      revokeDraftPreview(current);
+      setLocalDrafts([]);
+      onClose("deleted-last");
+      return;
+    }
+    revokeDraftPreview(current);
+    const next = localDrafts.filter((d) => d.draftId !== current.draftId);
+    setLocalDrafts(next);
+    setActiveIndex(Math.min(safeIndex, next.length - 1));
+    setActiveTool("none");
+    setStates((prev) => {
+      const n = { ...prev };
+      delete n[current.draftId];
+      return n;
+    });
+  };
+
+  const undo = () => {
+    if (isVideo) return;
+    updateEdit((prev) => {
+      if (prev.ops.length > 0) return { ...prev, ops: prev.ops.slice(0, -1) };
+      if (prev.crop) return { ...prev, crop: null };
+      if (prev.rotation !== 0) return { ...prev, rotation: 0 as const };
+      return prev;
+    });
+  };
+
+  const resetCurrent = () => {
+    if (!currentId) return;
+    setStates((prev) => ({ ...prev, [currentId]: emptyEdit() }));
+  };
+
+  const openTool = (tool: "crop" | "draw" | "blur") => {
+    if (isVideo) return;
+    setMenuOpen(false);
+    setEmojiOpen(false);
+    if (tool === "draw") {
+      setActiveTool((prev) => (prev === "draw" || prev === "blur" ? "none" : "draw"));
+      setBrushMode("draw");
+    } else if (tool === "blur") {
+      setActiveTool((prev) => (prev === "blur" ? "none" : "blur"));
+      setBrushMode("blur");
+    } else {
+      setActiveTool((prev) => (prev === "crop" ? "none" : "crop"));
+    }
+  };
+
+  const toggleBrushMode = () => {
+    setBrushMode((m) => (m === "draw" ? "blur" : "draw"));
+    setActiveTool((prev) => (prev === "draw" || prev === "blur" ? (brushMode === "draw" ? "blur" : "draw") : "draw"));
+  };
+
+  const cycleQuality = () => {
+    if (quality === "hd") {
+      setQuality("sd");
+      setCompression(true);
+    } else if (quality === "sd") {
+      setQuality("original");
+      setCompression(false);
+    } else {
+      setQuality("hd");
+      setCompression(true);
+    }
+  };
+
+  const insertEmoji = (emoji: string) => {
+    const el = captionRef.current;
+    const start = el?.selectionStart ?? caption.length;
+    const end = el?.selectionEnd ?? caption.length;
+    const next = (caption.slice(0, start) + emoji + caption.slice(end)).slice(0, MAX_CAPTION);
+    setCaption(next);
+    requestAnimationFrame(() => {
+      if (!el) return;
+      el.focus();
+      const pos = Math.min(next.length, start + emoji.length);
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const send = async () => {
+    if (exportingRef.current || localDrafts.length === 0) return;
+    setError(null);
+    setExporting(true);
+    setExportProgress("");
+    try {
+      const results: EditedMediaItem[] = [];
+      for (let i = 0; i < localDrafts.length; i++) {
+        const d = localDrafts[i];
+        setExportProgress(`Экспорт ${i + 1}/${localDrafts.length}…`);
+        if (d.kind === "video") {
+          let width = d.width;
+          let height = d.height;
+          let durationMs = d.durationMs ?? 0;
+          if (!width || !height || !durationMs) {
+            try {
+              const measured = await measureVideoFile(d.file);
+              width = width || measured.width;
+              height = height || measured.height;
+              durationMs = durationMs || measured.durationMs;
+            } catch {
+              /* размеры неизвестны — отправим как есть */
+            }
+          }
+          results.push({
+            draftId: d.draftId,
+            blob: d.file,
+            file_name: d.fileName,
+            mime: d.mime || d.file.type || "video/mp4",
+            size: d.file.size,
+            width,
+            height,
+            originalWidth: width,
+            originalHeight: height,
+            kind: "video",
+            durationMs,
+            edited: false,
+            quality: "original",
+            compression: false,
+          });
+        } else if (d.editable === false) {
+          results.push({
+            draftId: d.draftId,
+            blob: d.file,
+            file_name: d.fileName,
+            mime: d.mime || d.file.type || "application/octet-stream",
+            size: d.file.size,
+            width: d.width || 0,
+            height: d.height || 0,
+            originalWidth: d.width || 0,
+            originalHeight: d.height || 0,
+            kind: "image",
+            edited: false,
+            quality: "original",
+            compression: false,
+          });
+        } else {
+          const item = await renderEditedImage(d.file, states[d.draftId] ?? emptyEdit(), {
+            draftId: d.draftId,
+            fileName: d.fileName,
+            compression,
+            quality,
+          });
+          results.push(item);
+        }
+      }
+      const finalCaption = caption.trim().length > 0 ? caption.slice(0, MAX_CAPTION) : "";
+      await onSend(results, finalCaption);
+      setExporting(false);
+      setExportProgress("");
+    } catch (e: any) {
+      console.error("[MEDIA-EDITOR] export failed:", e);
+      setExporting(false);
+      setExportProgress("");
+      setError(e?.message || "Не удалось подготовить файл");
+    }
+  };
+
+  const onCaptionKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void send();
+    }
+  };
+
+  const autoGrow = (el: HTMLTextAreaElement) => {
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, isMobile ? 112 : 84)}px`;
+  };
+
+  const onStagePointerDown = (e: React.PointerEvent) => {
+    touchStartRef.current = { x: e.clientX, y: e.clientY, t: Date.now() };
+  };
+  const onStagePointerUp = (e: React.PointerEvent) => {
+    const st = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!st || activeTool !== "none" || localDrafts.length < 2) return;
+    const dx = e.clientX - st.x;
+    const dy = e.clientY - st.y;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      if (dx < 0 && safeIndex < localDrafts.length - 1) setActiveIndex(safeIndex + 1);
+      else if (dx > 0 && safeIndex > 0) setActiveIndex(safeIndex - 1);
+    }
+  };
+
+  if (!open || !current) return null;
+
+  const toolPanel = (
+    <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-zinc-900/95 border border-white/10 backdrop-blur-xl px-3 py-2 shadow-xl">
+      {activeTool === "crop" ? (
+        <>
+          <button
+            type="button"
+            onClick={() => updateEdit((p) => ({ ...p, rotation: ((p.rotation + 90) % 360) as EditState["rotation"], crop: null }))}
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/10"
+          >
+            <TbRotateClockwise className="w-4 h-4" />
+            Повернуть 90°
+          </button>
+          <button
+            type="button"
+            onClick={resetCurrent}
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/10"
+          >
+            <TbArrowBackUp className="w-4 h-4" />
+            Сбросить
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTool("none")}
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold bg-primary text-primary-foreground"
+          >
+            <TbCheck className="w-4 h-4" />
+            Готово
+          </button>
+        </>
+      ) : (
+        <>
+          <div className="flex rounded-lg bg-white/5 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setBrushMode("draw");
+                setActiveTool("draw");
+              }}
+              className={cn("rounded-md px-2 py-1", brushMode === "draw" ? "bg-white/15 text-white" : "text-zinc-400")}
+            >
+              Рисование
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBrushMode("blur");
+                setActiveTool("blur");
+              }}
+              className={cn("rounded-md px-2 py-1", brushMode === "blur" ? "bg-white/15 text-white" : "text-zinc-400")}
+            >
+              Размытие
+            </button>
+          </div>
+          {brushMode === "draw" && (
+            <div className="flex items-center gap-1">
+              {COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  aria-label={`Цвет ${c}`}
+                  onClick={() => setColor(c)}
+                  className={cn(
+                    "w-5 h-5 rounded-full border-2",
+                    color === c ? "border-white scale-110" : "border-white/20",
+                  )}
+                  style={{ backgroundColor: c }}
+                />
+              ))}
+            </div>
+          )}
+          <label className="flex items-center gap-2 text-[11px] text-zinc-400">
+            <span>Толщина</span>
+            <input
+              type="range"
+              min={2}
+              max={40}
+              value={brushSize}
+              onChange={(e) => setBrushSize(Number(e.target.value))}
+              className="w-20 accent-[var(--primary)]"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={undo}
+            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/10"
+          >
+            Отменить
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTool("none")}
+            className="rounded-lg px-2.5 py-1.5 text-xs font-semibold bg-primary text-primary-foreground"
+          >
+            Готово
+          </button>
+        </>
+      )}
+    </div>
+  );
+
+  const captionBlock = (
+    <div className={cn("relative flex items-end gap-2", isMobile ? "px-3 pb-2" : "flex-1 min-w-0")}>
+      <div className="relative">
+        <button
+          type="button"
+          aria-label="Эмодзи"
+          onClick={() => setEmojiOpen((v) => !v)}
+          className="w-9 h-9 rounded-xl flex items-center justify-center text-zinc-400 hover:text-primary hover:bg-primary/10"
+        >
+          <TbMoodSmile className="w-5 h-5" />
+        </button>
+        {emojiOpen && (
+          <div className="absolute bottom-full left-0 mb-2 z-30 grid grid-cols-4 gap-1 p-2 rounded-xl bg-zinc-900 border border-white/10 shadow-xl">
+            {EMOJIS.map((em) => (
+              <button
+                key={em}
+                type="button"
+                onClick={() => {
+                  insertEmoji(em);
+                  setEmojiOpen(false);
+                }}
+                className="w-8 h-8 rounded-lg text-lg hover:bg-white/10 flex items-center justify-center"
+              >
+                {em}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="flex-1 min-w-0">
+        <textarea
+          ref={captionRef}
+          value={caption}
+          maxLength={MAX_CAPTION}
+          rows={1}
+          placeholder="Add a caption…"
+          onChange={(e) => {
+            setCaption(e.target.value);
+            autoGrow(e.target);
+          }}
+          onKeyDown={onCaptionKeyDown}
+          className={cn(
+            "w-full resize-none bg-transparent outline-none text-[14px] leading-snug text-zinc-100 placeholder:text-zinc-500",
+            isMobile &&
+              "rounded-2xl bg-white/[0.07] border border-white/10 px-3 py-2.5",
+          )}
+        />
+        {caption.length > 900 && (
+          <span className="pointer-events-none absolute right-2 bottom-1.5 text-[10px] text-zinc-500 tabular-nums">
+            {caption.length}/{MAX_CAPTION}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+
+  const qualityLabel = !compression || quality === "original" ? "ORIG" : quality === "sd" ? "SD" : "HD";
+
+  // ─── Mobile fullscreen ───
+  if (isMobile) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="fixed inset-0 z-[80] bg-black flex flex-col"
+        style={{
+          paddingTop: "env(safe-area-inset-top)",
+        }}
+      >
+        <div className="h-12 px-2 flex items-center justify-between bg-black/80 backdrop-blur shrink-0">
+          <button
+            type="button"
+            aria-label="Закрыть"
+            onClick={() => {
+              if (activeTool !== "none") setActiveTool("none");
+              else requestClose();
+            }}
+            className="w-10 h-10 rounded-full flex items-center justify-center text-zinc-200 hover:bg-white/10"
+          >
+            <TbArrowLeft className="w-5 h-5" />
+          </button>
+          <div className="truncate text-sm font-semibold text-zinc-100 px-2">
+            {chatName || "Медиа"}
+          </div>
+          <span className="rounded-full bg-white/10 px-2.5 py-1 text-xs text-zinc-200 tabular-nums shrink-0">
+            {safeIndex + 1} / {total}
+          </span>
+        </div>
+
+        <div
+          className="flex-1 min-h-0 relative flex items-center justify-center p-2"
+          onPointerDown={onStagePointerDown}
+          onPointerUp={onStagePointerUp}
+        >
+          <EditorStage
+            draft={current}
+            edit={edit}
+            activeTool={activeTool}
+            brushMode={brushMode}
+            color={color}
+            brushSize={brushSize}
+            onEditChange={updateEdit}
+          />
+          {localDrafts.length > 1 && activeTool === "none" && (
+            <div className="absolute bottom-2 inset-x-0 flex justify-center gap-1.5 pointer-events-none">
+              {localDrafts.map((d, i) => (
+                <span
+                  key={d.draftId}
+                  className={cn("w-1.5 h-1.5 rounded-full", i === safeIndex ? "bg-white" : "bg-white/30")}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+
+        {error && (
+          <div className="px-3 pb-1 text-center text-xs text-red-400">{error}</div>
+        )}
+
+        {activeTool !== "none" && (
+          <div className="px-3 pb-2 flex justify-center overflow-x-auto">{toolPanel}</div>
+        )}
+
+        <div className="shrink-0 border-t border-white/[0.06] bg-black/90">
+          {captionBlock}
+          <div
+            className="px-3 pt-2 flex items-center gap-2"
+            style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 8px)" }}
+          >
+            <button
+              type="button"
+              title={isVideo ? "Видео не редактируется" : "Crop/Rotate"}
+              aria-label="Crop/Rotate"
+              disabled={isVideo}
+              onClick={() => openTool("crop")}
+              className={cn(
+                "h-11 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium",
+                activeTool === "crop" ? "bg-white/10 text-primary" : "text-zinc-300",
+                isVideo && "opacity-40",
+              )}
+            >
+              <TbCrop className="w-5 h-5" />
+              Crop
+            </button>
+            <button
+              type="button"
+              title={isVideo ? "Видео не редактируется" : "Draw/Blur"}
+              aria-label="Draw/Blur"
+              disabled={isVideo}
+              onClick={() => openTool(activeTool === "draw" || activeTool === "blur" ? "draw" : "draw")}
+              className={cn(
+                "h-11 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium",
+                activeTool === "draw" || activeTool === "blur" ? "bg-white/10 text-primary" : "text-zinc-300",
+                isVideo && "opacity-40",
+              )}
+            >
+              <TbBrush className="w-5 h-5" />
+              Draw
+            </button>
+            <button
+              type="button"
+              aria-label="Качество"
+              onClick={cycleQuality}
+              className="h-9 px-2.5 rounded-full bg-white/10 text-[11px] font-semibold text-zinc-100"
+            >
+              {qualityLabel}
+            </button>
+            <div className="flex-1" />
+            <button
+              type="button"
+              aria-label="Удалить"
+              onClick={deleteCurrent}
+              className="w-11 h-11 rounded-xl flex items-center justify-center text-red-400 hover:bg-red-500/10"
+            >
+              <TbTrash className="w-5 h-5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Отправить"
+              disabled={exporting || total === 0}
+              onClick={() => void send()}
+              className="h-11 min-w-11 px-3 rounded-full bg-primary text-primary-foreground flex items-center justify-center gap-1.5 text-xs font-semibold disabled:opacity-50"
+            >
+              {exporting ? (
+                <span>{exportProgress || "…"}</span>
+              ) : (
+                <TbSend className="w-5 h-5" />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ─── Desktop centered modal ───
+  return (
+    <div
+      className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) requestClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="w-[min(92vw,1040px)] h-[min(88dvh,760px)] rounded-2xl bg-zinc-950/95 border border-white/10 shadow-2xl flex flex-col overflow-hidden"
+      >
+        <div className="h-14 px-3 flex items-center gap-2 border-b border-white/[0.06] shrink-0">
+          <button
+            type="button"
+            aria-label="Закрыть"
+            onClick={requestClose}
+            className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-300 hover:bg-white/10 hover:text-white"
+          >
+            <TbX className="w-5 h-5" />
+          </button>
+          <div className="flex-1 text-center leading-tight">
+            <div className="text-sm font-semibold text-zinc-100">
+              {total} Media
+            </div>
+            {total > 1 && (
+              <div className="text-[11px] text-zinc-500 tabular-nums">
+                {safeIndex + 1}/{total}
+              </div>
+            )}
+          </div>
+          <div className="relative w-9 h-9">
+            <button
+              type="button"
+              aria-label="Настройки"
+              onClick={() => setMenuOpen((v) => !v)}
+              className="w-9 h-9 rounded-full flex items-center justify-center text-zinc-300 hover:bg-white/10 hover:text-white"
+            >
+              <TbDots className="w-5 h-5" />
+            </button>
+            {menuOpen && (
+              <div className="absolute right-0 top-11 z-40 w-60 rounded-xl bg-zinc-900 border border-white/10 shadow-2xl p-2 text-sm">
+                <div className="flex items-center justify-between px-2 py-2">
+                  <span className="text-zinc-200">Сжать</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={compression}
+                    onClick={() => {
+                      setCompression((v) => {
+                        const n = !v;
+                        if (n && quality === "original") setQuality("hd");
+                        return n;
+                      });
+                    }}
+                    className={cn(
+                      "w-9 h-5 rounded-full transition-colors relative",
+                      compression ? "bg-primary" : "bg-white/15",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all",
+                        compression ? "left-[18px]" : "left-0.5",
+                      )}
+                    />
+                  </button>
+                </div>
+                <div className="flex gap-1 px-2 py-1.5">
+                  {(["sd", "hd"] as const).map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      disabled={!compression || isVideo}
+                      onClick={() => setQuality(q)}
+                      className={cn(
+                        "flex-1 rounded-lg py-1.5 text-xs font-semibold uppercase",
+                        quality === q && compression
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-white/5 text-zinc-300 hover:bg-white/10",
+                        (!compression || isVideo) && "opacity-40 cursor-not-allowed",
+                      )}
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+                <div className="my-1.5 h-px bg-white/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    resetAllAndSendOriginal();
+                  }}
+                  disabled={exporting}
+                  className="w-full text-left rounded-lg px-2 py-2 text-zinc-200 hover:bg-white/10 text-xs"
+                >
+                  Отправить как файл
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex-1 min-h-0 relative bg-black/40 p-4 flex items-center justify-center">
+          <EditorStage
+            draft={current}
+            edit={edit}
+            activeTool={activeTool}
+            brushMode={brushMode}
+            color={color}
+            brushSize={brushSize}
+            onEditChange={updateEdit}
+          />
+
+          {localDrafts.length > 1 && (
+            <div className="absolute bottom-3 left-3 flex gap-1.5 max-w-[calc(100%-200px)] overflow-x-auto pb-1">
+              {localDrafts.map((d, i) => (
+                <button
+                  key={d.draftId}
+                  type="button"
+                  onClick={() => {
+                    setActiveIndex(i);
+                    setActiveTool("none");
+                  }}
+                  className={cn(
+                    "w-[52px] h-[52px] shrink-0 rounded-lg overflow-hidden bg-black/50",
+                    i === safeIndex ? "ring-2 ring-primary" : "opacity-70 hover:opacity-100",
+                  )}
+                >
+                  {d.kind === "image" ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={d.previewUrl} alt="" className="w-full h-full object-cover" draggable={false} />
+                  ) : (
+                    <span className="w-full h-full flex items-center justify-center text-white/70 text-xs">▶</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="absolute bottom-4 right-4 flex flex-col items-end gap-2">
+            {activeTool !== "none" && toolPanel}
+            <div className="flex items-center gap-1 rounded-2xl bg-black/70 backdrop-blur-xl border border-white/10 p-1 shadow-xl">
+              <button
+                type="button"
+                title={isVideo ? "Видео не редактируется" : "Кроп / Поворот"}
+                aria-label="Кроп / Поворот"
+                disabled={isVideo}
+                onClick={() => openTool("crop")}
+                className={cn(
+                  "w-9 h-9 rounded-xl flex items-center justify-center",
+                  activeTool === "crop" ? "bg-white/10 text-primary" : "text-zinc-300 hover:bg-white/10",
+                  isVideo && "opacity-40 cursor-not-allowed",
+                )}
+              >
+                <TbCrop className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                title={isVideo ? "Видео не редактируется" : "Кисть / Блюр"}
+                aria-label="Кисть / Блюр"
+                disabled={isVideo}
+                onClick={() => openTool("draw")}
+                className={cn(
+                  "w-9 h-9 rounded-xl flex items-center justify-center",
+                  activeTool === "draw" || activeTool === "blur"
+                    ? "bg-white/10 text-primary"
+                    : "text-zinc-300 hover:bg-white/10",
+                  isVideo && "opacity-40 cursor-not-allowed",
+                )}
+              >
+                <TbBrush className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                title="Удалить"
+                aria-label="Удалить"
+                onClick={deleteCurrent}
+                className="w-9 h-9 rounded-xl flex items-center justify-center text-red-400 hover:bg-white/10"
+              >
+                <TbTrash className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {error && (
+          <div className="px-4 pb-1 text-xs text-red-400 text-center">{error}</div>
+        )}
+
+        <div className="border-t border-white/[0.06] px-3 py-2.5 flex items-center gap-2 shrink-0">
+          {captionBlock}
+          <button
+            type="button"
+            aria-label="Отправить"
+            title="Отправить"
+            disabled={exporting || total === 0}
+            onClick={() => void send()}
+            className="h-10 min-w-10 px-1 rounded-xl bg-primary text-primary-foreground flex items-center justify-center disabled:opacity-50 shrink-0"
+          >
+            {exporting ? (
+              <span className="text-[11px] font-medium px-2">{exportProgress || "…"}</span>
+            ) : (
+              <TbSend className="w-5 h-5" />
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  function resetAllAndSendOriginal() {
+    // Быстрый путь: оригиналы без правок и без сжатия.
+    void (async () => {
+      if (exportingRef.current) return;
+      setExporting(true);
+      try {
+        const results: EditedMediaItem[] = [];
+        for (const d of localDrafts) {
+          if (d.kind === "video") {
+            let width = d.width;
+            let height = d.height;
+            let durationMs = d.durationMs ?? 0;
+            if (!width || !height || !durationMs) {
+              try {
+                const m = await measureVideoFile(d.file);
+                width = width || m.width;
+                height = height || m.height;
+                durationMs = durationMs || m.durationMs;
+              } catch {
+                /* ignore */
+              }
+            }
+            results.push({
+              draftId: d.draftId,
+              blob: d.file,
+              file_name: d.fileName,
+              mime: d.mime || d.file.type || "video/mp4",
+              size: d.file.size,
+              width,
+              height,
+              originalWidth: width,
+              originalHeight: height,
+              kind: "video",
+              durationMs,
+              edited: false,
+              quality: "original",
+              compression: false,
+            });
+          } else {
+            const item = await renderEditedImage(d.file, emptyEdit(), {
+              draftId: d.draftId,
+              fileName: d.fileName,
+              compression: false,
+              quality: "original",
+            });
+            results.push(item);
+          }
+        }
+        const finalCaption = caption.trim().length > 0 ? caption.slice(0, MAX_CAPTION) : "";
+        await onSend(results, finalCaption);
+        setExporting(false);
+      } catch (e: any) {
+        setExporting(false);
+        setError(e?.message || "Не удалось подготовить файл");
+      }
+    })();
+  }
+}
