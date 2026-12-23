@@ -9,7 +9,8 @@
     "start": "next start",
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/*.test.mjs",
     "deploy:ota": "node scripts/publish-ota.mjs",
-    "deploy:ota:dry": "node scripts/publish-ota.mjs --dry-run"
+    "deploy:ota:dry": "node scripts/publish-ota.mjs --dry-run",
+    "android:deploy": "set -a && source .env.local && set +a && pnpm tauri android build && $(find ~/Library/Android/sdk/build-tools -name apksigner | sort -V | tail -n 1) sign --ks \"$ANDROID_KS_FILE\" --ks-key-alias \"$ANDROID_KS_ALIAS\" --ks-pass env:ANDROID_KS_PASS --out src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-signed.apk src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk && ~/Library/Android/sdk/platform-tools/adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-signed.apk"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",
