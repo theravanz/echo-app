@@ -339,7 +339,7 @@ export function MediaPreviewModal({
   if (!open || !current) return null;
 
   const toolPanel = (
-    <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-zinc-900/95 border border-white/10 backdrop-blur-xl px-3 py-2 shadow-xl">
+    <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-2xl bg-zinc-900/95 border border-white/10 backdrop-blur-xl px-3 py-2 shadow-xl">
       {activeTool === "crop" ? (
         <>
           <button
@@ -558,7 +558,7 @@ export function MediaPreviewModal({
         )}
 
         {activeTool !== "none" && (
-          <div className="px-3 pb-2 flex justify-center overflow-x-auto">{toolPanel}</div>
+          <div className="relative z-30 px-3 pb-2 flex justify-center overflow-x-auto">{toolPanel}</div>
         )}
 
         <div className="shrink-0 border-t border-white/[0.06] bg-black/90">
@@ -750,7 +750,7 @@ export function MediaPreviewModal({
           />
 
           {localDrafts.length > 1 && (
-            <div className="absolute bottom-3 left-3 flex gap-1.5 max-w-[calc(100%-200px)] overflow-x-auto pb-1">
+            <div className="absolute bottom-3 left-3 z-30 flex gap-1.5 max-w-[calc(100%-200px)] overflow-x-auto pb-1">
               {localDrafts.map((d, i) => (
                 <button
                   key={d.draftId}
@@ -775,9 +775,9 @@ export function MediaPreviewModal({
             </div>
           )}
 
-          <div className="absolute bottom-4 right-4 flex flex-col items-end gap-2">
+          <div className="pointer-events-none absolute bottom-4 right-4 z-30 flex max-w-[calc(100%-2rem)] flex-col items-end gap-2">
             {activeTool !== "none" && toolPanel}
-            <div className="flex items-center gap-1 rounded-2xl bg-black/70 backdrop-blur-xl border border-white/10 p-1 shadow-xl">
+            <div className="pointer-events-auto flex items-center gap-1 rounded-2xl bg-black/70 backdrop-blur-xl border border-white/10 p-1 shadow-xl">
               <button
                 type="button"
                 title={isVideo ? "Видео не редактируется" : "Кроп / Поворот"}
