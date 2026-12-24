@@ -1,8 +1,12 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { StickerRenderer } from '@/components/StickerRenderer';
+import {
+  normalizeMediaPickerTabs,
+  type MediaPickerTab,
+} from '@/lib/media-picker-tabs';
 
 // ─── Tab Icons (SVG, not emoji) ───────────────────────────────
 const EmojiIcon = () => (
@@ -37,11 +41,13 @@ const GifIcon = () => (
 
 export interface MediaPickerProps {
   onEmojiSelect: (emoji: string) => void;
-  onStickerSelect: (url: string) => void;
-  onGifSelect: (url: string) => void;
+  onStickerSelect?: (url: string) => void;
+  onGifSelect?: (url: string) => void;
+  /** Необязательный набор вкладок; по умолчанию Emoji, Stickers и GIFs. */
+  tabs?: readonly MediaPickerTab[];
 }
 
-type Tab = 'emoji' | 'stickers' | 'gifs';
+type Tab = MediaPickerTab;
 
 interface StickerPack {
   id: string;
@@ -488,13 +494,33 @@ function TabButton({ active, icon, label, onClick }: {
 }
 
 // ─── Main MediaPicker ─────────────────────────────────────────
-export function MediaPicker({ onEmojiSelect, onStickerSelect, onGifSelect }: MediaPickerProps) {
-  const [activeTab, setActiveTab] = useState<Tab>("emoji");
-  const tabs: { id: Tab; icon: React.ReactNode; label: string }[] = [
-    { id: "emoji", icon: <EmojiIcon />, label: "Emoji" },
-    { id: "stickers", icon: <StickerIcon />, label: "Stickers" },
-    { id: "gifs", icon: <GifIcon />, label: "GIFs" },
-  ];
+export function MediaPicker({
+  onEmojiSelect,
+  onStickerSelect,
+  onGifSelect,
+  tabs: tabsProp,
+}: MediaPickerProps) {
+  const availableTabs = useMemo(
+    () => normalizeMediaPickerTabs(tabsProp),
+    [tabsProp],
+  );
+  const [activeTab, setActiveTab] = useState<Tab>(availableTabs[0]);
+  const effectiveTab = availableTabs.includes(activeTab)
+    ? activeTab
+    : availableTabs[0];
+
+  useEffect(() => {
+    if (!availableTabs.includes(activeTab)) {
+      setActiveTab(availableTabs[0]);
+    }
+  }, [activeTab, availableTabs]);
+
+  const tabs = availableTabs.map((id) => ({
+    id,
+    icon:
+      id === "emoji" ? <EmojiIcon /> : id === "stickers" ? <StickerIcon /> : <GifIcon />,
+    label: id === "emoji" ? "Emoji" : id === "stickers" ? "Stickers" : "GIFs",
+  }));
 
   return (
     <motion.div
@@ -505,24 +531,26 @@ export function MediaPicker({ onEmojiSelect, onStickerSelect, onGifSelect }: Med
       onClick={e => e.stopPropagation()}
       className="w-full h-full bg-black/40 backdrop-blur-2xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
     >
-      <div className="flex shrink-0 bg-white/[0.02]">
-        {tabs.map(tab => (
-          <TabButton key={tab.id} active={activeTab === tab.id} icon={tab.icon} label={tab.label}
-            onClick={() => setActiveTab(tab.id)} />
-        ))}
-      </div>
+      {availableTabs.length > 1 && (
+        <div className="flex shrink-0 bg-white/[0.02]">
+          {tabs.map(tab => (
+            <TabButton key={tab.id} active={effectiveTab === tab.id} icon={tab.icon} label={tab.label}
+              onClick={() => setActiveTab(tab.id)} />
+          ))}
+        </div>
+      )}
       <div className="flex-1 overflow-hidden">
         <AnimatePresence mode="wait">
-          <motion.div key={activeTab}
-            initial={{ opacity: 0, x: activeTab === "emoji" ? -12 : 12 }}
+          <motion.div key={effectiveTab}
+            initial={{ opacity: 0, x: effectiveTab === "emoji" ? -12 : 12 }}
             animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: activeTab === "emoji" ? -12 : 12 }}
+            exit={{ opacity: 0, x: effectiveTab === "emoji" ? -12 : 12 }}
             transition={{ duration: 0.15 }}
             className="h-full"
           >
-            {activeTab === "emoji" && <EmojiGrid onEmojiSelect={onEmojiSelect} />}
-            {activeTab === "stickers" && <StickerGrid onStickerSelect={onStickerSelect} />}
-            {activeTab === "gifs" && <GifGrid onGifSelect={onGifSelect} />}
+            {effectiveTab === "emoji" && <EmojiGrid onEmojiSelect={onEmojiSelect} />}
+            {effectiveTab === "stickers" && <StickerGrid onStickerSelect={(url) => onStickerSelect?.(url)} />}
+            {effectiveTab === "gifs" && <GifGrid onGifSelect={(url) => onGifSelect?.(url)} />}
           </motion.div>
         </AnimatePresence>
       </div>

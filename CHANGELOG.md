@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed — Shared emoji picker in media preview caption
+
+- **Caption picker** (`components/echo/app/media-preview-modal.tsx`, `components/echo/app/media-picker.tsx`): replaced the hardcoded 16-emoji grid with the shared `MediaPicker`, rendered through a `createPortal` fixed popover (340×420 on desktop, clamped to the viewport on mobile) so it is not clipped by the modal's `overflow-hidden`;
+  - added an optional `tabs` prop to `MediaPicker` (defaults to Emoji/Stickers/GIFs; the caption picker requests Emoji only and hides the tab bar when a single tab is available);
+  - the picker stays open across insertions, remembers the last textarea selection on select/keyup/blur, inserts at the cursor/replaces the selection via `lib/media-caption.ts`, restores focus and caret position, and respects the 1024-character limit without splitting surrogate pairs;
+  - closes on Escape, outside pointer-down and Android back before closing the editor tool/modal, and repositions on window/visual viewport resize.
+- **Pure helpers & tests** (`lib/media-caption.ts`, `lib/anchored-popover.ts`, `lib/media-picker-tabs.ts`, `tests/media-caption.test.mjs`): 11 node tests cover cursor insertion, selection replacement, max-length/surrogate safety, popover anchoring/clamping/fallback below, and tab normalization.
+- **Verification:** `pnpm test` 169/169 and `npx tsc --noEmit` pass.
+
 ### Added — Photo editor Stage 4: iOS PhotoKit gallery bridge
 
 - **Swift PhotoKit bridge** (`src-tauri/gen/apple/Sources/app/EchoMediaGallery.swift`):

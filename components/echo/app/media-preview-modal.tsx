@@ -1,6 +1,8 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   TbArrowLeft,
   TbArrowBackUp,
@@ -21,9 +23,19 @@ import {
   revokeDraftPreview,
   type DraftMedia,
 } from "@/lib/media-drafts";
+import {
+  clampCaptionSelection,
+  insertCaptionText,
+  type CaptionSelection,
+} from "@/lib/media-caption";
+import {
+  computeAnchoredPopover,
+  type AnchoredPopoverLayout,
+} from "@/lib/anchored-popover";
 import type { EditedMediaItem, EditState, ImageQuality } from "@/lib/image-edit";
 import { measureVideoFile, renderEditedImage } from "@/lib/image-edit-canvas";
 import { EditorStage } from "./media-editor/editor-stage";
+import { MediaPicker } from "./media-picker";
 
 export interface MediaPreviewModalProps {
   open: boolean;
@@ -43,7 +55,8 @@ export interface MediaPreviewModalProps {
 
 const MAX_CAPTION = 1024;
 const COLORS = ["#ff3b30", "#ffcc00", "#34c759", "#0a84ff", "#af52de", "#ffffff"];
-const EMOJIS = ["😀", "😂", "🥰", "😍", "😎", "🤔", "👍", "🔥", "❤️", "✨", "🎉", "🙏", "😭", "😡", "🥳", "📸"];
+const EMOJI_PICKER_SIZE = { width: 340, height: 420 } as const;
+const CAPTION_EMOJI_TABS = ["emoji"] as const;
 
 function emptyEdit(): EditState {
   return { crop: null, rotation: 0, ops: [] };
@@ -79,11 +92,16 @@ export function MediaPreviewModal({
   const [brushSize, setBrushSize] = useState(12);
   const [menuOpen, setMenuOpen] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [emojiLayout, setEmojiLayout] = useState<AnchoredPopoverLayout | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const captionRef = useRef<HTMLTextAreaElement>(null);
+  const captionValueRef = useRef("");
+  const captionSelectionRef = useRef<CaptionSelection>({ start: 0, end: 0 });
+  const emojiButtonRef = useRef<HTMLButtonElement>(null);
+  const emojiPopoverRef = useRef<HTMLDivElement>(null);
   const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const exportingRef = useRef(false);
   const seenDraftIdsRef = useRef<Set<string>>(new Set());
@@ -102,10 +120,13 @@ export function MediaPreviewModal({
     setCompression(true);
     setQuality("hd");
     setCaption("");
+    captionValueRef.current = "";
+    captionSelectionRef.current = { start: 0, end: 0 };
     setActiveTool("none");
     setBrushMode("draw");
     setMenuOpen(false);
     setEmojiOpen(false);
+    setEmojiLayout(null);
     setExporting(false);
     setExportProgress("");
     setError(null);
@@ -207,6 +228,47 @@ export function MediaPreviewModal({
     });
   }, [open, menuOpen, emojiOpen, activeTool, requestClose]);
 
+  const updateEmojiLayout = useCallback(() => {
+    const anchorEl = emojiButtonRef.current;
+    if (!anchorEl || typeof window === "undefined") return;
+    const rect = anchorEl.getBoundingClientRect();
+    setEmojiLayout(
+      computeAnchoredPopover({
+        anchor: { left: rect.left, top: rect.top, bottom: rect.bottom },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        ...EMOJI_PICKER_SIZE,
+        gap: 8,
+        margin: 8,
+        prefer: "above",
+      }),
+    );
+  }, []);
+
+  // Пикер рендерится в portal: закрываем его по клику снаружи и
+  // пересчитываем позицию при изменении viewport (клавиатура/поворот).
+  useEffect(() => {
+    if (!open || !emojiOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (emojiPopoverRef.current?.contains(target)) return;
+      if (emojiButtonRef.current?.contains(target)) return;
+      setEmojiOpen(false);
+    };
+    const onViewportChange = () => updateEmojiLayout();
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("resize", onViewportChange);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", onViewportChange);
+    vv?.addEventListener("scroll", onViewportChange);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("resize", onViewportChange);
+      vv?.removeEventListener("resize", onViewportChange);
+      vv?.removeEventListener("scroll", onViewportChange);
+    };
+  }, [open, emojiOpen, updateEmojiLayout]);
+
   const deleteCurrent = () => {
     if (!current) return;
     if (localDrafts.length <= 1) {
@@ -277,17 +339,35 @@ export function MediaPreviewModal({
     }
   };
 
+  const rememberCaptionSelection = (el: HTMLTextAreaElement) => {
+    captionSelectionRef.current = clampCaptionSelection(
+      el.value,
+      el.selectionStart,
+      el.selectionEnd,
+    );
+  };
+
+  const autoGrow = (el: HTMLTextAreaElement) => {
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, isMobile ? 112 : 84)}px`;
+  };
+
   const insertEmoji = (emoji: string) => {
-    const el = captionRef.current;
-    const start = el?.selectionStart ?? caption.length;
-    const end = el?.selectionEnd ?? caption.length;
-    const next = (caption.slice(0, start) + emoji + caption.slice(end)).slice(0, MAX_CAPTION);
-    setCaption(next);
+    const result = insertCaptionText(
+      captionValueRef.current,
+      captionSelectionRef.current,
+      emoji,
+      MAX_CAPTION,
+    );
+    captionValueRef.current = result.value;
+    captionSelectionRef.current = result.selection;
+    setCaption(result.value);
     requestAnimationFrame(() => {
+      const el = captionRef.current;
       if (!el) return;
-      el.focus();
-      const pos = Math.min(next.length, start + emoji.length);
-      el.setSelectionRange(pos, pos);
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(result.selection.start, result.selection.end);
+      autoGrow(el);
     });
   };
 
@@ -374,11 +454,6 @@ export function MediaPreviewModal({
       e.preventDefault();
       void send();
     }
-  };
-
-  const autoGrow = (el: HTMLTextAreaElement) => {
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, isMobile ? 112 : 84)}px`;
   };
 
   const onStagePointerDown = (e: React.PointerEvent) => {
@@ -498,60 +573,96 @@ export function MediaPreviewModal({
     </div>
   );
 
-  const captionBlock = (
-    <div className={cn("relative flex items-end gap-2", isMobile ? "px-3 pb-2" : "flex-1 min-w-0")}>
-      <div className="relative">
-        <button
-          type="button"
-          aria-label="Эмодзи"
-          onClick={() => setEmojiOpen((v) => !v)}
-          className="w-9 h-9 rounded-xl flex items-center justify-center text-zinc-400 hover:text-primary hover:bg-primary/10"
-        >
-          <TbMoodSmile className="w-5 h-5" />
-        </button>
-        {emojiOpen && (
-          <div className="absolute bottom-full left-0 mb-2 z-30 grid grid-cols-4 gap-1 p-2 rounded-xl bg-zinc-900 border border-white/10 shadow-xl">
-            {EMOJIS.map((em) => (
-              <button
-                key={em}
-                type="button"
-                onClick={() => {
-                  insertEmoji(em);
-                  setEmojiOpen(false);
+  const emojiPopover =
+    typeof document !== "undefined"
+      ? createPortal(
+          <AnimatePresence>
+            {emojiOpen && emojiLayout && (
+              <motion.div
+                key="caption-emoji-picker"
+                ref={emojiPopoverRef}
+                data-caption-emoji-picker
+                initial={{ opacity: 0, y: 8, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 8, scale: 0.98 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                style={{
+                  position: "fixed",
+                  left: emojiLayout.left,
+                  top: emojiLayout.top,
+                  width: emojiLayout.width,
+                  height: emojiLayout.height,
+                  zIndex: 90,
                 }}
-                className="w-8 h-8 rounded-lg text-lg hover:bg-white/10 flex items-center justify-center"
+                className="rounded-2xl shadow-2xl"
               >
-                {em}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-      <div className="flex-1 min-w-0">
-        <textarea
-          ref={captionRef}
-          value={caption}
-          maxLength={MAX_CAPTION}
-          rows={1}
-          placeholder="Add a caption…"
-          onChange={(e) => {
-            setCaption(e.target.value);
-            autoGrow(e.target);
-          }}
-          onKeyDown={onCaptionKeyDown}
-          className={cn(
-            "w-full resize-none bg-transparent outline-none text-[14px] leading-snug text-zinc-100 placeholder:text-zinc-500",
-            isMobile &&
-              "rounded-2xl bg-white/[0.07] border border-white/10 px-3 py-2.5",
+                <MediaPicker
+                  tabs={CAPTION_EMOJI_TABS}
+                  onEmojiSelect={insertEmoji}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )
+      : null;
+
+  const captionBlock = (
+    <>
+      <div className={cn("relative flex items-end gap-2", isMobile ? "px-3 pb-2" : "flex-1 min-w-0")}>
+        <div className="relative">
+          <button
+            ref={emojiButtonRef}
+            type="button"
+            aria-label="Эмодзи"
+            aria-haspopup="dialog"
+            aria-expanded={emojiOpen}
+            onClick={() => {
+              if (emojiOpen) {
+                setEmojiOpen(false);
+                return;
+              }
+              updateEmojiLayout();
+              setEmojiOpen(true);
+            }}
+            className="w-9 h-9 rounded-xl flex items-center justify-center text-zinc-400 hover:text-primary hover:bg-primary/10"
+          >
+            <TbMoodSmile className="w-5 h-5" />
+          </button>
+        </div>
+        <div className="flex-1 min-w-0">
+          <textarea
+            ref={captionRef}
+            value={caption}
+            maxLength={MAX_CAPTION}
+            rows={1}
+            placeholder="Add a caption…"
+            onChange={(e) => {
+              const next = e.target.value;
+              captionValueRef.current = next;
+              rememberCaptionSelection(e.target);
+              setCaption(next);
+              autoGrow(e.target);
+            }}
+            onSelect={(e) => rememberCaptionSelection(e.currentTarget)}
+            onKeyUp={(e) => rememberCaptionSelection(e.currentTarget)}
+            onBlur={(e) => rememberCaptionSelection(e.currentTarget)}
+            onKeyDown={onCaptionKeyDown}
+            className={cn(
+              "w-full resize-none bg-transparent outline-none text-[14px] leading-snug text-zinc-100 placeholder:text-zinc-500",
+              isMobile &&
+                "rounded-2xl bg-white/[0.07] border border-white/10 px-3 py-2.5",
+            )}
+          />
+          {caption.length > 900 && (
+            <span className="pointer-events-none absolute right-2 bottom-1.5 text-[10px] text-zinc-500 tabular-nums">
+              {caption.length}/{MAX_CAPTION}
+            </span>
           )}
-        />
-        {caption.length > 900 && (
-          <span className="pointer-events-none absolute right-2 bottom-1.5 text-[10px] text-zinc-500 tabular-nums">
-            {caption.length}/{MAX_CAPTION}
-          </span>
-        )}
+        </div>
       </div>
-    </div>
+      {emojiPopover}
+    </>
   );
 
   const qualityLabel = !compression || quality === "original" ? "ORIG" : quality === "sd" ? "SD" : "HD";
