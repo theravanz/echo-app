@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added — Photo editor Stage 4: iOS PhotoKit gallery bridge
+
+- **Swift PhotoKit bridge** (`src-tauri/gen/apple/Sources/app/EchoMediaGallery.swift`):
+  - exported C-ABI `echo_media_list(limit, offset)`, `echo_media_read(id)`, `echo_media_request_permission()`, `echo_media_present_limited_picker()` and `echo_media_free_json(ptr)` returning `strdup`-allocated JSON envelopes (`{"ok":true,"data":…}` / `{"ok":false,"error":{code,message}}`);
+  - authorization via `PHPhotoLibrary.authorizationStatus(for: .readWrite)` / `requestAuthorization(for: .readWrite)` with a 60 s semaphore wait on the calling background thread and mapping `.authorized → granted`, `.limited → limited`, `.denied → denied`, `.restricted → restricted`, `.notDetermined → prompt`; repeated permission request presents `presentLimitedLibraryPicker` on the main thread for `limited` (waiting for dismissal on iOS 15+) and opens app settings for `denied`;
+  - `PHAsset.fetchAssets` with image+video predicate and `creationDate DESC`, lazy `offset..<end` slicing of `PHFetchResult`, `hasMore`/`nextOffset`, DTO validation (`width/height >= 1`, skip invalid rows, ms timestamps, video-only `durationMs`);
+  - 256×256 JPEG (q 0.72) thumbnails through `PHImageManager.requestImage` (`fastFormat`, `resizeMode = .exact`, network access allowed) on background queues, `DispatchGroup` with a 4 s per-page budget, shared 1×1 PNG placeholder, and a thread-safe `NSCache` (300 entries) keyed by `localIdentifier|modificationDate` with memory-warning cleanup;
+  - `read_media_asset`: images via `requestImageDataAndOrientation` (30 s timeout, 24 MiB `too_large` cap) with MIME from `UTType`/resource UTI and resource `originalFilename`; videos via `PHAssetResourceManager.writeData` into `AppCache/echo-media-pick/<sha1(id)>.<ext>` (60 s timeout, atomic `.tmp` move, `dataBase64: null`, `cachedPath`); validates the `ios:` prefix, maps missing assets to `not_found` and unauthorized states to `permission_denied`/`permission_restricted`.
+- **Rust iOS module** (`src-tauri/src/media_gallery.rs`): replaced the Stage 3 `unsupported` stub with `extern "C"` bindings, `spawn_blocking` calls with 75 s timeouts, `CString`/`CStr` conversion, `parse_envelope` decoding, unconditional pointer release via `echo_media_free_json`, and `nullptr → native_error`.
+- **iOS project & Info.plist** (`gen/apple/project.yml`, `gen/apple/app.xcodeproj/project.pbxproj`, `gen/apple/app_iOS/Info.plist`, `src-tauri/Info.ios.plist`):
+  - registered `EchoMediaGallery.swift` in the `app_iOS` target and linked `Photos`, `PhotosUI`, `UniformTypeIdentifiers` and `CryptoKit` frameworks;
+  - added `NSPhotoLibraryUsageDescription` and `PHPhotoLibraryPreventAutomaticLimitedAccessAlert = true` to both plists.
+- **Frontend switch** (`lib/gallery.ts`): native gallery provider now enables on the iOS Tauri runtime (iPhone/iPad/iPod UA plus iPadOS `Macintosh` + touch detection), matching Android; desktop/web/old builds still use the fallback provider.
+- **Verification:** Swift typecheck/compile against the iOS SDK (all C symbols exported), `cargo test` 39/39, `cargo check --target aarch64-apple-ios --lib`, `cargo check --target aarch64-linux-android --lib`, `pnpm test` 158/158 and `npx tsc --noEmit` pass. On-device iOS QA (iOS 15/17+, limited access and iCloud-only assets) remains pending.
+
 ### Added — Photo editor Stage 3: Android MediaStore gallery bridge
 
 - **Native gallery commands** (`src-tauri/src/media_gallery.rs`, `src-tauri/src/lib.rs`):

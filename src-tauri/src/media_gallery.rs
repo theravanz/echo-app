@@ -1,5 +1,5 @@
-//! Мост к галерее устройства для `AttachmentSheet` (этап 3: Android MediaStore;
-//! iOS — заглушка `unsupported` до этапа 4; desktop — `unsupported`).
+//! Мост к галерее устройства для `AttachmentSheet` (Android MediaStore и
+//! iOS PhotoKit; desktop — `unsupported`).
 //!
 //! Контракт (`PHOTO_EDITOR_SPEC.md` §1.2):
 //!   • `list_recent_media(limit, offset)` → `MediaPage` (свежие фото/видео);
@@ -13,11 +13,14 @@
 //! echoMediaRequestPermission` возвращают JSON-конверт
 //! `{"ok":true,"data":…}` / `{"ok":false,"error":{...}}`, который здесь
 //! разбирается в типизированные структуры и маппится в `GalleryError`.
+//! iOS-функции `echo_media_list/echo_media_read/echo_media_request_permission`
+//! (`EchoMediaGallery.swift`) возвращают тот же JSON-конверт.
 //!
-//! Потоки: команда (tokio) → `with_webview`/`jni_handle().exec` снимает
-//! `JavaVM` + `GlobalRef` на Activity → `spawn_blocking` → `attach_current_thread`
-//! → JNI-вызов. UI-поток не блокируется: запрос разрешения и медиа-запросы
-//! идут на фоновом потоке.
+//! Потоки: команда (tokio) → на Android `with_webview`/`jni_handle().exec`
+//! снимает `JavaVM` + `GlobalRef` на Activity → `spawn_blocking` →
+//! `attach_current_thread` → JNI-вызов; на iOS — `spawn_blocking` → C-ABI.
+//! UI-поток не блокируется: запрос разрешения и медиа-запросы идут на
+//! фоновом потоке.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -482,30 +485,116 @@ mod android {
 
 // ─────────────────────────────── iOS ───────────────────────────────
 
-/// Заглушка этапа 3: Swift-бридж PhotoKit появится на этапе 4.
 #[cfg(target_os = "ios")]
 mod ios {
     use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+    use std::time::Duration;
+
+    /// Практический запас поверх Swift-таймаута запроса авторизации (60 с)
+    /// и бюджета миниатюр (4 с).
+    const LIST_TIMEOUT: Duration = Duration::from_secs(75);
+    /// Картинка — 30 с, видео — 60 с (iCloud) плюс миниатюра.
+    const READ_TIMEOUT: Duration = Duration::from_secs(75);
+    /// Системный запрос доступа (60 с) либо limited-picker (60 с).
+    const PERMISSION_TIMEOUT: Duration = Duration::from_secs(75);
+
+    extern "C" {
+        /// Swift-мост: `gen/apple/Sources/app/EchoMediaGallery.swift`.
+        /// Возвращают `strdup(json)`; память освобождает `echo_media_free_json`.
+        fn echo_media_list(limit: c_int, offset: c_int) -> *mut c_char;
+        fn echo_media_read(id: *const c_char) -> *mut c_char;
+        fn echo_media_request_permission() -> *mut c_char;
+        fn echo_media_free_json(ptr: *mut c_char);
+        /// Опциональный helper для показа limited-picker с main thread.
+        /// `echo_media_request_permission` уже показывает пикер внутри Swift
+        /// (с ожиданием закрытия), так что из Rust он не вызывается.
+        #[allow(dead_code)]
+        fn echo_media_present_limited_picker() -> c_int;
+    }
 
     pub async fn list_recent_media(
         _app: &tauri::AppHandle,
-        _limit: u32,
-        _offset: u32,
+        limit: u32,
+        offset: u32,
     ) -> Result<MediaPage, GalleryError> {
-        Err(GalleryError::unsupported())
+        let limit_i32 = limit.min(i32::MAX as u32) as i32;
+        let offset_i32 = offset.min(i32::MAX as u32) as i32;
+        let raw = invoke_c("list_recent_media", LIST_TIMEOUT, move || {
+            let ptr = unsafe { echo_media_list(limit_i32, offset_i32) };
+            take_c_string(ptr)
+        })
+        .await?;
+        parse_envelope::<MediaPage>(&raw)
     }
 
     pub async fn read_media_asset(
         _app: &tauri::AppHandle,
-        _id: String,
+        id: String,
     ) -> Result<MediaAssetContent, GalleryError> {
-        Err(GalleryError::unsupported())
+        let raw = invoke_c("read_media_asset", READ_TIMEOUT, move || {
+            let c_id = CString::new(id).map_err(|_| {
+                GalleryError::new(
+                    "invalid_argument",
+                    "ios: идентификатор содержит NUL-байт",
+                )
+            })?;
+            let ptr = unsafe { echo_media_read(c_id.as_ptr()) };
+            take_c_string(ptr)
+        })
+        .await?;
+        parse_envelope::<MediaAssetContent>(&raw)
     }
 
     pub async fn request_media_permission(
         _app: &tauri::AppHandle,
     ) -> Result<PermissionState, GalleryError> {
-        Err(GalleryError::unsupported())
+        let raw = invoke_c(
+            "request_media_permission",
+            PERMISSION_TIMEOUT,
+            || {
+                let ptr = unsafe { echo_media_request_permission() };
+                take_c_string(ptr)
+            },
+        )
+        .await?;
+        parse_envelope::<PermissionState>(&raw)
+    }
+
+    /// Запустить блокирующий C-вызов в `spawn_blocking` с общим таймаутом.
+    async fn invoke_c(
+        label: &'static str,
+        timeout: Duration,
+        call: impl FnOnce() -> Result<String, GalleryError> + Send + 'static,
+    ) -> Result<String, GalleryError> {
+        let join = tauri::async_runtime::spawn_blocking(call);
+        match tokio::time::timeout(timeout, join).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => Err(GalleryError::new(
+                "native_error",
+                format!("ios: blocking task failed: {e}"),
+            )),
+            Err(_) => Err(GalleryError::new(
+                "bridge_timeout",
+                format!("ios: {label} не ответил вовремя"),
+            )),
+        }
+    }
+
+    /// Скопировать JSON из C-строки и ВСЕГДА освободить указатель Swift-моста.
+    fn take_c_string(ptr: *mut c_char) -> Result<String, GalleryError> {
+        if ptr.is_null() {
+            return Err(GalleryError::new(
+                "native_error",
+                "ios: нативный мост вернул nullptr",
+            ));
+        }
+        let parsed = unsafe { CStr::from_ptr(ptr) }.to_str().map(str::to_owned);
+        unsafe { echo_media_free_json(ptr) };
+        parsed.map_err(|_| {
+            GalleryError::new("native_error", "ios: ответ нативного моста не является UTF-8")
+        })
     }
 }
 

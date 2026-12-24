@@ -203,7 +203,7 @@ export const nativeGalleryProvider: GalleryProvider = {
   requestMediaPermission: () => requestMediaPermission(),
 };
 
-// ─── Fallback-провайдер этапа 2 (до нативных мостов Android/iOS) ─────────
+// ─── Fallback-провайдер (desktop/web и сборки без нативного моста) ───────
 // Контракт list_recent_media/read_media_asset сохранён: пользователь выбирает
 // файлы через CTA, они попадают в локальный «последние медиа» список, а
 // read_media_asset отдаёт File из памяти.
@@ -381,10 +381,14 @@ export function clearFallbackGallery(): void {
 }
 
 /**
- * Нативный провайдер галереи включается на Android в Tauri-рантайме
- * (этап 3). iOS-мост PhotoKit появится на этапе 4 — до этого там
- * остаётся fallback-провайдер. Desktop (`list_recent_media`) возвращает
- * `unsupported` и тоже использует fallback-каналы (drag&drop/Cmd+V/диалог).
+ * Нативный провайдер галереи включается в Tauri-рантайме:
+ *   • Android (этап 3) — MediaStore через JNI;
+ *   • iOS (этап 4) — PhotoKit через C-ABI (`EchoMediaGallery.swift`).
+ *
+ * iPadOS 13+ в WKWebView отдаёт UA как у macOS («Macintosh»), поэтому
+ * тач-«мак» (`maxTouchPoints > 1`) считаем iOS — как в `openPlatform()`
+ * из `lib/files.ts` и `isMobileRuntimePlatform()`. Desktop/web остаются на
+ * fallback-провайдере (`list_recent_media` там возвращает `unsupported`).
  */
 export function isAndroidNativeGalleryRuntime(): boolean {
   return (
@@ -394,8 +398,19 @@ export function isAndroidNativeGalleryRuntime(): boolean {
   );
 }
 
+export function isIOSNativeGalleryRuntime(): boolean {
+  if (!isTauriRuntime() || typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  return ua.includes("Macintosh") && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
+export function isNativeGalleryRuntime(): boolean {
+  return isAndroidNativeGalleryRuntime() || isIOSNativeGalleryRuntime();
+}
+
 export function getGalleryProvider(): GalleryProvider {
-  if (isAndroidNativeGalleryRuntime()) {
+  if (isNativeGalleryRuntime()) {
     return nativeGalleryProvider;
   }
   return fallbackGalleryProvider;

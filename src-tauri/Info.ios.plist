@@ -6,5 +6,9 @@
   <string>Echo использует микрофон для записи голосовых сообщений</string>
   <key>NSCameraUsageDescription</key>
   <string>Echo использует камеру для съёмки фото и видео</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Echo запрашивает доступ к галерее, чтобы вы могли выбрать фото и видео для отправки в чат.</string>
+  <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+  <true/>
 </dict>
 </plist>

@@ -52,6 +52,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 0.2.1
         CFBundleVersion: "0.2.1"
+        NSPhotoLibraryUsageDescription: Echo запрашивает доступ к галерее, чтобы вы могли выбрать фото и видео для отправки в чат.
+        PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
     entitlements:
       path: app_iOS/app_iOS.entitlements
     scheme:
@@ -79,6 +81,10 @@ targets:
       - sdk: Security.framework
       - sdk: UIKit.framework
       - sdk: WebKit.framework
+      - sdk: Photos.framework
+      - sdk: PhotosUI.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: CryptoKit.framework
     preBuildScripts:
       - script: |
           cd "${PROJECT_DIR}/../../.."
