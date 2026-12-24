@@ -11,8 +11,8 @@ import {
   type EditRotation,
   type EditState,
   type StrokePoint,
-} from "./image-edit";
-import { stackBlurRGBA } from "./stack-blur";
+} from "./image-edit.ts";
+import { stackBlurRGBA } from "./stack-blur.ts";
 
 const MAX_BLUR_MASK_SIDE = 1024;
 
@@ -195,6 +195,102 @@ export function buildBlurMask(
   return mask;
 }
 
+/** Прозрачность операции (0..1) → globalAlpha для canvas. */
+export function opacityToGlobalAlpha(opacity?: number | null): number {
+  if (typeof opacity !== "number" || !Number.isFinite(opacity)) return 1;
+  return Math.min(1, Math.max(0, opacity));
+}
+
+const TEXT_FONT_STACK =
+  '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+const TEXT_LINE_HEIGHT = 1.2;
+const TEXT_PADDING_X = 0.35;
+const TEXT_PADDING_Y = 0.22;
+
+function fillRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+/**
+ * Текстовый блок: тот же расчёт метрик в превью и экспорте.
+ * Прозрачность (op.opacity) умножается на alpha подложки и глифов.
+ */
+export function drawTextOp(
+  ctx: CanvasRenderingContext2D,
+  op: Extract<EditOp, { kind: "text" }>,
+  width: number,
+  height: number,
+): void {
+  const text = typeof op.text === "string" ? op.text : "";
+  if (text.trim().length === 0) return;
+  const lines = text.split(/\r?\n/);
+  const fontSize = Math.max(1, (Number.isFinite(op.fontSizeNorm) ? op.fontSizeNorm : 0.08) * width);
+  const lineHeight = fontSize * TEXT_LINE_HEIGHT;
+  const cx = (Number.isFinite(op.x) ? op.x : 0.5) * width;
+  const cy = (Number.isFinite(op.y) ? op.y : 0.5) * height;
+  const alpha = opacityToGlobalAlpha(op.opacity);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = `600 ${fontSize}px ${TEXT_FONT_STACK}`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const widths = lines.map((line) => {
+    try {
+      if (typeof ctx.measureText === "function") return ctx.measureText(line).width;
+    } catch {
+      /* ignore */
+    }
+    return line.length * fontSize * 0.6;
+  });
+  const maxWidth = Math.max(0, ...widths);
+  const blockHeight = lines.length * lineHeight;
+  const background = op.background ?? "none";
+
+  if (background !== "none") {
+    const padX = fontSize * TEXT_PADDING_X;
+    const padY = fontSize * TEXT_PADDING_Y;
+    const radius = background === "solid" ? fontSize * 0.22 : fontSize * 0.3;
+    const bgAlpha = background === "solid" ? 0.9 : 0.55;
+    ctx.fillStyle = `rgba(0, 0, 0, ${bgAlpha})`;
+    fillRoundedRect(
+      ctx,
+      cx - maxWidth / 2 - padX,
+      cy - blockHeight / 2 - padY,
+      maxWidth + padX * 2,
+      blockHeight + padY * 2,
+      radius,
+    );
+  }
+
+  ctx.fillStyle = op.color || "#ffffff";
+  const startY = cy - blockHeight / 2 + lineHeight / 2;
+  for (let i = 0; i < lines.length; i++) {
+    ctx.fillText(lines[i], cx, startY + i * lineHeight);
+  }
+  ctx.restore();
+}
+
 export function drawDrawOp(
   ctx: CanvasRenderingContext2D,
   op: Extract<EditOp, { kind: "draw" }>,
@@ -207,6 +303,7 @@ export function drawDrawOp(
   const lineWidth = Math.max(1, op.widthNorm * width);
   ctx.save();
   ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = opacityToGlobalAlpha(op.opacity);
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
   ctx.lineCap = "round";
@@ -280,6 +377,12 @@ function applyOpsToCanvas(
       drawDrawOp(outCtx, op, out.width, out.height);
       if (blurSource) {
         drawDrawOp(ctx2d(blurSource), op, blurSource.width, blurSource.height);
+      }
+      blurredCache = null;
+    } else if (op.kind === "text") {
+      drawTextOp(outCtx, op, out.width, out.height);
+      if (blurSource) {
+        drawTextOp(ctx2d(blurSource), op, blurSource.width, blurSource.height);
       }
       blurredCache = null;
     } else if (op.kind === "blur") {

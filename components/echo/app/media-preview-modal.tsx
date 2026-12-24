@@ -39,7 +39,23 @@ import {
   type ImageQuality,
 } from "@/lib/image-edit";
 import { measureVideoFile, renderEditedImage } from "@/lib/image-edit-canvas";
+import {
+  DEFAULT_EDITOR_COLORS,
+  DEFAULT_EDITOR_OPACITIES,
+  DEFAULT_RECENT_COLORS,
+  applySlotColor,
+  applySlotOpacity,
+  isPresetColor,
+  loadEditorColors,
+  normalizeHexColor,
+  pushRecentColor,
+  saveEditorColors,
+  type EditorColorSlot,
+  type EditorColors,
+  type EditorOpacities,
+} from "@/lib/image-edit-colors";
 import { EditorStage } from "./media-editor/editor-stage";
+import { ColorPalette } from "./media-editor/color-palette";
 import { MediaPicker } from "./media-picker";
 
 export interface MediaPreviewModalProps {
@@ -59,7 +75,6 @@ export interface MediaPreviewModalProps {
 }
 
 const MAX_CAPTION = 1024;
-const COLORS = ["#ff3b30", "#ffcc00", "#34c759", "#0a84ff", "#af52de", "#ffffff"];
 const EMOJI_PICKER_SIZE = { width: 340, height: 420 } as const;
 const CAPTION_EMOJI_TABS = ["emoji"] as const;
 
@@ -93,7 +108,12 @@ export function MediaPreviewModal({
   const [caption, setCaption] = useState("");
   const [activeTool, setActiveTool] = useState<"none" | "crop" | "draw" | "blur">("none");
   const [brushMode, setBrushMode] = useState<"draw" | "blur">("draw");
-  const [color, setColor] = useState(COLORS[0]);
+  const [colors, setColors] = useState<EditorColors>({ ...DEFAULT_EDITOR_COLORS });
+  const [opacities, setOpacities] = useState<EditorOpacities>({ ...DEFAULT_EDITOR_OPACITIES });
+  const [recentColors, setRecentColors] = useState<string[]>([...DEFAULT_RECENT_COLORS]);
+  const [lastCustomColor, setLastCustomColor] = useState<string | undefined>(undefined);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const colorsHydratedRef = useRef(false);
   const [brushSize, setBrushSize] = useState(12);
   const [menuOpen, setMenuOpen] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -112,6 +132,41 @@ export function MediaPreviewModal({
   const seenDraftIdsRef = useRef<Set<string>>(new Set());
   exportingRef.current = exporting;
 
+  // Цвета переживают перезапуск: читаем валидированный localStorage один раз
+  // после монтирования (на сервере localStorage нет).
+  useEffect(() => {
+    const loaded = loadEditorColors();
+    setColors(loaded.colors);
+    setOpacities(loaded.opacities);
+    setRecentColors(loaded.recentColors);
+    setLastCustomColor(loaded.lastCustomColor);
+    colorsHydratedRef.current = true;
+  }, []);
+
+  useEffect(() => {
+    if (!colorsHydratedRef.current) return;
+    saveEditorColors(colors, lastCustomColor, opacities, recentColors);
+  }, [colors, lastCustomColor, opacities, recentColors]);
+
+  const setEditorColor = useCallback((slot: EditorColorSlot, next: string) => {
+    const valid = normalizeHexColor(next);
+    if (!valid) return;
+    setColors((prev) => applySlotColor(prev, slot, valid) ?? prev);
+    if (!isPresetColor(valid)) setLastCustomColor(valid);
+  }, []);
+
+  const setEditorOpacity = useCallback((slot: EditorColorSlot, next: number) => {
+    setOpacities((prev) => applySlotOpacity(prev, slot, next) ?? prev);
+  }, []);
+
+  const addRecentColor = useCallback((color: string) => {
+    setRecentColors((prev) => {
+      const next = pushRecentColor(prev, color);
+      if (next.length === prev.length && next.every((c, i) => c === prev[i])) return prev;
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     const start = Math.max(0, Math.min(initialIndex, Math.max(0, drafts.length - 1)));
@@ -129,6 +184,7 @@ export function MediaPreviewModal({
     captionSelectionRef.current = { start: 0, end: 0 };
     setActiveTool("none");
     setBrushMode("draw");
+    setPickerOpen(false);
     setMenuOpen(false);
     setEmojiOpen(false);
     setEmojiLayout(null);
@@ -190,6 +246,10 @@ export function MediaPreviewModal({
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
+      if (pickerOpen) {
+        setPickerOpen(false);
+        return;
+      }
       if (menuOpen) {
         setMenuOpen(false);
         return;
@@ -206,7 +266,7 @@ export function MediaPreviewModal({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, activeTool, menuOpen, emojiOpen, requestClose]);
+  }, [open, activeTool, menuOpen, emojiOpen, pickerOpen, requestClose]);
 
   // Android back: инструмент → модалка (верхний слой над шторкой).
   useEffect(() => {
@@ -216,6 +276,10 @@ export function MediaPreviewModal({
       priority: 82,
       isOpen: () => true,
       close: () => {
+        if (pickerOpen) {
+          setPickerOpen(false);
+          return;
+        }
         if (menuOpen) {
           setMenuOpen(false);
           return;
@@ -231,7 +295,7 @@ export function MediaPreviewModal({
         requestClose();
       },
     });
-  }, [open, menuOpen, emojiOpen, activeTool, requestClose]);
+  }, [open, menuOpen, emojiOpen, pickerOpen, activeTool, requestClose]);
 
   const updateEmojiLayout = useCallback(() => {
     const anchorEl = emojiButtonRef.current;
@@ -313,6 +377,7 @@ export function MediaPreviewModal({
 
   const openTool = (tool: "crop" | "draw" | "blur") => {
     if (isVideo) return;
+    setPickerOpen(false);
     setMenuOpen(false);
     setEmojiOpen(false);
     if (tool === "draw") {
@@ -327,6 +392,7 @@ export function MediaPreviewModal({
   };
 
   const toggleBrushMode = () => {
+    setPickerOpen(false);
     setBrushMode((m) => (m === "draw" ? "blur" : "draw"));
     setActiveTool((prev) => (prev === "draw" || prev === "blur" ? (brushMode === "draw" ? "blur" : "draw") : "draw"));
   };
@@ -532,21 +598,18 @@ export function MediaPreviewModal({
             </button>
           </div>
           {brushMode === "draw" && (
-            <div className="flex items-center gap-1">
-              {COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  aria-label={`Цвет ${c}`}
-                  onClick={() => setColor(c)}
-                  className={cn(
-                    "w-5 h-5 rounded-full border-2",
-                    color === c ? "border-white scale-110" : "border-white/20",
-                  )}
-                  style={{ backgroundColor: c }}
-                />
-              ))}
-            </div>
+            <ColorPalette
+              label="Цвет кисти"
+              value={colors.draw}
+              opacity={opacities.draw}
+              recentColors={recentColors}
+              onChange={(c) => setEditorColor("draw", c)}
+              onOpacityChange={(o) => setEditorOpacity("draw", o)}
+              onAddRecent={addRecentColor}
+              open={pickerOpen}
+              onOpenChange={setPickerOpen}
+              isMobile={isMobile}
+            />
           )}
           <label className="flex items-center gap-2 text-[11px] text-zinc-400">
             <span>Толщина</span>
@@ -751,7 +814,8 @@ export function MediaPreviewModal({
             edit={edit}
             activeTool={activeTool}
             brushMode={brushMode}
-            color={color}
+            color={colors.draw}
+            opacity={opacities.draw}
             brushSize={brushSize}
             onEditChange={updateEdit}
           />
@@ -963,7 +1027,8 @@ export function MediaPreviewModal({
             edit={edit}
             activeTool={activeTool}
             brushMode={brushMode}
-            color={color}
+            color={colors.draw}
+            opacity={opacities.draw}
             brushSize={brushSize}
             onEditChange={updateEdit}
           />

@@ -19,6 +19,7 @@ export function EditorStage({
   activeTool,
   brushMode,
   color,
+  opacity = 1,
   brushSize,
   onEditChange,
 }: {
@@ -27,6 +28,7 @@ export function EditorStage({
   activeTool: "none" | "crop" | "draw" | "blur";
   brushMode: "draw" | "blur";
   color: string;
+  opacity?: number;
   brushSize: number;
   onEditChange: (updater: (prev: EditState) => EditState) => void;
 }) {
@@ -120,6 +122,7 @@ export function EditorStage({
             <BrushLayer
               mode={brushMode}
               color={color}
+              opacity={opacity}
               brushSize={brushSize}
               stageWidth={stageRect.w}
               active

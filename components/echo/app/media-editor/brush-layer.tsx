@@ -13,8 +13,8 @@ import {
 import { buildBlurCanvas, buildBlurMask } from "@/lib/image-edit-renderer";
 
 type StrokeConfig =
-  | { mode: "draw"; color: string; widthNorm: number; radiusNorm: number }
-  | { mode: "blur"; color: string; widthNorm: number; radiusNorm: number };
+  | { mode: "draw"; color: string; opacity: number; widthNorm: number; radiusNorm: number }
+  | { mode: "blur"; color: string; opacity: number; widthNorm: number; radiusNorm: number };
 
 /**
  * Интерактивный слой активной кисти. Рисует ТОЛЬКО текущий (live) штрих:
@@ -24,6 +24,7 @@ type StrokeConfig =
 export function BrushLayer({
   mode,
   color,
+  opacity = 1,
   brushSize,
   stageWidth,
   active,
@@ -32,6 +33,8 @@ export function BrushLayer({
 }: {
   mode: "draw" | "blur";
   color: string;
+  /** Прозрачность кисти 0.1..1 (для Draw; blur всегда непрозрачный). */
+  opacity?: number;
   brushSize: number;
   /** CSS-ширина области изображения (для перевода толщины в normalized). */
   stageWidth: number;
@@ -185,9 +188,11 @@ export function BrushLayer({
     if (!p) return;
 
     const norm = Math.max(0.002, brushSize / Math.max(1, stageWidth || box.width));
+    const safeOpacity = Number.isFinite(opacity) ? Math.min(1, Math.max(0.1, opacity)) : 1;
     const cfg: StrokeConfig = {
       mode,
       color,
+      opacity: mode === "draw" ? safeOpacity : 1,
       widthNorm: norm,
       radiusNorm: Math.max(0.01, norm * 2),
     };
@@ -199,6 +204,12 @@ export function BrushLayer({
 
     syncCanvasSize();
     clearLive();
+    // Live-штрих рисуем непрозрачным цветом на отдельном canvas, а alpha
+    // применяем всей плоскости через CSS opacity — так пересечения сегментов
+    // не темнеют от повторного наложения, а превью совпадает с экспортом.
+    if (canvasRef.current) {
+      canvasRef.current.style.opacity = cfg.mode === "draw" ? String(cfg.opacity) : "1";
+    }
     if (mode === "blur") {
       // Тот же buildBlurCanvas и тот же коэффициент, что в превью/экспорте.
       // Источник — blurSource без blur-эффекта, поэтому повторные мазки
@@ -263,6 +274,7 @@ export function BrushLayer({
     configRef.current = null;
     rectRef.current = null;
     blurredSnapshotRef.current = null;
+    if (canvasRef.current) canvasRef.current.style.opacity = "1";
 
     if (!cfg || pts.length === 0) {
       clearLive();
@@ -277,6 +289,7 @@ export function BrushLayer({
         points: pts,
         color: cfg.color,
         widthNorm: cfg.widthNorm,
+        opacity: cfg.opacity,
       });
     } else {
       onCommit({

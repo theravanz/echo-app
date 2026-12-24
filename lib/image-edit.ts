@@ -31,6 +31,8 @@ export type EditOp =
       points: StrokePoint[];
       color: string;
       widthNorm: number;
+      /** Прозрачность 0..1 (по умолчанию 1). */
+      opacity?: number;
     }
   | {
       id: string;
@@ -39,6 +41,19 @@ export type EditOp =
       /** Объединённые подряд blur-штрихи (каждый — отдельная полилиния без соединительной линии). */
       strokes?: StrokePoint[][];
       radiusNorm: number;
+    }
+  | {
+      id: string;
+      kind: "text";
+      text: string;
+      /** Центр/якорь надписи в нормализованных координатах повёрнутого изображения. */
+      x: number;
+      y: number;
+      color: string;
+      fontSizeNorm: number;
+      /** Прозрачность 0..1 (по умолчанию 1). */
+      opacity?: number;
+      background?: "none" | "soft" | "solid";
     };
 
 export type EditRotation = 0 | 90 | 180 | 270;
@@ -427,6 +442,7 @@ export function getBlurStrokes(
 
 export function hasOpGeometry(op: EditOp): boolean {
   if (op.kind === "blur") return getBlurStrokes(op).length > 0;
+  if (op.kind === "text") return typeof op.text === "string" && op.text.trim().length > 0;
   return Array.isArray(op.points) && op.points.length > 0;
 }
 

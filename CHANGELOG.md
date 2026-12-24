@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added — Photo editor: custom color picker with opacity and recent colors
+
+- **Custom `ColorPickerPopover`** (`components/echo/app/media-editor/color-picker-popover.tsx`, `color-palette.tsx`, `color-slider.tsx`): replaced the native `<input type="color">` in the photo mini-editor:
+  - rendered through `createPortal`; desktop is anchored to the palette button via `computeAnchoredPopover` (repositioned on resize/scroll/visualViewport), mobile uses a compact bottom panel with safe-area padding;
+  - header with close button, centered «Цвета» title and an EyeDropper button powered by the browser `EyeDropper` API (hidden when the WebView does not support it);
+  - segmented tabs **Сетка / Спектр / Слайдеры**: 12×10 palette (grayscale top row from white to black plus 9 dark→pastel color rows, selected cell highlighted), 2D saturation/value field with draggable ring + 0°–360° hue slider, and R/G/B sliders with numeric 0–255 fields plus editable HEX input;
+  - shared **OPACITY** slider (10%–100%) over a checkerboard track with percentage label, and a bottom panel with a large checkerboard-backed preview swatch and recent-color circles;
+  - closes on outside pointer-down, Escape and Android back before the editor tool/modal; recent picks are recorded through a debounced commit.
+- **Color math and persistence** (`lib/image-edit-colors.ts`): added RGB ↔ HSV ↔ HEX conversions, strict `#RRGGBB` parsing and component validation (`parseHexColor`, `rgbToHex`/`hexToRgb`, `rgbToHsv`/`hsvToRgb`, `hexToHsv`/`hsvToHex`), generated `COLOR_GRID`, opacity normalization/percent helpers, and localStorage persistence of per-slot colors, opacities and recent-color history (backward compatible with the previous stored format).
+- **Alpha support in the renderer** (`lib/image-edit.ts`, `lib/image-edit-renderer.ts`, `components/echo/app/media-editor/brush-layer.tsx`, `editor-stage.tsx`, `media-preview-modal.tsx`):
+  - draw ops carry `opacity` and `drawDrawOp` applies it via `globalAlpha`; live brush strokes use canvas opacity so overlapping segments do not darken;
+  - added the `text` edit op with `drawTextOp` (multiline layout, soft/solid/none background, `globalAlpha = opacity`), and text ops are applied in order alongside draw/blur in the unified preview/export pipeline;
+  - editor modal persists `opacities` and `recentColors` per slot, passes draw opacity to the stage and closes the picker on tool switches.
+- **Tests** (`tests/image-edit-colors.test.mjs`, `tests/image-edit-renderer.test.mjs`): RGB/HSV/HEX conversion and parsing, 12×10 grid invariants, opacity normalization/rgba formatting, recent-color history and storage round-trip; renderer tests verify translucent draw strokes (globalAlpha), translucent text with/without background and `hasOpGeometry` for text.
+- **Verification:** `pnpm test` 213/213 and `npx tsc --noEmit` pass.
+
 ### Fixed — Canvas editor: brush bugs, persistent edits and real blur
 
 - **Unified editor geometry and state v2** (`lib/image-edit.ts`, `components/echo/app/media-editor/editor-stage.tsx`, `components/echo/app/media-editor/preview-canvas.tsx`, `components/echo/app/media-preview-modal.tsx`):
