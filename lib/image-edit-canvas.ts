@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  applyRotation,
   computeOutputSize,
   cropToPixels,
   EXPORT_ENCODE_QUALITY,
@@ -19,6 +18,13 @@ import {
   type EditedMediaItem,
   type ImageQuality,
 } from "./image-edit";
+import {
+  ctx2d,
+  drawRotatedCanvas,
+  makeCanvas,
+  renderOpsOnCanvas,
+  resizeCanvas,
+} from "./image-edit-renderer";
 
 export interface RenderImageOptions {
   draftId?: string;
@@ -64,21 +70,6 @@ async function supportsWebp(): Promise<boolean> {
     webpSupport = false;
   }
   return webpSupport;
-}
-
-function makeCanvas(w: number, h: number): HTMLCanvasElement {
-  const c = document.createElement("canvas");
-  c.width = Math.max(1, Math.round(w));
-  c.height = Math.max(1, Math.round(h));
-  return c;
-}
-
-function ctx2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas недоступен");
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  return ctx;
 }
 
 async function decodeImage(file: Blob): Promise<DecodedSource> {
@@ -171,127 +162,6 @@ async function decodeImage(file: Blob): Promise<DecodedSource> {
   }
 }
 
-function drawRotated(src: CanvasImageSource, w: number, h: number, deg: 0 | 90 | 180 | 270): HTMLCanvasElement {
-  const out = applyRotation(w, h, deg);
-  const canvas = makeCanvas(out.w, out.h);
-  const ctx = ctx2d(canvas);
-  if (deg === 0) {
-    ctx.drawImage(src, 0, 0, out.w, out.h);
-    return canvas;
-  }
-  ctx.translate(out.w / 2, out.h / 2);
-  ctx.rotate((deg * Math.PI) / 180);
-  ctx.drawImage(src, -w / 2, -h / 2, w, h);
-  return canvas;
-}
-
-function applyCropAndOps(
-  base: HTMLCanvasElement,
-  state: EditState,
-): { canvas: HTMLCanvasElement; width: number; height: number } {
-  let canvas = base;
-  let width = base.width;
-  let height = base.height;
-
-  if (state.crop) {
-    const n = normalizeCrop(state.crop);
-    const px = cropToPixels(n, width, height, 32);
-    const cropped = makeCanvas(px.w, px.h);
-    ctx2d(cropped).drawImage(canvas, px.x, px.y, px.w, px.h, 0, 0, px.w, px.h);
-    canvas = cropped;
-    width = px.w;
-    height = px.h;
-  }
-
-  if (state.ops.length > 0) {
-    const snapshot = makeCanvas(width, height);
-    ctx2d(snapshot).drawImage(canvas, 0, 0);
-    const out = makeCanvas(width, height);
-    const ctx = ctx2d(out);
-    ctx.drawImage(canvas, 0, 0);
-
-    for (const op of state.ops) {
-      if (!op.points || op.points.length === 0) continue;
-      if (op.kind === "draw") {
-        ctx.save();
-        ctx.globalCompositeOperation = "source-over";
-        ctx.strokeStyle = op.color || "#ff3b30";
-        ctx.fillStyle = op.color || "#ff3b30";
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        ctx.lineWidth = Math.max(1, op.widthNorm * width);
-        const pts = op.points.map((p) => ({ x: p.x * width, y: p.y * height }));
-        if (pts.length === 1) {
-          ctx.beginPath();
-          ctx.arc(pts[0].x, pts[0].y, ctx.lineWidth / 2, 0, Math.PI * 2);
-          ctx.fill();
-        } else {
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x, pts[0].y);
-          for (let i = 1; i < pts.length - 1; i++) {
-            const mx = (pts[i].x + pts[i + 1].x) / 2;
-            const my = (pts[i].y + pts[i + 1].y) / 2;
-            ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
-          }
-          const last = pts[pts.length - 1];
-          ctx.lineTo(last.x, last.y);
-          ctx.stroke();
-        }
-        ctx.restore();
-      } else if (op.kind === "blur") {
-        const radius = Math.max(1, op.radiusNorm * width);
-        const filterPx = Math.max(2, radius * 0.45);
-        for (const p of op.points) {
-          const cx = p.x * width;
-          const cy = p.y * height;
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-          ctx.clip();
-          ctx.filter = `blur(${filterPx}px)`;
-          // Рисуем из неизменённого снимка — без «каши» от повторного блюра.
-          ctx.drawImage(
-            snapshot,
-            Math.max(0, cx - radius - filterPx * 2),
-            Math.max(0, cy - radius - filterPx * 2),
-            Math.min(width, radius * 2 + filterPx * 4),
-            Math.min(height, radius * 2 + filterPx * 4),
-            Math.max(0, cx - radius - filterPx * 2),
-            Math.max(0, cy - radius - filterPx * 2),
-            Math.min(width, radius * 2 + filterPx * 4),
-            Math.min(height, radius * 2 + filterPx * 4),
-          );
-          ctx.restore();
-        }
-      }
-    }
-    canvas = out;
-  }
-
-  return { canvas, width, height };
-}
-
-function resizeCanvas(src: HTMLCanvasElement, outW: number, outH: number): HTMLCanvasElement {
-  let w = src.width;
-  let h = src.height;
-  let cur = src;
-  // Ступенчатое уменьшение вдвое для уменьшения алиасинга.
-  while (w / 2 >= outW && h / 2 >= outH && (w > outW || h > outH)) {
-    const nw = Math.max(outW, Math.round(w / 2));
-    const nh = Math.max(outH, Math.round(h / 2));
-    if (nw === w && nh === h) break;
-    const step = makeCanvas(nw, nh);
-    ctx2d(step).drawImage(cur, 0, 0, w, h, 0, 0, nw, nh);
-    cur = step;
-    w = nw;
-    h = nh;
-  }
-  if (w === outW && h === outH) return cur;
-  const out = makeCanvas(outW, outH);
-  ctx2d(out).drawImage(cur, 0, 0, w, h, 0, 0, outW, outH);
-  return out;
-}
-
 async function verifyDimensions(blob: Blob): Promise<{ width: number; height: number }> {
   try {
     if (typeof createImageBitmap === "function") {
@@ -322,7 +192,7 @@ async function verifyDimensions(blob: Blob): Promise<{ width: number; height: nu
 }
 
 /**
- * Полный canvas-пайплайн: decode → rotate → crop → draw/blur → resize →
+ * Полный canvas-пайплайн: decode → rotate → ops (draw/blur) → crop → resize →
  * encode → verify. Возвращает EditedMediaItem с ТОЧНЫМИ финальными пикселями.
  */
 export async function renderEditedImage(
@@ -386,11 +256,21 @@ export async function renderEditedImage(
 
     // 1) Поворот.
     const rotation = normalizeRotation(state.rotation);
-    const rotated = drawRotated(decoded.drawable, decoded.width, decoded.height, rotation);
-    // 2) Кроп + 3) рисование/блюр.
-    const edited = applyCropAndOps(rotated, state);
-    const workW = edited.width;
-    const workH = edited.height;
+    const rotated = drawRotatedCanvas(decoded.drawable, decoded.width, decoded.height, rotation);
+    // 2) Рисование/блюр в порядке добавления (в координатах повёрнутого изображения).
+    let editedCanvas = renderOpsOnCanvas(rotated, state.ops);
+    let workW = editedCanvas.width;
+    let workH = editedCanvas.height;
+    // 3) Кроп применяется после ops.
+    if (state.crop) {
+      const n = normalizeCrop(state.crop);
+      const px = cropToPixels(n, workW, workH, 32);
+      const cropped = makeCanvas(px.w, px.h);
+      ctx2d(cropped).drawImage(editedCanvas, px.x, px.y, px.w, px.h, 0, 0, px.w, px.h);
+      editedCanvas = cropped;
+      workW = px.w;
+      workH = px.h;
+    }
 
     const webp = await supportsWebp();
     let outMime = webp ? "image/webp" : (file.type === "image/png" ? "image/png" : "image/jpeg");
@@ -409,7 +289,7 @@ export async function renderEditedImage(
       if (limit && Math.max(target.w, target.h) > limit) {
         target = fitWithin(target, limit);
       }
-      const resized = resizeCanvas(edited.canvas, target.w, target.h);
+      const resized = resizeCanvas(editedCanvas, target.w, target.h);
       if (outMime === "image/jpeg") {
         // JPEG не хранит альфу — заливаем тёмной подложкой.
         const flat = makeCanvas(target.w, target.h);

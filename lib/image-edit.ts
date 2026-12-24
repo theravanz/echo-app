@@ -26,21 +26,42 @@ export interface StrokePoint {
 
 export type EditOp =
   | {
+      id: string;
       kind: "draw";
       points: StrokePoint[];
       color: string;
       widthNorm: number;
     }
   | {
+      id: string;
       kind: "blur";
       points: StrokePoint[];
+      /** Объединённые подряд blur-штрихи (каждый — отдельная полилиния без соединительной линии). */
+      strokes?: StrokePoint[][];
       radiusNorm: number;
     };
 
+export type EditRotation = 0 | 90 | 180 | 270;
+
+export const EDIT_STATE_VERSION = 2 as const;
+
 export interface EditState {
+  version: 2;
   crop: NormalizedRect | null;
-  rotation: 0 | 90 | 180 | 270;
+  rotation: EditRotation;
   ops: EditOp[];
+}
+
+export function createEmptyEditState(): EditState {
+  return { version: EDIT_STATE_VERSION, crop: null, rotation: 0, ops: [] };
+}
+
+let editOpCounter = 0;
+
+/** Уникальный id операции (для ключей и эфемерного выделения). */
+export function makeEditOpId(): string {
+  editOpCounter += 1;
+  return `op-${Date.now().toString(36)}-${editOpCounter.toString(36)}`;
 }
 
 export interface EditedMediaItem {
@@ -260,4 +281,256 @@ export function hasEdits(state: EditState | null | undefined): boolean {
     Boolean(state.crop) ||
     (Array.isArray(state.ops) && state.ops.length > 0)
   );
+}
+
+/* ─────────────────────────── Кисть и геометрия stage ─────────────────────────── */
+
+/** Минимальное расстояние между точками штриха в нормализованных координатах. */
+export const MIN_STROKE_POINT_DISTANCE = 0.0015;
+
+export function normalizeStrokePoint(point: Partial<StrokePoint> | null | undefined): StrokePoint {
+  return {
+    x: clamp(finiteOr(point?.x, 0), 0, 1),
+    y: clamp(finiteOr(point?.y, 0), 0, 1),
+  };
+}
+
+export function strokePointDistance(a: StrokePoint, b: StrokePoint): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+export function shouldKeepStrokePoint(
+  previous: StrokePoint,
+  next: StrokePoint,
+  minDistance = MIN_STROKE_POINT_DISTANCE,
+): boolean {
+  return strokePointDistance(previous, next) >= Math.max(0, finiteOr(minDistance, 0));
+}
+
+/**
+ * Добавляет точку к штриху, если она достаточно далека от последней.
+ * Мутирует массив (используется в pointermove-ref), но не усещает его.
+ */
+export function appendStrokePoint(
+  points: StrokePoint[],
+  point: Partial<StrokePoint> | null | undefined,
+  minDistance = MIN_STROKE_POINT_DISTANCE,
+): boolean {
+  const p = normalizeStrokePoint(point);
+  if (points.length > 0 && !shouldKeepStrokePoint(points[points.length - 1], p, minDistance)) {
+    return false;
+  }
+  points.push(p);
+  return true;
+}
+
+export interface StageRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Прямоугольник повёрнутого изображения, вписанного в бокс stage.
+ * Координаты — в CSS-пикселях контейнера stage. Все оверлеи используют именно
+ * этот прямоугольник, поэтому координаты 0..1 совпадают с экспортом.
+ */
+export function computeStageRect(
+  box: Size,
+  image: Size,
+  rotation: EditRotation = 0,
+  maxUpscale = 4,
+): StageRect {
+  const bw = Math.max(0, finiteOr(box?.w, 0));
+  const bh = Math.max(0, finiteOr(box?.h, 0));
+  if (bw <= 0 || bh <= 0) return { x: 0, y: 0, w: 0, h: 0 };
+  const src = validSize(image);
+  const rotated = applyRotation(src.w, src.h, rotation);
+  const cap = Number.isFinite(maxUpscale) && maxUpscale > 0 ? maxUpscale : 4;
+  const scale = Math.min(bw / rotated.w, bh / rotated.h, cap);
+  const w = Math.max(1, rotated.w * scale);
+  const h = Math.max(1, rotated.h * scale);
+  return { x: (bw - w) / 2, y: (bh - h) / 2, w, h };
+}
+
+/** Перевод координат клиента в нормализованные 0..1 внутри прямоугольника stage. */
+export function clientToNormalized(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+): StrokePoint | null {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  return {
+    x: clamp((clientX - rect.left) / rect.width, 0, 1),
+    y: clamp((clientY - rect.top) / rect.height, 0, 1),
+  };
+}
+
+/** Размеры canvas-превью: повёрнутое изображение, вписанное в maxSide без апскейла. */
+export function previewSize(image: Size, rotation: EditRotation = 0, maxSide = 1600): Size {
+  const src = validSize(image);
+  const rotated = applyRotation(src.w, src.h, rotation);
+  return fitWithin(rotated, maxSide);
+}
+
+/**
+ * Параметры гладкого StackBlur-ядра (без ctx.filter):
+ *  - исходник уменьшается всего в ~3–4 раза до рабочей длинной стороны 280–360px
+ *    (сохраняет плавность форм, без квадратной сетки интерполяции);
+ *  - радиус StackBlur 18..24 пропорционально рабочему размеру.
+ */
+export const BLUR_MIN_WORK_SIDE = 280;
+export const BLUR_MAX_WORK_SIDE = 360;
+export const BLUR_WORK_DIVISOR = 3;
+export const BLUR_STACK_RADIUS_MIN = 18;
+export const BLUR_STACK_RADIUS_MAX = 24;
+
+export function blurTargetLongSide(longSide: number): number {
+  const longest = Math.max(1, Math.round(finiteOr(longSide, 1)));
+  if (longest <= BLUR_MAX_WORK_SIDE) return longest;
+  const target = Math.round(longest / BLUR_WORK_DIVISOR);
+  return clamp(target, BLUR_MIN_WORK_SIDE, BLUR_MAX_WORK_SIDE);
+}
+
+/** Размер рабочей копии для StackBlur (пропорции сохраняются). */
+export function blurTargetSize(size: Size): Size {
+  const src = validSize(size);
+  const longest = Math.max(src.w, src.h);
+  const targetLong = blurTargetLongSide(longest);
+  if (targetLong >= longest) return src;
+  const scale = targetLong / longest;
+  return {
+    w: Math.max(1, Math.round(src.w * scale)),
+    h: Math.max(1, Math.round(src.h * scale)),
+  };
+}
+
+/** Радиус StackBlur 18..24 пропорционально рабочему размеру (280..360px). */
+export function blurStackRadius(longSide: number): number {
+  const longest = Math.max(1, finiteOr(longSide, 1));
+  const t = clamp((longest - BLUR_MIN_WORK_SIDE) / (BLUR_MAX_WORK_SIDE - BLUR_MIN_WORK_SIDE), 0, 1);
+  return Math.round(BLUR_STACK_RADIUS_MIN + t * (BLUR_STACK_RADIUS_MAX - BLUR_STACK_RADIUS_MIN));
+}
+
+/* ─────────────────────────── История blur-операций ─────────────────────────── */
+
+/** Все подштрихи blur-операции (объединённые ops хранят несколько полилиний). */
+export function getBlurStrokes(
+  op: Extract<EditOp, { kind: "blur" }>,
+): StrokePoint[][] {
+  if (Array.isArray(op.strokes) && op.strokes.length > 0) {
+    return op.strokes.filter((stroke) => Array.isArray(stroke) && stroke.length > 0);
+  }
+  return Array.isArray(op.points) && op.points.length > 0 ? [op.points] : [];
+}
+
+export function hasOpGeometry(op: EditOp): boolean {
+  if (op.kind === "blur") return getBlurStrokes(op).length > 0;
+  return Array.isArray(op.points) && op.points.length > 0;
+}
+
+/**
+ * Добавляет операцию в историю. Подряд идущие blur-штрихи одного радиуса
+ * (до следующего draw) объединяются в одну операцию с отдельными подштрихами,
+ * поэтому повторные проходы не тратят шаг Undo. Соединительная линия между
+ * разными штрихами не появляется.
+ */
+export function appendEditOp(ops: EditOp[], op: EditOp): EditOp[] {
+  const last = ops[ops.length - 1];
+  if (
+    op.kind === "blur" &&
+    last &&
+    last.kind === "blur" &&
+    Math.abs(last.radiusNorm - op.radiusNorm) < 1e-9
+  ) {
+    const prevStrokes = getBlurStrokes(last);
+    const newStrokes = getBlurStrokes(op);
+    if (prevStrokes.length > 0 && newStrokes.length > 0) {
+      const merged: Extract<EditOp, { kind: "blur" }> = {
+        ...last,
+        strokes: [...prevStrokes, ...newStrokes],
+      };
+      return [...ops.slice(0, -1), merged];
+    }
+  }
+  return [...ops, op];
+}
+
+function pointToSegmentDistance(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 <= 0) return Math.hypot(px - ax, py - ay);
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0, 1);
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  return Math.hypot(px - cx, py - cy);
+}
+
+/**
+ * Все ли точки нового blur-штриха уже покрыты существующей маской blur
+ * (только blur-ops после последнего draw; тело маски — radiusNorm).
+ * Используется, чтобы не создавать холостой шаг Undo.
+ */
+export function isBlurStrokeCovered(
+  ops: EditOp[],
+  points: StrokePoint[],
+  radiusNorm: number,
+  aspect = 1,
+  tolerance = 1e-6,
+): boolean {
+  if (!Array.isArray(points) || points.length === 0) return false;
+  const aspectY = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const existing: Array<Extract<EditOp, { kind: "blur" }>> = [];
+  for (let i = ops.length - 1; i >= 0; i--) {
+    const op = ops[i];
+    if (op.kind === "draw") break;
+    if (op.kind === "blur" && getBlurStrokes(op).length > 0) existing.push(op);
+  }
+  if (existing.length === 0) return false;
+
+  for (const p of points) {
+    const px = p.x;
+    const py = p.y * aspectY;
+    let covered = false;
+    for (const op of existing) {
+      if (op.radiusNorm + tolerance < radiusNorm) continue;
+      for (const stroke of getBlurStrokes(op)) {
+        let dist: number;
+        if (stroke.length === 1) {
+          dist = Math.hypot(px - stroke[0].x, py - stroke[0].y * aspectY);
+        } else {
+          dist = Infinity;
+          for (let i = 1; i < stroke.length; i++) {
+            const a = stroke[i - 1];
+            const b = stroke[i];
+            const d = pointToSegmentDistance(
+              px,
+              py,
+              a.x,
+              a.y * aspectY,
+              b.x,
+              b.y * aspectY,
+            );
+            if (d < dist) dist = d;
+          }
+        }
+        if (dist + radiusNorm <= op.radiusNorm + tolerance) {
+          covered = true;
+          break;
+        }
+      }
+      if (covered) break;
+    }
+    if (!covered) return false;
+  }
+  return true;
 }

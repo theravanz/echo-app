@@ -1,161 +1,297 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import type { EditOp, StrokePoint } from "@/lib/image-edit";
+import React, { useEffect, useRef } from "react";
+import {
+  appendStrokePoint,
+  clientToNormalized,
+  makeEditOpId,
+  normalizeStrokePoint,
+  strokePointDistance,
+  type EditOp,
+  type StrokePoint,
+} from "@/lib/image-edit";
+import { buildBlurCanvas, buildBlurMask } from "@/lib/image-edit-renderer";
 
+type StrokeConfig =
+  | { mode: "draw"; color: string; widthNorm: number; radiusNorm: number }
+  | { mode: "blur"; color: string; widthNorm: number; radiusNorm: number };
+
+/**
+ * Интерактивный слой активной кисти. Рисует ТОЛЬКО текущий (live) штрих:
+ * сохранённые ops всегда отображает PreviewCanvas, поэтому рисунок не пропадает
+ * после «Готово» и в crop-режиме.
+ */
 export function BrushLayer({
-  ops,
   mode,
   color,
   brushSize,
+  stageWidth,
   active,
+  getSnapshot,
   onCommit,
-  widthPx,
 }: {
-  ops: EditOp[];
   mode: "draw" | "blur";
   color: string;
   brushSize: number;
+  /** CSS-ширина области изображения (для перевода толщины в normalized). */
+  stageWidth: number;
   active: boolean;
+  /** Снимок текущего состояния (изображение + сохранённые ops) для live-blur. */
+  getSnapshot: () => HTMLCanvasElement | null;
   onCommit: (op: EditOp) => void;
-  widthPx: number;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const drawingRef = useRef(false);
-  const strokeRef = useRef<StrokePoint[]>([]);
-  const [live, setLive] = useState<StrokePoint[]>([]);
+  const pointsRef = useRef<StrokePoint[]>([]);
+  const rafRef = useRef<number | null>(null);
+  const renderedCountRef = useRef(0);
+  const configRef = useRef<StrokeConfig | null>(null);
+  const rectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(null);
+  const blurredSnapshotRef = useRef<HTMLCanvasElement | null>(null);
 
-  const redraw = (livePts: StrokePoint[]) => {
+  const syncCanvasSize = () => {
     const canvas = canvasRef.current;
     const root = rootRef.current;
-    if (!canvas || !root) return;
+    if (!canvas || !root) return false;
     const box = root.getBoundingClientRect();
-    const w = Math.max(1, Math.round(box.width));
-    const h = Math.max(1, Math.round(box.height));
+    if (box.width <= 0 || box.height <= 0) return false;
+    const dpr = Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 2);
+    const maxSide = 2048;
+    let w = box.width * dpr;
+    let h = box.height * dpr;
+    const scale = Math.min(1, maxSide / Math.max(w, h));
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
+      renderedCountRef.current = 0;
     }
+    return true;
+  };
+
+  const clearLive = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
-    const baseW = widthPx > 0 ? widthPx : w;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+  };
 
-    const paint = (op: EditOp, lw: number[]) => {
-      if (op.kind === "draw") {
-        ctx.save();
-        ctx.strokeStyle = op.color;
-        ctx.fillStyle = op.color;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        ctx.lineWidth = Math.max(1, op.widthNorm * baseW);
-        const pts = op.points.map((p) => ({ x: p.x * w, y: p.y * h }));
-        if (pts.length === 1) {
-          ctx.beginPath();
-          ctx.arc(pts[0].x, pts[0].y, ctx.lineWidth / 2, 0, Math.PI * 2);
-          ctx.fill();
-        } else if (pts.length > 1) {
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x, pts[0].y);
-          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-          ctx.stroke();
-        }
-        ctx.restore();
-      } else {
-        const r = Math.max(2, op.radiusNorm * baseW);
-        ctx.save();
-        for (const p of op.points) {
-          const cx = p.x * w;
-          const cy = p.y * h;
-          const g = ctx.createRadialGradient(cx, cy, r * 0.2, cx, cy, r);
-          g.addColorStop(0, "rgba(255,255,255,0.35)");
-          g.addColorStop(1, "rgba(255,255,255,0)");
-          ctx.fillStyle = g;
-          ctx.beginPath();
-          ctx.arc(cx, cy, r, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
-      }
-    };
+  const renderFrame = () => {
+    rafRef.current = null;
+    if (!syncCanvasSize()) return;
+    const canvas = canvasRef.current;
+    const cfg = configRef.current;
+    const pts = pointsRef.current;
+    if (!canvas || !cfg || pts.length === 0) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
 
-    for (const op of ops) paint(op, []);
-    if (livePts.length > 0) {
-      const widthNorm = baseW > 0 ? brushSize / baseW : 0.02;
-      if (mode === "draw") {
-        paint({ kind: "draw", points: livePts, color, widthNorm }, []);
-      } else {
-        paint({ kind: "blur", points: livePts, radiusNorm: widthNorm }, []);
+    if (cfg.mode === "draw") {
+      // Инкрементально: уже нарисованное не перерисовываем, только новые сегменты.
+      ctx.save();
+      ctx.globalCompositeOperation = "source-over";
+      ctx.strokeStyle = cfg.color;
+      ctx.fillStyle = cfg.color;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      const lineWidth = Math.max(1, cfg.widthNorm * w);
+      ctx.lineWidth = lineWidth;
+      let idx = renderedCountRef.current;
+      if (idx === 0) {
+        const p0 = pts[0];
+        ctx.beginPath();
+        ctx.arc(p0.x * w, p0.y * h, lineWidth / 2, 0, Math.PI * 2);
+        ctx.fill();
+        idx = 1;
       }
+      if (pts.length > idx) {
+        const start = Math.max(0, idx - 1);
+        ctx.beginPath();
+        ctx.moveTo(pts[start].x * w, pts[start].y * h);
+        for (let i = idx; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x * w, pts[i].y * h);
+        }
+        ctx.stroke();
+        idx = pts.length;
+      }
+      renderedCountRef.current = idx;
+      ctx.restore();
+      return;
     }
+
+    // Live-blur: кешированный размытый снимок + маска только активного штриха.
+    const blurred = blurredSnapshotRef.current;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, w, h);
+    if (blurred) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(blurred, 0, 0, w, h);
+      const mask = buildBlurMask(w, h, pts, cfg.radiusNorm * w);
+      ctx.globalCompositeOperation = "destination-in";
+      ctx.drawImage(mask, 0, 0, mask.width, mask.height, 0, 0, w, h);
+    }
+    ctx.restore();
+  };
+
+  const scheduleFrame = () => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      renderFrame();
+    });
   };
 
   useEffect(() => {
-    redraw(live);
-  }, [ops, live, color, brushSize, mode]);
-
-  useEffect(() => {
+    syncCanvasSize();
     const root = rootRef.current;
     if (!root || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => redraw(strokeRef.current));
+    const ro = new ResizeObserver(() => {
+      const hadPoints = pointsRef.current.length > 0;
+      syncCanvasSize();
+      if (hadPoints) {
+        renderedCountRef.current = 0;
+        if (configRef.current?.mode === "draw") clearLive();
+        scheduleFrame();
+      }
+    });
     ro.observe(root);
-    return () => ro.disconnect();
-  }, []);
-
-  const pointFrom = (e: React.PointerEvent): StrokePoint | null => {
-    const root = rootRef.current;
-    if (!root) return null;
-    const box = root.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) return null;
-    return {
-      x: Math.min(1, Math.max(0, (e.clientX - box.left) / box.width)),
-      y: Math.min(1, Math.max(0, (e.clientY - box.top) / box.height)),
+    return () => {
+      ro.disconnect();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (!active) return;
     e.stopPropagation();
     e.preventDefault();
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-    const p = pointFrom(e);
+    const root = rootRef.current;
+    if (!root) return;
+    const box = root.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    const p = clientToNormalized(e.clientX, e.clientY, box);
     if (!p) return;
+
+    const norm = Math.max(0.002, brushSize / Math.max(1, stageWidth || box.width));
+    const cfg: StrokeConfig = {
+      mode,
+      color,
+      widthNorm: norm,
+      radiusNorm: Math.max(0.01, norm * 2),
+    };
+    configRef.current = cfg;
+    rectRef.current = { left: box.left, top: box.top, width: box.width, height: box.height };
+    pointsRef.current = [p];
+    renderedCountRef.current = 0;
     drawingRef.current = true;
-    strokeRef.current = [p];
-    setLive([p]);
+
+    syncCanvasSize();
+    clearLive();
+    if (mode === "blur") {
+      // Тот же buildBlurCanvas и тот же коэффициент, что в превью/экспорте.
+      // Источник — blurSource без blur-эффекта, поэтому повторные мазки
+      // проявляют идентичные пиксели без накопления.
+      const snapshot = getSnapshot();
+      blurredSnapshotRef.current = snapshot ? buildBlurCanvas(snapshot) : null;
+    } else {
+      blurredSnapshotRef.current = null;
+    }
+    scheduleFrame();
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
     if (!active || !drawingRef.current) return;
-    const p = pointFrom(e);
-    if (!p) return;
-    strokeRef.current = [...strokeRef.current, p];
-    const pts = strokeRef.current;
-    setLive(pts.length > 240 ? pts.slice(pts.length - 240) : pts);
+    e.stopPropagation();
+    const native = e.nativeEvent as PointerEvent;
+    let events: PointerEvent[] = [];
+    try {
+      if (typeof native.getCoalescedEvents === "function") {
+        events = native.getCoalescedEvents();
+      }
+    } catch {
+      events = [];
+    }
+    if (!events || events.length === 0) events = [native];
+
+    const rect = rectRef.current ?? rootRef.current?.getBoundingClientRect() ?? null;
+    if (!rect) return;
+    let changed = false;
+    for (const ev of events) {
+      const p = clientToNormalized(ev.clientX, ev.clientY, rect);
+      if (p && appendStrokePoint(pointsRef.current, p)) changed = true;
+    }
+    if (changed) scheduleFrame();
   };
 
   const finish = (e: React.PointerEvent) => {
     if (!active || !drawingRef.current) return;
+    const cfg = configRef.current;
+    const rect = rectRef.current ?? rootRef.current?.getBoundingClientRect() ?? null;
+
+    // Учитываем последнюю позицию pointerup, чтобы не потерять хвост штриха.
+    if (e.type === "pointerup" && rect) {
+      const tail = clientToNormalized(e.clientX, e.clientY, rect);
+      if (tail) {
+        const last = pointsRef.current[pointsRef.current.length - 1];
+        const normalizedTail = normalizeStrokePoint(tail);
+        if (!last || strokePointDistance(last, normalizedTail) > 1e-6) {
+          pointsRef.current.push(normalizedTail);
+        }
+      }
+    }
+
     drawingRef.current = false;
-    const pts = strokeRef.current;
-    strokeRef.current = [];
-    setLive([]);
-    if (pts.length === 0) return;
-    const box = rootRef.current?.getBoundingClientRect();
-    const nodeWidth = widthPx > 0 ? widthPx : box?.width ?? 1;
-    const norm = Math.max(0.002, brushSize / Math.max(1, nodeWidth));
-    if (mode === "draw") {
-      onCommit({ kind: "draw", points: pts, color, widthNorm: norm });
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    const pts = pointsRef.current;
+    pointsRef.current = [];
+    renderedCountRef.current = 0;
+    configRef.current = null;
+    rectRef.current = null;
+    blurredSnapshotRef.current = null;
+
+    if (!cfg || pts.length === 0) {
+      clearLive();
+      return;
+    }
+
+    clearLive();
+    if (cfg.mode === "draw") {
+      onCommit({
+        id: makeEditOpId(),
+        kind: "draw",
+        points: pts,
+        color: cfg.color,
+        widthNorm: cfg.widthNorm,
+      });
     } else {
-      onCommit({ kind: "blur", points: pts, radiusNorm: Math.max(0.01, norm * 2) });
+      onCommit({
+        id: makeEditOpId(),
+        kind: "blur",
+        points: pts,
+        radiusNorm: cfg.radiusNorm,
+      });
     }
   };
 
   return (
     <div
       ref={rootRef}
-      className="absolute inset-0 z-20"
+      className="absolute inset-0 z-30"
       style={{ touchAction: active ? "none" : "auto", pointerEvents: active ? "auto" : "none" }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}

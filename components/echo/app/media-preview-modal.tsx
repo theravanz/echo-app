@@ -32,7 +32,12 @@ import {
   computeAnchoredPopover,
   type AnchoredPopoverLayout,
 } from "@/lib/anchored-popover";
-import type { EditedMediaItem, EditState, ImageQuality } from "@/lib/image-edit";
+import {
+  createEmptyEditState,
+  type EditedMediaItem,
+  type EditState,
+  type ImageQuality,
+} from "@/lib/image-edit";
 import { measureVideoFile, renderEditedImage } from "@/lib/image-edit-canvas";
 import { EditorStage } from "./media-editor/editor-stage";
 import { MediaPicker } from "./media-picker";
@@ -59,7 +64,7 @@ const EMOJI_PICKER_SIZE = { width: 340, height: 420 } as const;
 const CAPTION_EMOJI_TABS = ["emoji"] as const;
 
 function emptyEdit(): EditState {
-  return { crop: null, rotation: 0, ops: [] };
+  return createEmptyEditState();
 }
 
 function hasAnyEdit(state: EditState | undefined): boolean {

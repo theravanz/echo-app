@@ -1,10 +1,17 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DraftMedia } from "@/lib/media-drafts";
-import type { EditState, NormalizedRect } from "@/lib/image-edit";
+import {
+  appendEditOp,
+  computeStageRect,
+  isBlurStrokeCovered,
+  type EditState,
+  type NormalizedRect,
+} from "@/lib/image-edit";
 import { CropLayer } from "./crop-layer";
 import { BrushLayer } from "./brush-layer";
+import { PreviewCanvas, type PreviewCanvasHandle } from "./preview-canvas";
 
 export function EditorStage({
   draft,
@@ -24,6 +31,7 @@ export function EditorStage({
   onEditChange: (updater: (prev: EditState) => EditState) => void;
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<PreviewCanvasHandle>(null);
   const [box, setBox] = useState({ w: 0, h: 0 });
 
   useEffect(() => {
@@ -41,59 +49,62 @@ export function EditorStage({
   }, []);
 
   const rotation = edit.rotation;
-  const swapped = rotation === 90 || rotation === 270;
   const baseW = draft.width > 0 ? draft.width : 4;
   const baseH = draft.height > 0 ? draft.height : 3;
-  const rotatedW = swapped ? baseH : baseW;
-  const rotatedH = swapped ? baseW : baseH;
 
-  const display = useMemo(() => {
-    if (box.w <= 0 || box.h <= 0) return { w: 0, h: 0 };
-    const scale = Math.min(box.w / rotatedW, box.h / rotatedH, 4);
-    return { w: Math.max(1, rotatedW * scale), h: Math.max(1, rotatedH * scale) };
-  }, [box.w, box.h, rotatedW, rotatedH]);
+  // Единая геометрия stage для изображения, оверлеев и координат кисти:
+  // прямоугольник уже повёрнутого изображения (без независимых CSS-трансформаций).
+  const stageRect = useMemo(
+    () => computeStageRect({ w: box.w, h: box.h }, { w: baseW, h: baseH }, rotation),
+    [box.w, box.h, baseW, baseH, rotation],
+  );
 
-  const imageStyle: React.CSSProperties = {
-    transform: `rotate(${rotation}deg)`,
+  const getSnapshot = useCallback(
+    () => previewRef.current?.getBlurSource() ?? previewRef.current?.getCanvas() ?? null,
+    [],
+  );
+
+  const rectStyle: React.CSSProperties = {
+    left: stageRect.x,
+    top: stageRect.y,
+    width: stageRect.w,
+    height: stageRect.h,
   };
 
-  const tool = activeTool === "crop" ? "crop" : activeTool === "draw" || activeTool === "blur" ? brushMode : "none";
-
   return (
-    <div ref={stageRef} className="relative w-full h-full flex items-center justify-center overflow-hidden">
+    <div ref={stageRef} className="relative w-full h-full overflow-hidden">
       {draft.kind === "video" ? (
-        <div
-          className="relative rounded-lg overflow-hidden bg-black"
-          style={{ width: display.w || undefined, height: display.h || undefined, maxWidth: "100%", maxHeight: "100%" }}
-        >
-          <video
-            src={draft.previewUrl}
-            preload="metadata"
-            muted
-            playsInline
-            className="w-full h-full object-contain pointer-events-none"
-          />
-          <div className="absolute inset-0 flex items-center justify-center bg-black/25">
-            <div className="w-12 h-12 rounded-full bg-white/90 flex items-center justify-center text-black text-lg">▶</div>
+        stageRect.w > 0 && (
+          <div
+            className="absolute rounded-lg overflow-hidden bg-black"
+            style={rectStyle}
+          >
+            <video
+              src={draft.previewUrl}
+              preload="metadata"
+              muted
+              playsInline
+              className="w-full h-full object-contain pointer-events-none"
+            />
+            <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+              <div className="w-12 h-12 rounded-full bg-white/90 flex items-center justify-center text-black text-lg">▶</div>
+            </div>
+            {draft.durationMs ? (
+              <span className="absolute bottom-2 right-2 text-[11px] px-1.5 py-0.5 rounded bg-black/60 text-white tabular-nums">
+                {Math.floor(draft.durationMs / 60000)}:{String(Math.floor((draft.durationMs % 60000) / 1000)).padStart(2, "0")}
+              </span>
+            ) : null}
           </div>
-          {draft.durationMs ? (
-            <span className="absolute bottom-2 right-2 text-[11px] px-1.5 py-0.5 rounded bg-black/60 text-white tabular-nums">
-              {Math.floor(draft.durationMs / 60000)}:{String(Math.floor((draft.durationMs % 60000) / 1000)).padStart(2, "0")}
-            </span>
-          ) : null}
-        </div>
-      ) : display.w > 0 ? (
-        <div
-          className="relative shrink-0 select-none"
-          style={{ width: display.w, height: display.h }}
-        >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={draft.previewUrl}
-            alt={draft.fileName}
-            draggable={false}
-            className="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
-            style={imageStyle}
+        )
+      ) : stageRect.w > 0 ? (
+        <div className="absolute shrink-0 select-none" style={rectStyle}>
+          {/* Изображение + постоянный слой сохранённых правок: всегда смонтирован. */}
+          <PreviewCanvas
+            ref={previewRef}
+            url={draft.previewUrl}
+            imageWidth={baseW}
+            imageHeight={baseH}
+            edit={edit}
           />
 
           {activeTool === "crop" && (
@@ -107,14 +118,29 @@ export function EditorStage({
 
           {(activeTool === "draw" || activeTool === "blur") && (
             <BrushLayer
-              ops={edit.ops}
               mode={brushMode}
               color={color}
               brushSize={brushSize}
-              active={tool === "draw" || tool === "blur"}
-              widthPx={display.w}
+              stageWidth={stageRect.w}
+              active
+              getSnapshot={getSnapshot}
               onCommit={(op) =>
-                onEditChange((prev) => ({ ...prev, ops: [...prev.ops, op] }))
+                onEditChange((prev) => {
+                  // Повторный проход blur строго поверх уже заблюренной области
+                  // (без промежуточных draw) не создаёт холостой шаг Undo.
+                  if (
+                    op.kind === "blur" &&
+                    isBlurStrokeCovered(
+                      prev.ops,
+                      op.points,
+                      op.radiusNorm,
+                      stageRect.w > 0 ? stageRect.h / stageRect.w : 1,
+                    )
+                  ) {
+                    return prev;
+                  }
+                  return { ...prev, ops: appendEditOp(prev.ops, op) };
+                })
               }
             />
           )}

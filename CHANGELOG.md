@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Fixed — Canvas editor: brush bugs, persistent edits and real blur
+
+- **Unified editor geometry and state v2** (`lib/image-edit.ts`, `components/echo/app/media-editor/editor-stage.tsx`, `components/echo/app/media-editor/preview-canvas.tsx`, `components/echo/app/media-preview-modal.tsx`):
+  - `EditState` is now `version: 2` with a single ordered `EditOp[]` (ops carry stable `id`s); added pure helpers `createEmptyEditState`, `computeStageRect`, `clientToNormalized`, `previewSize`, `blurTargetSize`, `blurStackRadius`;
+  - the stage renders through one geometry rectangle for the rotated image and all overlays; the rotated image is drawn in the same canvas as saved ops instead of independent CSS rotations, so 90°/180°/270° and crop coordinates match the export pipeline;
+  - export order is now `decode → rotate → ops → crop → resize → encode`, while preview shows the full rotated image with saved ops under the crop overlay.
+- **Brush «snake» and point loss fixed** (`components/echo/app/media-editor/brush-layer.tsx`):
+  - removed the 240-point `slice()`; all significant points are kept, coalesced pointer events are consumed, near-duplicate points are filtered by a normalized distance threshold, and the final pointerup position is appended so stroke tails are not lost;
+  - pointer moves no longer update React state: points live in refs and frames are drawn via `requestAnimationFrame`; live draw rendering is incremental (only new segments are drawn), while live blur caches a blurred snapshot and rebuilds only the active stroke mask.
+- **Persistent edits after «Готово» and in crop** (`components/echo/app/media-editor/preview-canvas.tsx`, `editor-stage.tsx`):
+  - added `PreviewCanvas`, a permanent layer that always renders the image plus all saved draw/blur ops independently of `activeTool`; `BrushLayer` now only handles the interactive live stroke and is conditionally mounted for pointer input;
+  - layer order: image + saved ops → crop overlay → interactive brush input, so «Готово» and switching to crop never unmount saved edits.
+- **Smooth Telegram-like blur without `ctx.filter`/`backdrop-filter`** (`lib/stack-blur.ts`, `lib/image-edit-renderer.ts`, `lib/image-edit-canvas.ts`):
+  - added a pure-JS fast StackBlur (`stackBlurRGBA`, separable triangular kernel via prefix sums, O(n) per channel, alpha preserved) so it works in Safari/WKWebView and is covered by node tests;
+  - `buildBlurCanvas` downscales the source only ~3–4× to a 280–360 px working long side, runs StackBlur with radius 18–24 proportional to the working size, then upscales back with high-quality smoothing — smooth «creamy» blur without the square interpolation grid of extreme downscaling;
+  - preview, live brush and export share the same `buildBlurCanvas`; blur is non-cumulative: a separate `blurSource` (base + draw ops, no blur) feeds a single cached `blurredSnapshot`, so repeated strokes reveal the exact same pixels without haze or extra blur;
+  - mask strokes are 100% opaque in the body (`globalAlpha = 1`, black) with a soft edge via the same-color `shadowBlur` (no `ctx.filter`); a single mask path per stroke is composited via `destination-in`;
+  - ops are applied sequentially, so blur before/after drawing respects insertion order; preview is capped at 1600 px on the long side, export runs at working resolution.
+- **Smart blur history / Undo** (`lib/image-edit.ts`, `components/echo/app/media-editor/editor-stage.tsx`):
+  - `appendEditOp` merges consecutive same-radius blur strokes (until the next draw) into one op with separate sub-strokes (`strokes`), so repeated passes do not consume extra Undo steps and no connecting line appears between distant strokes;
+  - `isBlurStrokeCovered` skips a blur stroke whose every point is already covered by the existing blur mask after the last draw, creating no idle history entry.
+- **Tests** (`tests/image-edit.test.mjs`): added 14 node tests covering EditState v2/op ids, stage geometry and rotation, client→normalized mapping, preview sizing, rotate→ops→crop coordinates, stroke threshold/normalization, >2000-point stroke preservation, StackBlur homogeneous/alpha/edge smoothing, blur working-size/radius parameters, blur op merging and covered-stroke detection.
+- **Verification:** `pnpm test` 192/192 and `npx tsc --noEmit` pass. Manual QA matrix (iOS Safari/WKWebView, Android WebView, desktop browsers, long strokes, 12+ MP blur memory) remains pending.
+
 ### Fixed — Documents and legacy photo files routing
 
 - **Explicit document flag** (`lib/files.ts`, `hooks/echo/types.ts`, `lib/image-edit.ts`, `components/echo/app/chat-input.tsx`, `components/echo/app/attachment-sheet.tsx`, `components/echo/app/media-preview-modal.tsx`, `components/echo/app/chat-area.tsx`):
