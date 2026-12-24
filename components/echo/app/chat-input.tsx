@@ -5,6 +5,7 @@ import { motion, AnimatePresence, useDragControls } from "framer-motion";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { MediaPicker } from "./media-picker";
+import { AttachmentMenu } from "./attachment-menu";
 import { messagePreview } from "@/lib/utils";
 import {
   TbSend as Send,
@@ -57,15 +58,18 @@ interface ChatInputProps {
   onToggleFullPicker: () => void;
   onSendVoice?: (blob: Blob, durationSec: number) => void;
   onSendFile?: (file: File) => void;
-  /** Этап 1: image/* из скрепки открывает редактор (позже — шторка/меню). */
-  onImageSelected?: (file: File) => void;
+  /** Desktop-меню «Фото или видео» / fallback-пикер → черновики → редактор. */
+  onMediaFilesSelected?: (files: File[]) => void;
+  /** Mobile (< 768px): скрепка открывает AttachmentSheet. */
+  onOpenAttachmentSheet?: () => void;
   /** Имя автора reply в группе (в DM достаточно названия чата). */
   resolveReplySenderName?: (senderId: string) => string;
 }
 
 export function ChatInput({
   newMessage, setNewMessage, replyingTo, setReplyingTo, editingMessage, setEditingMessage,
-  onSend, selectedChat, user, isMobile, textareaRef, isFullPickerOpen, onToggleFullPicker, onSendVoice, onSendFile, onImageSelected,
+  onSend, selectedChat, user, isMobile, textareaRef, isFullPickerOpen, onToggleFullPicker, onSendVoice, onSendFile,
+  onMediaFilesSelected, onOpenAttachmentSheet,
   resolveReplySenderName,
 }: ChatInputProps) {
   const localTextareaRef = useRef<HTMLTextAreaElement>(null);
@@ -187,7 +191,45 @@ export function ChatInput({
   const onSendVoiceRef = useRef(onSendVoice);
   const movedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const mediaInputRef = useRef<HTMLInputElement>(null);
+  const attachmentAnchorRef = useRef<HTMLDivElement>(null);
+  const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
+  const attachmentHoverOpenedRef = useRef(false);
   useEffect(() => { onSendVoiceRef.current = onSendVoice; }, [onSendVoice]);
+
+  // Desktop: меню скрепки (клик/наведение). Mobile: нижняя шторка.
+  const openAttachmentMenuByHover = () => {
+    if (isMobile || attachmentMenuOpen) return;
+    attachmentHoverOpenedRef.current = true;
+    setAttachmentMenuOpen(true);
+  };
+  const closeAttachmentMenuByLeave = () => {
+    if (isMobile) return;
+    attachmentHoverOpenedRef.current = false;
+    setAttachmentMenuOpen(false);
+  };
+  const handlePaperclipClick = () => {
+    if (isMobile) {
+      setAttachmentMenuOpen(false);
+      onOpenAttachmentSheet?.();
+      return;
+    }
+    // Если меню открылось по наведению, первый клик оставляет его открытым.
+    if (attachmentHoverOpenedRef.current) {
+      attachmentHoverOpenedRef.current = false;
+      setAttachmentMenuOpen(true);
+      return;
+    }
+    setAttachmentMenuOpen((open) => !open);
+  };
+  const closeAttachmentMenu = (restoreFocus?: boolean) => {
+    attachmentHoverOpenedRef.current = false;
+    setAttachmentMenuOpen(false);
+    if (restoreFocus) {
+      const trigger = attachmentAnchorRef.current?.querySelector<HTMLButtonElement>("[data-attachment-trigger]");
+      trigger?.focus();
+    }
+  };
 
   const buzz = (ms: number) => { try { navigator.vibrate?.(ms); } catch {} };
 
@@ -584,28 +626,60 @@ export function ChatInput({
                 className="flex items-center gap-0.5"
               >
                 <input
+                  ref={mediaInputRef}
+                  type="file"
+                  accept="image/*,video/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    e.currentTarget.value = "";
+                    if (files.length) onMediaFilesSelected?.(files);
+                  }}
+                />
+                <input
                   ref={fileInputRef}
                   type="file"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f && f.type.toLowerCase().startsWith("image/") && onImageSelected) {
-                      onImageSelected(f);
-                    } else if (f) {
-                      onSendFile?.(f);
-                    }
                     e.currentTarget.value = ""; // сброс — повторный выбор того же файла тоже сработает
+                    if (f) onSendFile?.(f);
                   }}
                 />
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Прикрепить файл (до 10 МБ)"
-                  className="w-9 h-9 md:w-10 md:h-10 rounded-xl text-zinc-500 hover:text-primary hover:bg-primary/10 transition-colors"
+                <div
+                  ref={attachmentAnchorRef}
+                  className="relative flex items-center"
+                  onMouseEnter={openAttachmentMenuByHover}
+                  onMouseLeave={closeAttachmentMenuByLeave}
                 >
-                  <Paperclip className="w-[18px] h-[18px]" />
-                </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    data-attachment-trigger
+                    aria-haspopup={isMobile ? undefined : "menu"}
+                    aria-expanded={isMobile ? undefined : attachmentMenuOpen}
+                    onClick={handlePaperclipClick}
+                    title={isMobile ? "Вложения" : "Прикрепить (фото, видео или файл до 10 МБ)"}
+                    className={cn(
+                      "w-9 h-9 md:w-10 md:h-10 rounded-xl transition-colors",
+                      attachmentMenuOpen
+                        ? "text-primary bg-primary/10"
+                        : "text-zinc-500 hover:text-primary hover:bg-primary/10",
+                    )}
+                  >
+                    <Paperclip className="w-[18px] h-[18px]" />
+                  </Button>
+                  {!isMobile && (
+                    <AttachmentMenu
+                      open={attachmentMenuOpen}
+                      onClose={closeAttachmentMenu}
+                      onPickMedia={() => mediaInputRef.current?.click()}
+                      onPickFile={() => fileInputRef.current?.click()}
+                      anchorRef={attachmentAnchorRef}
+                    />
+                  )}
+                </div>
 
                 <div
                   className="relative"

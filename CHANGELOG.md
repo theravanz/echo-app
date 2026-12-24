@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+### Added — Photo editor Stage 3: Android MediaStore gallery bridge
+
+- **Native gallery commands** (`src-tauri/src/media_gallery.rs`, `src-tauri/src/lib.rs`):
+  - registered `list_recent_media(limit, offset)`, `read_media_asset(id)` and `request_media_permission()` with the spec DTOs (`MediaAsset`, `MediaPage`, `MediaAssetContent`, `GalleryError`, `PermissionState`);
+  - clamped `limit` to `1..=100` (default 30) and `offset` to `u32::MAX / 2`; parsed Kotlin JSON envelopes (`{"ok":true,"data":…}` / `{"ok":false,"error":{code,message}}`) with error-code normalisation;
+  - Android JNI facade takes `JavaVM` + `GlobalRef` on the UI thread via `with_webview`/`jni_handle().exec` and calls `MainActivity` methods on a blocking thread with 15 s handle / 75 s call timeouts; iOS returns `unsupported` until Stage 4, desktop/other platforms also return `unsupported`; 11 Rust unit tests.
+- **MediaStore implementation** (`src-tauri/gen/android/app/src/main/java/com/theravanz/echo_tauri/media/EchoMediaStore.kt`):
+  - permission matrix (API 33+: `READ_MEDIA_IMAGES` + `READ_MEDIA_VIDEO`; API 34+: `READ_MEDIA_VISUAL_USER_SELECTED` → `limited`; API ≤32: `READ_EXTERNAL_STORAGE`), persisted state, system request on the UI thread with a 60 s timeout and fallback to app settings after permanent denial;
+  - queries photos/videos (`media_type = 1 OR media_type = 3`, `_size > 0`) sorted by `DATE_ADDED DESC, _ID DESC` with `limit + 1` pagination (query args on API 30+, legacy `LIMIT/OFFSET` otherwise); normalises dimensions for EXIF orientations 90°/270° and skips rows with unresolved dimensions;
+  - 256×256 JPEG thumbnails on a worker pool with LRU caches and the shared 1×1 `#27272a` PNG placeholder; `read_media_asset` returns base64 images (24 MiB `too_large` cap) or atomically copies video into `cacheDir/echo-media-pick/<sha1>.<ext>`; stale cache entries older than 24 h are cleaned in the background.
+- **Android integration** (`MainActivity.kt`, `AndroidManifest.xml`):
+  - added JNI entry points `echoMediaList`, `echoMediaRead`, `echoMediaRequestPermission`, forwarded `onRequestPermissionsResult`, initialised `EchoMediaStore` in `onCreate`, and declared `READ_MEDIA_VISUAL_USER_SELECTED`.
+- **Frontend switch** (`lib/gallery.ts`, `hooks/echo/use-media-drafts.ts`):
+  - native provider is selected only in the Android Tauri runtime; iOS/desktop stay on the fallback provider; a missing command (`unsupported`, e.g. OTA mismatch) falls back automatically; unified placeholder thumbnail, `GalleryError` mapping and `galleryErrorUiMessage`, 20 s first-page cache invalidation after `read_media_asset`, and `getGalleryProviderForAsset` so `local:*` assets are always read from memory;
+  - `read_media_asset` results are materialised into `File`s (base64 images, or video read from AppCache and removed afterwards).
+- **Tests:** added `EchoMediaStoreTest.kt` (9 Kotlin unit tests: id parse/build, query args, EXIF orientation swap, `has_more` from `limit + 1`).
+- **Verification:** `cargo test` 39/39, `cargo check --target aarch64-linux-android --lib`, `cargo check --target aarch64-apple-ios --lib`, `./gradlew :app:testUniversalDebugUnitTest` (9/9), `pnpm test` 158/158 and `npx tsc --noEmit` pass. On-device QA (permission states, pagination, thumbnails, original reads on API 29–34) remains pending.
+
+### Added — Photo editor Stage 2: AttachmentSheet, attachment menu, drag&drop/paste and draft pipeline
+
+- **Media draft primitives** (`lib/media-drafts.ts`, `tests/media-drafts.test.mjs`):
+  - added shared `FILE_MIME_BY_EXT`/`inferMimeFromName`/`resolveFileMime`/`isMediaMime`, `partitionMediaFiles`, `appendDrafts` (order preserved, dedupe by `assetId`, 10-item cap, returns rejected/skipped without mutating input), `removeDraftById`, `getSelectionNumber` and `normalizeSelectionIds`; 9 node tests.
+- **Gallery contract and fallback provider** (`lib/gallery.ts`, `hooks/echo/use-recent-media.ts`):
+  - defined `GalleryProvider`, `MediaAsset`, `MediaPage`, `MediaAssetContent`, `GalleryError` and the in-memory fallback gallery (`local:*` ids, blob thumbnails, `addFallbackGalleryFiles`/`getFallbackMediaFile`/`clearFallbackGallery`), 20 s first-page cache and `normalizeGalleryError`;
+  - `useRecentMedia` implements 30-item infinite pagination, dedupe by id, `hasMore`/`nextOffset`, permission/error state and automatic fallback on `unsupported`.
+- **Draft store and input hooks** (`hooks/echo/use-media-drafts.ts`, `hooks/echo/use-image-paste.ts`):
+  - `useMediaDrafts` keeps a single ordered draft list for the sheet, menu, drag&drop, paste and `MediaPreviewModal`, measuring image/video dimensions and `editable` per file; `addFromAssetIds` reads originals via `read_media_asset`, handles the 10-item limit and `assetId` dedupe;
+  - `useImagePaste` captures image files from desktop Cmd/Ctrl+V.
+- **Attachment UI** (`components/echo/app/attachment-sheet.tsx`, `attachment-menu.tsx`, `components/echo/app/chat-input.tsx`):
+  - mobile (<768 px) paperclip opens a bottom sheet with Gallery/File tabs, camera tile, thumbnail grid with 1..10 selection badges, “Далее (N)”, infinite scroll, permission prompt/limited/denied/restricted states and fallback file picker CTA; media from the File tab goes to drafts, other files are sent unchanged;
+  - desktop paperclip opens a compact menu on hover/click with «Фото или видео» (image/video picker → drafts) and «Файл без сжатия»; `onImageSelected` was replaced by `onMediaFilesSelected`/`onOpenAttachmentSheet`.
+- **Chat and modal integration** (`components/echo/app/chat-area.tsx`, `media-preview-modal.tsx`, `hooks/echo/use-file-dragdrop.ts`):
+  - all inputs (menu, drag&drop, paste, sheet, camera) route through `routeIncomingFiles` into the shared draft store and open `MediaPreviewModal` with the target chat preserved; async results are discarded if the sheet/modal was closed meanwhile;
+  - `MediaPreviewModal` accepts extra photos via HTML5 drag&drop and the Tauri drag overlay, registers an Android back layer (`media-preview-modal`) closing menu/emoji/tool first, and reports removed drafts to the store;
+  - `useFileDragDrop` detects drops over the open modal (`overModal`), uses the shared extension→MIME table and drops verbose debug logging.
+- **Verification:** `pnpm test` 158/158 (including 9 Stage 2 tests) and `npx tsc --noEmit` pass; device QA for the sheet, scrolling and selection remains pending.
+
 ### Added — Photo editor Stage 1: adaptive ImageBubble, secure attachment loader and canvas editor
 
 - **Extended file metadata** (`lib/files.ts`, `hooks/echo/types.ts`):

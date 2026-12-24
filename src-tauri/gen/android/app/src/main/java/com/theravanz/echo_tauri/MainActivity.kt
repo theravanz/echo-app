@@ -12,6 +12,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
 import com.google.firebase.messaging.FirebaseMessaging
+import com.theravanz.echo_tauri.media.EchoMediaStore
 import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
@@ -31,6 +32,7 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         createNotificationChannel()
+        EchoMediaStore.init(applicationContext)
 
         // Восстанавливаем ранее сохранённый FCM-токен (переживает перезапуски,
         // когда onNewToken повторно не вызывается Firebase).
@@ -193,6 +195,30 @@ class MainActivity : TauriActivity() {
             Log.e("EchoNative", "echoOpenFileExternally failed", e)
             3
         }
+    }
+
+    /**
+     * JNI-точки входа моста галереи (`src-tauri/src/media_gallery.rs`).
+     * Вызываются из Rust на фоновом потоке (`spawn_blocking`); возвращают
+     * JSON-конверт `{"ok":true,"data":...}` / `{"ok":false,"error":{...}}`,
+     * исключения не бросают (вся логика в EchoMediaStore).
+     */
+    fun echoMediaList(limit: Int, offset: Int): String =
+        EchoMediaStore.list(this, limit, offset)
+
+    fun echoMediaRead(id: String): String =
+        EchoMediaStore.read(this, id)
+
+    fun echoMediaRequestPermission(): String =
+        EchoMediaStore.requestPermission(this)
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        EchoMediaStore.onPermissionResult(requestCode, grantResults)
     }
 
     /**

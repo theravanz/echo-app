@@ -29,12 +29,68 @@ export interface DraftMedia {
 
 export const MAX_MEDIA_BATCH = 10;
 
+/** Единая таблица расширений → MIME (drag&drop, диалоги, paste, классификация). */
+export const FILE_MIME_BY_EXT: Record<string, string> = {
+  // изображения
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  heic: "image/heic",
+  heif: "image/heif",
+  avif: "image/avif",
+  bmp: "image/bmp",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  svg: "image/svg+xml",
+  // видео
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  "3gp": "video/3gpp",
+  mpeg: "video/mpeg",
+  mpg: "video/mpeg",
+  // документы / аудио / прочее (для прежнего сценария отправки файлов)
+  pdf: "application/pdf",
+  zip: "application/zip",
+  txt: "text/plain",
+  md: "text/markdown",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  m4a: "audio/mp4",
+};
+
+export function inferMimeFromName(name: string | null | undefined): string {
+  if (!name) return "";
+  const clean = name.split(/[?#]/)[0];
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0) return "";
+  const ext = clean.slice(dot + 1).toLowerCase();
+  return FILE_MIME_BY_EXT[ext] ?? "";
+}
+
 export function isImageMime(mime: string | null | undefined): boolean {
   return Boolean(mime && mime.toLowerCase().startsWith("image/"));
 }
 
 export function isVideoMime(mime: string | null | undefined): boolean {
   return Boolean(mime && mime.toLowerCase().startsWith("video/"));
+}
+
+export function isMediaMime(mime: string | null | undefined): boolean {
+  return isImageMime(mime) || isVideoMime(mime);
+}
+
+/** MIME файла: объявленный, а при пустом — по расширению (drop из Photos.app и т.п.). */
+export function resolveFileMime(file: Pick<File, "name" | "type">): string {
+  const declared = (file.type || "").trim().toLowerCase();
+  if (declared) return declared;
+  return inferMimeFromName(file.name);
 }
 
 export function makeDraftId(): string {
@@ -53,7 +109,7 @@ export function createDraftFromFile(
   source: DraftSource = "file",
   extra: Partial<Pick<DraftMedia, "assetId" | "width" | "height" | "durationMs" | "kind" | "editable">> = {},
 ): DraftMedia {
-  const mime = file.type || "application/octet-stream";
+  const mime = resolveFileMime(file) || "application/octet-stream";
   return {
     draftId: makeDraftId(),
     source,
@@ -81,4 +137,93 @@ export function revokeDraftPreview(draft: Pick<DraftMedia, "previewUrl"> | null 
   } catch {
     /* ignore */
   }
+}
+
+export interface MediaFilePartition {
+  media: File[];
+  other: File[];
+}
+
+/** Разделить входящие файлы на медиа (image/video) и всё остальное, сохранив порядок. */
+export function partitionMediaFiles(files: File[]): MediaFilePartition {
+  const media: File[] = [];
+  const other: File[] = [];
+  for (const file of files) {
+    if (isMediaMime(resolveFileMime(file))) media.push(file);
+    else other.push(file);
+  }
+  return { media, other };
+}
+
+export interface AppendDraftsResult {
+  drafts: DraftMedia[];
+  added: DraftMedia[];
+  /** Не влезли в лимит MAX_MEDIA_BATCH (нужно отозвать previewUrl). */
+  rejected: DraftMedia[];
+  /** Дубликаты по assetId (нужно отозвать previewUrl). */
+  skipped: DraftMedia[];
+}
+
+/**
+ * Добавить черновики в конец списка (порядок = порядок выбора),
+ * с дедупликацией по assetId и лимитом MAX_MEDIA_BATCH.
+ * Чистая функция: входной массив не мутируется.
+ */
+export function appendDrafts(
+  prev: DraftMedia[],
+  incoming: DraftMedia[],
+  max: number = MAX_MEDIA_BATCH,
+): AppendDraftsResult {
+  const limit = Number.isFinite(max) && max >= 0 ? Math.floor(max) : MAX_MEDIA_BATCH;
+  const drafts = [...prev];
+  const added: DraftMedia[] = [];
+  const rejected: DraftMedia[] = [];
+  const skipped: DraftMedia[] = [];
+  const assetIds = new Set<string>();
+  for (const d of drafts) {
+    if (d.assetId) assetIds.add(d.assetId);
+  }
+  for (const d of incoming) {
+    if (d.assetId && assetIds.has(d.assetId)) {
+      skipped.push(d);
+      continue;
+    }
+    if (drafts.length >= limit) {
+      rejected.push(d);
+      continue;
+    }
+    drafts.push(d);
+    added.push(d);
+    if (d.assetId) assetIds.add(d.assetId);
+  }
+  return { drafts, added, rejected, skipped };
+}
+
+export function removeDraftById(
+  prev: DraftMedia[],
+  draftId: string,
+): { drafts: DraftMedia[]; removed: DraftMedia | null } {
+  const idx = prev.findIndex((d) => d.draftId === draftId);
+  if (idx < 0) return { drafts: prev, removed: null };
+  const removed = prev[idx];
+  const drafts = [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+  return { drafts, removed };
+}
+
+/** 1-based номер выбранного черновика (кружок 1, 2, 3…); 0 — не найден. */
+export function getSelectionNumber(drafts: DraftMedia[], draftId: string): number {
+  const idx = drafts.findIndex((d) => d.draftId === draftId);
+  return idx < 0 ? 0 : idx + 1;
+}
+
+/** Уникальные id в исходном порядке выбора. */
+export function normalizeSelectionIds(ids: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
 }

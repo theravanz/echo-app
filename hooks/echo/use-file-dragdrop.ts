@@ -3,11 +3,14 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { readFile } from "@tauri-apps/plugin-fs";
 import { toast } from "sonner";
+import { FILE_MIME_BY_EXT } from "@/lib/media-drafts";
 
 export interface DragState {
   active: boolean;
   overChatArea: boolean;
   overChatId: string | null;
+  /** Курсор над открытой модалкой редактора (drag&drop прямо в MediaPreviewModal). */
+  overModal: boolean;
 }
 
 // Один слушатель на процесс: повторные подписки (HMR/StrictMode) гасим
@@ -23,15 +26,21 @@ interface Options {
 const OPEN_DELAY_MS = 600;   // подержал файл на чате → открыли
 const HIT_INTERVAL_MS = 40;  // троттлинг hit-test (~25 Гц)
 
+// Расширенная таблица (heic/heif/avif/webm/m4v/mkv/…): drop из Photos.app
+// иногда приходит без MIME — тип определяем по расширению.
 const MIME_BY_EXT: Record<string, string> = {
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
-  webp: "image/webp", pdf: "application/pdf", zip: "application/zip",
-  txt: "text/plain", md: "text/markdown", mp4: "video/mp4",
-  mov: "video/quicktime", mp3: "audio/mpeg", wav: "audio/wav",
+  ...FILE_MIME_BY_EXT,
+  heic: "image/heic",
+  heif: "image/heif",
+  avif: "image/avif",
+  webm: "video/webm",
+  m4v: "video/mp4",
+  mkv: "video/x-matroska",
+  bmp: "image/bmp",
 };
 
 export function useFileDragDrop({ enabled, selectedChatId, onSendFiles, onOpenChat }: Options): DragState {
-  const [state, setState] = useState<DragState>({ active: false, overChatArea: false, overChatId: null });
+  const [state, setState] = useState<DragState>({ active: false, overChatArea: false, overChatId: null, overModal: false });
   const stateRef = useRef(state);
   const optsRef = useRef({ selectedChatId, onSendFiles, onOpenChat });
   optsRef.current = { selectedChatId, onSendFiles, onOpenChat };
@@ -42,16 +51,30 @@ export function useFileDragDrop({ enabled, selectedChatId, onSendFiles, onOpenCh
   // ГЕОМЕТРИЧЕСКИЙ hit-test. document.elementFromPoint во время нативной
   // drag-сессии WKWebView возвращает мусор — считаем по rect'ам напрямую.
   const hitTest = (cssX: number, cssY: number) => {
+    // Открытая модалка редактора перекрывает всё: drop в неё добавляет фото
+    // в текущий батч черновиков (onSendFiles → маршрутизация в chat-area).
+    const modalEl = document.querySelector<HTMLElement>("[data-media-dropzone]");
+    if (modalEl) {
+      const mr = modalEl.getBoundingClientRect();
+      if (cssX >= mr.left && cssX <= mr.right && cssY >= mr.top && cssY <= mr.bottom) {
+        return {
+          chatId: optsRef.current.selectedChatId,
+          inArea: true,
+          chatEl: null,
+          overModal: true,
+        };
+      }
+    }
     const els = document.querySelectorAll<HTMLElement>("[data-dropchat]");
     for (const el of els) {
       const r = el.getBoundingClientRect();
       if (cssX >= r.left && cssX <= r.right && cssY >= r.top && cssY <= r.bottom) {
-        return { chatId: el.getAttribute("data-dropchat"), inArea: false, chatEl: el };
+        return { chatId: el.getAttribute("data-dropchat"), inArea: false, chatEl: el, overModal: false };
       }
     }
     const ar = document.querySelector("[data-chatarea]")?.getBoundingClientRect();
     const inArea = !!ar && cssX >= ar.left && cssX <= ar.right && cssY >= ar.top && cssY <= ar.bottom;
-    return { chatId: null, inArea, chatEl: null };
+    return { chatId: null, inArea, chatEl: null, overModal: false };
   };
 
   // Подсветка чата — императивно: сайдбар не знает про drag-state
@@ -63,15 +86,11 @@ const markChat = useCallback((chatEl: Element | null) => {
 }, []);
 
   const applyHit = useCallback((cssX: number, cssY: number) => {
-    const { chatId, inArea, chatEl } = hitTest(cssX, cssY);
+    const { chatId, inArea, chatEl, overModal } = hitTest(cssX, cssY);
     markChat(chatId ? chatEl : null);
-    console.warn("[HIT]", Math.round(cssX), Math.round(cssY), "→",
-      chatId ?? (inArea ? "AREA" : "∅"),
-      "| live:", chatEl?.isConnected,
-      "| class:", (lastChatElRef.current as HTMLElement | null)?.classList.contains("drag-target"));
     const prev = stateRef.current;
-    if (prev.overChatId !== chatId || prev.overChatArea !== inArea) {
-      setFull({ ...prev, overChatId: chatId, overChatArea: inArea });
+    if (prev.overChatId !== chatId || prev.overChatArea !== inArea || prev.overModal !== overModal) {
+      setFull({ ...prev, overChatId: chatId, overChatArea: inArea, overModal });
     }
   }, [markChat]);
 
@@ -94,7 +113,7 @@ const markChat = useCallback((chatEl: Element | null) => {
 
     const reset = () => {
       markChat(null);
-      setFull({ active: false, overChatArea: false, overChatId: null });
+      setFull({ active: false, overChatArea: false, overChatId: null, overModal: false });
     };
 
     (async () => {
@@ -104,7 +123,7 @@ const markChat = useCallback((chatEl: Element | null) => {
           const p: any = event.payload;
           if (p.type === "enter" || p.type === "over") {
             if (!stateRef.current.active) {
-              setFull({ active: true, overChatArea: false, overChatId: null });
+              setFull({ active: true, overChatArea: false, overChatId: null, overModal: false });
             }
             // ВАЖНО: у over-событий в Tauri v2 НЕТ поля paths (paths только
             // у enter/drop). Гард p.paths?.length отсекал все over —

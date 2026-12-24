@@ -51,8 +51,10 @@ import { registerNavLayer } from "@/lib/back-nav";
 import { generateTempId } from "@/hooks/echo/use-network-queue";
 import { putOutboxBlob } from "@/lib/outbox-media";
 import { MediaPreviewModal } from "@/components/echo/app/media-preview-modal";
-import { createDraftFromFile, revokeDraftPreview, type DraftMedia } from "@/lib/media-drafts";
-import { canDecodeImage } from "@/lib/image-edit-canvas";
+import { AttachmentSheet } from "@/components/echo/app/attachment-sheet";
+import { useMediaDrafts } from "@/hooks/echo/use-media-drafts";
+import { useImagePaste } from "@/hooks/echo/use-image-paste";
+import { partitionMediaFiles, type DraftSource } from "@/lib/media-drafts";
 import type { EditedMediaItem } from "@/lib/image-edit";
 import { insertByCreatedAt } from "@/hooks/echo/use-messages";
 import { makeDeletedReplyTarget } from "@/hooks/echo/reply-targets";
@@ -1170,18 +1172,39 @@ export function ChatArea({
   }, [forwardTarget]);
 
 
-  const drag = useFileDragDrop({
-    enabled: !isMobile && !!user,
-    selectedChatId: selectedChat?.id ?? null,
-    onSendFiles: (files, chatId) => { for (const f of files) onSendFile(f, chatId); },
-    onOpenChat: (id) => onOpenChat?.(id),
-  });
-
   // ─── ФАЙЛЫ: upload-стейты + обработчики ───
   const [uploadStates, setUploadStates] = useState<Map<string, UploadUiState>>(new Map());
   const fileHandlesRef = useRef<Map<string, FileUploadHandle>>(new Map());
-  const [mediaDrafts, setMediaDrafts] = useState<DraftMedia[]>([]);
+  // Единый стор черновиков (drag&drop / Cmd+V / меню скрепки / шторка / редактор).
+  const {
+    drafts: mediaDrafts,
+    addFromFiles,
+    addFromAssetIds,
+    removeDraft: removeMediaDraft,
+    clear: clearMediaDrafts,
+  } = useMediaDrafts();
   const [mediaPreviewOpen, setMediaPreviewOpen] = useState(false);
+  const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
+  const mediaTargetChatIdRef = useRef<string | null>(null);
+  // Эпохи асинхронных пайплайнов: если шторку/редактор закрыли, пока читались
+  // файлы (read_media_asset / декодирование), результат не должен их открывать.
+  const mediaEpochRef = useRef(0);
+  const attachmentSheetSessionRef = useRef(0);
+
+  const openAttachmentSheet = useCallback(() => {
+    attachmentSheetSessionRef.current += 1;
+    setAttachmentSheetOpen(true);
+  }, []);
+
+  const closeAttachmentSheet = useCallback(() => {
+    attachmentSheetSessionRef.current += 1;
+    setAttachmentSheetOpen(false);
+  }, []);
+
+  // Ресайз через порог 768px: не переносим открытую шторку в desktop-UI.
+  useEffect(() => {
+    if (!isMobile) closeAttachmentSheet();
+  }, [isMobile, closeAttachmentSheet]);
 
   const otherPartyId = (selectedChat as any)?.other_user_id
     ?? (selectedChat as any)?.peer_id
@@ -1449,62 +1472,40 @@ export function ChatArea({
     fileHandlesRef.current.get(msg?.id)?.resume();
   }, []);
 
-  // ─── Фото-редактор (Этап 1: скрепка → image/* → MediaPreviewModal) ───
-  const openImagePreview = useCallback(async (file: File) => {
-    if (file.size > MAX_FILE_BYTES) {
-      toast.error(`Файл больше 10 МБ (${(file.size / 1048576).toFixed(1)} МБ)`);
+  // ─── ВЛОЖЕНИЯ (Этап 2): единый пайплайн черновиков ───
+  // Все точки входа (меню скрепки, drag&drop, Cmd+V, шторка, камера)
+  // сходятся в черновики → MediaPreviewModal; не-медиа уходят файлом как раньше.
+  const closeMediaPreview = useCallback((_reason?: string) => {
+    mediaEpochRef.current += 1;
+    setMediaPreviewOpen(false);
+    mediaTargetChatIdRef.current = null;
+    clearMediaDrafts();
+  }, [clearMediaDrafts]);
+
+  const routeIncomingFiles = async (
+    files: File[],
+    source: DraftSource,
+    targetChatId?: string,
+  ) => {
+    if (!files.length) return;
+    const epoch = mediaEpochRef.current;
+    const { media, other } = partitionMediaFiles(files);
+    for (const file of other) onSendFile(file, targetChatId);
+    if (!media.length) return;
+    const res = await addFromFiles(media, source);
+    if (epoch !== mediaEpochRef.current) {
+      // Редактор закрыли, пока готовились черновики — не воскрешаем его.
+      for (const d of res.added) removeMediaDraft(d.draftId);
       return;
     }
-    let width = 0;
-    let height = 0;
-    try {
-      if (typeof createImageBitmap === "function") {
-        const bmp = await createImageBitmap(file, { imageOrientation: "from-image" } as ImageBitmapOptions);
-        width = bmp.width;
-        height = bmp.height;
-        bmp.close?.();
-      }
-    } catch {
-      /* fallback ниже */
+    if (res.added.length > 0) {
+      mediaTargetChatIdRef.current = targetChatId ?? selectedChat?.id ?? null;
+      setMediaPreviewOpen(true);
     }
-    if (!width || !height) {
-      const url = URL.createObjectURL(file);
-      try {
-        const img = new Image();
-        img.src = url;
-        await img.decode().catch(() => {});
-        width = img.naturalWidth || 0;
-        height = img.naturalHeight || 0;
-      } catch {
-        /* ignore */
-      } finally {
-        try { URL.revokeObjectURL(url); } catch { /* ignore */ }
-      }
-    }
-    const editable = await canDecodeImage(file);
-    const draft = createDraftFromFile(file, "file", {
-      kind: "image",
-      width,
-      height,
-      editable,
-    });
-    setMediaDrafts((prev) => {
-      for (const d of prev) revokeDraftPreview(d);
-      return [draft];
-    });
-    setMediaPreviewOpen(true);
-  }, []);
-
-  const closeMediaPreview = useCallback((_reason?: string) => {
-    setMediaPreviewOpen(false);
-    setMediaDrafts((prev) => {
-      for (const d of prev) revokeDraftPreview(d);
-      return [];
-    });
-  }, []);
+  };
 
   const handleSendMediaResults = useCallback((results: EditedMediaItem[], caption: string) => {
-    const targetChatId = selectedChat?.id;
+    const targetChatId = mediaTargetChatIdRef.current ?? selectedChat?.id;
     results.forEach((item, index) => {
       const file = new File([item.blob], item.file_name, { type: item.mime });
       if (file.size > MAX_FILE_BYTES) {
@@ -1531,6 +1532,79 @@ export function ChatArea({
     closeMediaPreview("sent");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedChat?.id, closeMediaPreview]);
+
+  // Mobile-шторка: «Далее (N)» → читаем выбранные assetId → редактор.
+  const handleSheetNext = async (ids: string[]) => {
+    if (!ids.length) return;
+    const session = attachmentSheetSessionRef.current;
+    const res = await addFromAssetIds(ids, "gallery");
+    if (session !== attachmentSheetSessionRef.current) {
+      for (const d of res.added) removeMediaDraft(d.draftId);
+      return;
+    }
+    if (res.added.length > 0) {
+      mediaTargetChatIdRef.current = selectedChat?.id ?? null;
+      setMediaPreviewOpen(true);
+      closeAttachmentSheet();
+    }
+  };
+
+  // Mobile-шторка, вкладка File: медиа → черновики → редактор.
+  const handleSheetMediaFiles = async (files: File[]) => {
+    if (!files.length) return;
+    const session = attachmentSheetSessionRef.current;
+    const res = await addFromFiles(files, "file");
+    if (session !== attachmentSheetSessionRef.current) {
+      for (const d of res.added) removeMediaDraft(d.draftId);
+      return;
+    }
+    if (res.added.length > 0) {
+      mediaTargetChatIdRef.current = selectedChat?.id ?? null;
+      setMediaPreviewOpen(true);
+      closeAttachmentSheet();
+    }
+  };
+
+  // Mobile-шторка: снимок камеры сразу открывает редактор.
+  const handleSheetCamera = async (file: File) => {
+    const session = attachmentSheetSessionRef.current;
+    const res = await addFromFiles([file], "camera");
+    if (session !== attachmentSheetSessionRef.current) {
+      for (const d of res.added) removeMediaDraft(d.draftId);
+      return;
+    }
+    if (res.added.length > 0) {
+      mediaTargetChatIdRef.current = selectedChat?.id ?? null;
+      closeAttachmentSheet();
+      setMediaPreviewOpen(true);
+    }
+  };
+
+  // Дополнительные фото в уже открытую модалку (drag&drop / paste).
+  const handleModalAddFiles = async (files: File[]) => {
+    if (!files.length) return;
+    const target = mediaTargetChatIdRef.current ?? selectedChat?.id;
+    if (!target) return;
+    await routeIncomingFiles(files, "drop", target);
+  };
+
+  // Desktop: существующий нативный drag&drop + глобальный Cmd/Ctrl+V.
+  const drag = useFileDragDrop({
+    enabled: !isMobile && !!user,
+    selectedChatId: selectedChat?.id ?? null,
+    onSendFiles: (files, chatId) => {
+      void routeIncomingFiles(files, "drop", chatId);
+    },
+    onOpenChat: (id) => onOpenChat?.(id),
+  });
+
+  useImagePaste({
+    enabled: !isMobile && !!user && !!selectedChat,
+    onFiles: (files) => {
+      if (!selectedChat) return;
+      void routeIncomingFiles(files, "paste", selectedChat.id);
+    },
+  });
 
   const handleFileOpen = useCallback(async (msg: any) => {
     if (!user) return;
@@ -2050,7 +2124,10 @@ export function ChatArea({
             onSend={() => handleSendMessage(selectedChat, user!, newMessage, "text", undefined, enqueuePending)}
             onSendVoice={(blob, sec) => handleSendVoice(selectedChat, user!, blob, sec, enqueuePending)}
             onSendFile={onSendFile}
-            onImageSelected={openImagePreview}
+            onMediaFilesSelected={(files) => {
+              void routeIncomingFiles(files, "dialog", selectedChat?.id);
+            }}
+            onOpenAttachmentSheet={openAttachmentSheet}
             resolveReplySenderName={isGroupChat ? groupSenderName : undefined}
             selectedChat={selectedChat}
             user={user}
@@ -2069,10 +2146,23 @@ export function ChatArea({
           isMobile={isMobile}
           onClose={closeMediaPreview}
           onSend={handleSendMediaResults}
+          onAddFiles={handleModalAddFiles}
+          externalDragOver={drag.active && drag.overModal}
+          onRemoveDraft={removeMediaDraft}
+        />
+
+        <AttachmentSheet
+          open={attachmentSheetOpen && isMobile}
+          isMobile={isMobile}
+          onClose={closeAttachmentSheet}
+          onSendFile={(file) => onSendFile(file, selectedChat?.id)}
+          onNextAssetIds={handleSheetNext}
+          onMediaFilesFromFileTab={handleSheetMediaFiles}
+          onCameraCapture={handleSheetCamera}
         />
 
           <AnimatePresence>
-            {drag.active && drag.overChatArea && (
+            {drag.active && drag.overChatArea && !drag.overModal && (
               <motion.div
                 key="dropzone"
                 initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}

@@ -9,12 +9,14 @@ import {
   TbCrop,
   TbDots,
   TbMoodSmile,
+  TbPhoto,
   TbRotateClockwise,
   TbSend,
   TbTrash,
   TbX,
 } from "react-icons/tb";
 import { cn } from "@/lib/utils";
+import { registerNavLayer } from "@/lib/back-nav";
 import {
   revokeDraftPreview,
   type DraftMedia,
@@ -31,6 +33,12 @@ export interface MediaPreviewModalProps {
   isMobile?: boolean;
   onClose: (reason?: string) => void;
   onSend: (results: EditedMediaItem[], caption: string) => void | Promise<void>;
+  /** Добавление дополнительных фото прямо в открытую модалку (paste/drop). */
+  onAddFiles?: (files: File[]) => void | Promise<void>;
+  /** Tauri drag&drop держит курсор над модалкой (состояние из useFileDragDrop). */
+  externalDragOver?: boolean;
+  /** Удаление черновика из общего стора (чтобы лимит 10 не учитывал удалённые). */
+  onRemoveDraft?: (draftId: string) => void;
 }
 
 const MAX_CAPTION = 1024;
@@ -54,9 +62,13 @@ export function MediaPreviewModal({
   isMobile = false,
   onClose,
   onSend,
+  onAddFiles,
+  externalDragOver = false,
+  onRemoveDraft,
 }: MediaPreviewModalProps) {
   const [localDrafts, setLocalDrafts] = useState<DraftMedia[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [htmlDragActive, setHtmlDragActive] = useState(false);
   const [states, setStates] = useState<Record<string, EditState>>({});
   const [compression, setCompression] = useState(true);
   const [quality, setQuality] = useState<ImageQuality>("hd");
@@ -74,13 +86,16 @@ export function MediaPreviewModal({
   const captionRef = useRef<HTMLTextAreaElement>(null);
   const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
   const exportingRef = useRef(false);
+  const seenDraftIdsRef = useRef<Set<string>>(new Set());
   exportingRef.current = exporting;
 
   useEffect(() => {
     if (!open) return;
     const start = Math.max(0, Math.min(initialIndex, Math.max(0, drafts.length - 1)));
+    seenDraftIdsRef.current = new Set(drafts.map((d) => d.draftId));
     setLocalDrafts(drafts);
     setActiveIndex(start);
+    setHtmlDragActive(false);
     const initialStates: Record<string, EditState> = {};
     for (const d of drafts) initialStates[d.draftId] = emptyEdit();
     setStates(initialStates);
@@ -96,6 +111,24 @@ export function MediaPreviewModal({
     setError(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // Открытая модалка принимает дополнительные фото (Cmd+V / drag&drop):
+  // родитель дописывает черновики в drafts — подмешиваем только новые.
+  useEffect(() => {
+    if (!open) return;
+    const fresh = drafts.filter((d) => !seenDraftIdsRef.current.has(d.draftId));
+    if (!fresh.length) return;
+    for (const d of fresh) seenDraftIdsRef.current.add(d.draftId);
+    setLocalDrafts((prev) => [...prev, ...fresh]);
+    setStates((prev) => {
+      const next = { ...prev };
+      for (const d of fresh) next[d.draftId] = emptyEdit();
+      return next;
+    });
+    setActiveIndex(localDrafts.length);
+    setActiveTool("none");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drafts, open, localDrafts.length]);
 
   const total = localDrafts.length;
   const safeIndex = Math.min(activeIndex, Math.max(0, total - 1));
@@ -149,11 +182,37 @@ export function MediaPreviewModal({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [open, activeTool, menuOpen, emojiOpen, requestClose]);
 
+  // Android back: инструмент → модалка (верхний слой над шторкой).
+  useEffect(() => {
+    if (!open) return;
+    return registerNavLayer({
+      id: "media-preview-modal",
+      priority: 82,
+      isOpen: () => true,
+      close: () => {
+        if (menuOpen) {
+          setMenuOpen(false);
+          return;
+        }
+        if (emojiOpen) {
+          setEmojiOpen(false);
+          return;
+        }
+        if (activeTool !== "none") {
+          setActiveTool("none");
+          return;
+        }
+        requestClose();
+      },
+    });
+  }, [open, menuOpen, emojiOpen, activeTool, requestClose]);
+
   const deleteCurrent = () => {
     if (!current) return;
     if (localDrafts.length <= 1) {
       revokeDraftPreview(current);
       setLocalDrafts([]);
+      onRemoveDraft?.(current.draftId);
       onClose("deleted-last");
       return;
     }
@@ -167,6 +226,7 @@ export function MediaPreviewModal({
       delete n[current.draftId];
       return n;
     });
+    onRemoveDraft?.(current.draftId);
   };
 
   const undo = () => {
@@ -496,16 +556,54 @@ export function MediaPreviewModal({
 
   const qualityLabel = !compression || quality === "original" ? "ORIG" : quality === "sd" ? "SD" : "HD";
 
+  // ─── Drag&drop дополнительных фото в открытую модалку ───
+  const hasDraggedFiles = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const onRootDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!onAddFiles || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (!htmlDragActive) setHtmlDragActive(true);
+  };
+  const onRootDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!htmlDragActive) return;
+    const next = e.relatedTarget as Node | null;
+    if (next && e.currentTarget.contains(next)) return;
+    setHtmlDragActive(false);
+  };
+  const onRootDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    setHtmlDragActive(false);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length && onAddFiles) void onAddFiles(files);
+  };
+  const showDropOverlay = htmlDragActive || externalDragOver;
+  const dropOverlay = showDropOverlay ? (
+    <div className="pointer-events-none absolute inset-0 z-[100] flex items-center justify-center bg-black/65 backdrop-blur-sm">
+      <div className="flex flex-col items-center gap-3 rounded-2xl border border-primary/40 bg-zinc-900/90 px-6 py-5 shadow-2xl">
+        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-primary/15 text-primary">
+          <TbPhoto className="h-6 w-6" />
+        </div>
+        <div className="text-sm font-medium text-zinc-100">Отпустите, чтобы добавить фото</div>
+      </div>
+    </div>
+  ) : null;
+
   // ─── Mobile fullscreen ───
   if (isMobile) {
     return (
       <div
         role="dialog"
         aria-modal="true"
+        data-media-dropzone
         className="fixed inset-0 z-[80] bg-black flex flex-col"
         style={{
           paddingTop: "env(safe-area-inset-top)",
         }}
+        onDragOver={onRootDragOver}
+        onDragLeave={onRootDragLeave}
+        onDrop={onRootDrop}
       >
         <div className="h-12 px-2 flex items-center justify-between bg-black/80 backdrop-blur shrink-0">
           <button
@@ -629,6 +727,7 @@ export function MediaPreviewModal({
             </button>
           </div>
         </div>
+        {dropOverlay}
       </div>
     );
   }
@@ -636,10 +735,14 @@ export function MediaPreviewModal({
   // ─── Desktop centered modal ───
   return (
     <div
+      data-media-dropzone
       className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) requestClose();
       }}
+      onDragOver={onRootDragOver}
+      onDragLeave={onRootDragLeave}
+      onDrop={onRootDrop}
     >
       <div
         role="dialog"
@@ -843,6 +946,7 @@ export function MediaPreviewModal({
           </button>
         </div>
       </div>
+      {dropOverlay}
     </div>
   );
 

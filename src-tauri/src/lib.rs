@@ -9,6 +9,9 @@ mod file_open;
 // Supabase Storage (tauri-plugin-hotswap). Инициализируется в run().
 mod hotswap;
 mod media;
+// Нативный мост галереи (Android MediaStore; iOS-заглушка до этапа 4):
+// list_recent_media / read_media_asset / request_media_permission.
+mod media_gallery;
 // Настоящий выход приложения (Android back при пустом back-стеке):
 // finishAndRemoveTask через JNI — не kill процесса (см. app_exit.rs).
 mod app_exit;
@@ -204,6 +207,10 @@ pub fn run() {
             // Открытие файлов системным механизмом (мобильные):
             // Android → FileProvider + ACTION_VIEW chooser, iOS → QuickLook
             open_file_system,
+            // Галерея устройства (AttachmentSheet): Android MediaStore, iOS stub
+            media_gallery::list_recent_media,
+            media_gallery::read_media_asset,
+            media_gallery::request_media_permission,
             // Back-навигация: настоящий выход при пустом back-стеке (Android)
             app_exit::exit_app,
             open_file_ios,
