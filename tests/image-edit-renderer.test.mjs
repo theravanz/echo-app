@@ -5,7 +5,7 @@ import {
   drawTextOp,
   opacityToGlobalAlpha,
 } from "../lib/image-edit-renderer.ts";
-import { hasOpGeometry } from "../lib/image-edit.ts";
+import { hasOpGeometry, TEXT_FONT_STACK, TEXT_MAX_LENGTH } from "../lib/image-edit.ts";
 
 function makeMockCtx() {
   let state = {
@@ -27,6 +27,7 @@ function makeMockCtx() {
       alpha: state.globalAlpha,
       strokeStyle: state.strokeStyle,
       fillStyle: state.fillStyle,
+      font: state.font,
       ...extra,
     });
   };
@@ -205,4 +206,62 @@ test("hasOpGeometry: текст с непустой строкой учитыв�
     }),
     true,
   );
+});
+
+test("drawTextOp: перенос по maxWidthNorm, общий font-stack и лимит текста", () => {
+  const ctx = makeMockCtx();
+  drawTextOp(
+    ctx,
+    {
+      id: "text-wrap",
+      kind: "text",
+      text: "один два три",
+      x: 0.5,
+      y: 0.5,
+      color: "#ffffff",
+      fontSizeNorm: 0.1,
+      background: "soft",
+      maxWidthNorm: 0.5,
+    },
+    100,
+    100,
+  );
+  const textCalls = ctx._calls.filter((c) => c.kind === "fillText");
+  assert.deepEqual(
+    textCalls.map((c) => c.text),
+    ["один", "два", "три"],
+  );
+  for (const call of textCalls) {
+    assert.equal(call.x, 50);
+    assert.equal(call.font, `600 10px ${TEXT_FONT_STACK}`);
+  }
+  // 10px шрифт, line-height 1.2 → три строки высотой 36px с центром в 50.
+  assert.deepEqual(
+    textCalls.map((c) => c.y),
+    [38, 50, 62],
+  );
+  assert.equal(ctx._calls.filter((c) => c.kind === "fill").length, 1);
+
+  const longCtx = makeMockCtx();
+  drawTextOp(
+    longCtx,
+    {
+      id: "text-long",
+      kind: "text",
+      text: "a".repeat(TEXT_MAX_LENGTH + 40),
+      x: 0.5,
+      y: 0.5,
+      color: "#fff",
+      fontSizeNorm: 0.1,
+      background: "none",
+      maxWidthNorm: 1,
+    },
+    1000,
+    1000,
+  );
+  const joined = longCtx._calls
+    .filter((c) => c.kind === "fillText")
+    .map((c) => c.text)
+    .join("");
+  assert.equal(joined.length, TEXT_MAX_LENGTH);
 });

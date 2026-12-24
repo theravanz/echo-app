@@ -24,6 +24,8 @@ export interface StrokePoint {
   y: number;
 }
 
+export type TextBackground = "none" | "soft" | "solid";
+
 export type EditOp =
   | {
       id: string;
@@ -53,8 +55,18 @@ export type EditOp =
       fontSizeNorm: number;
       /** Прозрачность 0..1 (по умолчанию 1). */
       opacity?: number;
-      background?: "none" | "soft" | "solid";
+      background?: TextBackground;
+      /** Максимальная ширина блока 0..1 (доля ширины изображения), по ней переносится текст. */
+      maxWidthNorm?: number;
     };
+
+export type TextEditOp = Extract<EditOp, { kind: "text" }>;
+export type TextOpPatch = Partial<
+  Pick<
+    TextEditOp,
+    "text" | "x" | "y" | "color" | "fontSizeNorm" | "opacity" | "background" | "maxWidthNorm"
+  >
+>;
 
 export type EditRotation = 0 | 90 | 180 | 270;
 
@@ -296,6 +308,312 @@ export function hasEdits(state: EditState | null | undefined): boolean {
     Boolean(state.crop) ||
     (Array.isArray(state.ops) && state.ops.length > 0)
   );
+}
+
+/* ─────────────────────────── Текст поверх фото ─────────────────────────── */
+
+export const TEXT_MAX_LENGTH = 300;
+/** Общий предохранитель: максимум текстовых блоков на один кадр. */
+export const TEXT_MAX_OPS = 20;
+/** Единый font-stack для canvas-превью, экспорта и DOM-оверлея ввода. */
+export const TEXT_FONT_STACK =
+  '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+export const TEXT_FONT_WEIGHT = 600;
+export const TEXT_LINE_HEIGHT = 1.2;
+/** Отступы подложки в долях размера шрифта. */
+export const TEXT_PADDING_X = 0.35;
+export const TEXT_PADDING_Y = 0.22;
+export const TEXT_DEFAULT_FONT_SIZE_NORM = 0.09;
+export const TEXT_MIN_FONT_SIZE_NORM = 0.02;
+export const TEXT_MAX_FONT_SIZE_NORM = 0.5;
+export const TEXT_DEFAULT_MAX_WIDTH_NORM = 0.86;
+export const TEXT_DEFAULT_TEXT = "Текст";
+export const TEXT_BACKGROUND_VALUES: readonly TextBackground[] = ["none", "soft", "solid"];
+
+/** Обрезает текст блока до лимита, не разрывая суррогатные пары/эмодзи. */
+export function clampTextValue(value: unknown): string {
+  const source = typeof value === "string" ? value : "";
+  const codePoints = Array.from(source);
+  return codePoints.length > TEXT_MAX_LENGTH
+    ? codePoints.slice(0, TEXT_MAX_LENGTH).join("")
+    : source;
+}
+
+export function normalizeTextFontSize(value: unknown): number {
+  const n =
+    typeof value === "number" && Number.isFinite(value)
+      ? value
+      : TEXT_DEFAULT_FONT_SIZE_NORM;
+  return clamp(n, TEXT_MIN_FONT_SIZE_NORM, TEXT_MAX_FONT_SIZE_NORM);
+}
+
+export function normalizeTextBackground(value: unknown): TextBackground {
+  return value === "none" || value === "soft" || value === "solid" ? value : "none";
+}
+
+export function normalizeTextMaxWidth(value: unknown): number {
+  const n =
+    typeof value === "number" && Number.isFinite(value)
+      ? value
+      : TEXT_DEFAULT_MAX_WIDTH_NORM;
+  return clamp(n, 0.1, 1);
+}
+
+export function textFontCss(fontSizePx: number, weight = TEXT_FONT_WEIGHT): string {
+  return `${weight} ${Math.max(1, finiteOr(fontSizePx, 1))}px ${TEXT_FONT_STACK}`;
+}
+
+export interface CreateTextOpInput {
+  id: string;
+  x: number;
+  y: number;
+  text?: string;
+  color: string;
+  fontSizeNorm?: number;
+  opacity?: number;
+  background?: TextBackground;
+  maxWidthNorm?: number;
+}
+
+/** Создаёт валидную text-операцию с дефолтами и зажимом координат/размера. */
+export function createTextEditOp(input: CreateTextOpInput): TextEditOp {
+  const op: TextEditOp = {
+    id: input.id,
+    kind: "text",
+    text: clampTextValue(input.text ?? TEXT_DEFAULT_TEXT),
+    x: clamp(finiteOr(input.x, 0.5), 0, 1),
+    y: clamp(finiteOr(input.y, 0.5), 0, 1),
+    color: typeof input.color === "string" && input.color ? input.color : "#ffffff",
+    fontSizeNorm: normalizeTextFontSize(input.fontSizeNorm),
+    background: normalizeTextBackground(input.background),
+  };
+  if (typeof input.opacity === "number" && Number.isFinite(input.opacity)) {
+    op.opacity = clamp(input.opacity, 0, 1);
+  }
+  if (typeof input.maxWidthNorm === "number" && Number.isFinite(input.maxWidthNorm)) {
+    op.maxWidthNorm = normalizeTextMaxWidth(input.maxWidthNorm);
+  }
+  return op;
+}
+
+/** Патч текстовой операции по id; возвращает исходный массив, если ничего не изменилось. */
+export function updateTextOp(ops: EditOp[], id: string, patch: TextOpPatch): EditOp[] {
+  let changed = false;
+  const next = ops.map((op) => {
+    if (op.id !== id || op.kind !== "text") return op;
+    const updated: TextEditOp = { ...op };
+    if (patch.text !== undefined) updated.text = clampTextValue(patch.text);
+    if (patch.x !== undefined) updated.x = clamp(finiteOr(patch.x, op.x), 0, 1);
+    if (patch.y !== undefined) updated.y = clamp(finiteOr(patch.y, op.y), 0, 1);
+    if (patch.color !== undefined && typeof patch.color === "string" && patch.color) {
+      updated.color = patch.color;
+    }
+    if (patch.fontSizeNorm !== undefined) {
+      updated.fontSizeNorm = normalizeTextFontSize(patch.fontSizeNorm);
+    }
+    if (patch.opacity !== undefined) {
+      updated.opacity = clamp(finiteOr(patch.opacity, op.opacity ?? 1), 0, 1);
+    }
+    if (patch.background !== undefined) {
+      updated.background = normalizeTextBackground(patch.background);
+    }
+    if (patch.maxWidthNorm !== undefined) {
+      updated.maxWidthNorm = normalizeTextMaxWidth(patch.maxWidthNorm);
+    }
+    if (
+      updated.text !== op.text ||
+      updated.x !== op.x ||
+      updated.y !== op.y ||
+      updated.color !== op.color ||
+      updated.fontSizeNorm !== op.fontSizeNorm ||
+      updated.opacity !== op.opacity ||
+      updated.background !== op.background ||
+      updated.maxWidthNorm !== op.maxWidthNorm
+    ) {
+      changed = true;
+      return updated;
+    }
+    return op;
+  });
+  return changed ? next : ops;
+}
+
+export function removeEditOp(ops: EditOp[], id: string): EditOp[] {
+  const next = ops.filter((op) => op.id !== id);
+  return next.length === ops.length ? ops : next;
+}
+
+export function countTextOps(ops: EditOp[]): number {
+  let count = 0;
+  for (const op of ops) {
+    if (op.kind === "text") count += 1;
+  }
+  return count;
+}
+
+export function canAddTextOp(ops: EditOp[]): boolean {
+  return countTextOps(ops) < TEXT_MAX_OPS;
+}
+
+export interface TextLineMetrics {
+  text: string;
+  width: number;
+}
+
+/**
+ * Раскладка строк: явные \n сохраняются, длинные строки переносятся по словам
+ * в пределах maxWidthPx; слово шире лимита режется по символам.
+ * Один и тот же алгоритм используется в canvas-рендере и DOM-оверлее.
+ */
+export function wrapTextLines(
+  text: string,
+  maxWidthPx: number,
+  measure: (line: string) => number,
+): TextLineMetrics[] {
+  const source = typeof text === "string" ? text : "";
+  const safeMeasure = (value: string): number => {
+    try {
+      const width = Number(measure(value));
+      return Number.isFinite(width) && width > 0 ? width : 0;
+    } catch {
+      return 0;
+    }
+  };
+  const limit =
+    Number.isFinite(maxWidthPx) && maxWidthPx > 0 ? maxWidthPx : Infinity;
+  const lines: TextLineMetrics[] = [];
+  const pushLine = (value: string) => {
+    lines.push({ text: value, width: safeMeasure(value) });
+  };
+
+  for (const paragraph of source.split(/\r?\n/)) {
+    if (paragraph.trim().length === 0) {
+      pushLine("");
+      continue;
+    }
+    const words = paragraph.trim().split(/\s+/).filter(Boolean);
+    let current = "";
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (limit === Infinity || safeMeasure(candidate) <= limit) {
+        current = candidate;
+        continue;
+      }
+      if (current) {
+        pushLine(current);
+        current = "";
+      }
+      if (safeMeasure(word) <= limit) {
+        current = word;
+        continue;
+      }
+      // Слишком длинное слово — режем по символам (с учётом суррогатных пар).
+      let chunk = "";
+      for (const ch of Array.from(word)) {
+        const next = chunk + ch;
+        if (chunk && safeMeasure(next) > limit) {
+          pushLine(chunk);
+          chunk = ch;
+        } else {
+          chunk = next;
+        }
+      }
+      current = chunk;
+    }
+    if (current) pushLine(current);
+  }
+
+  if (lines.length === 0) lines.push({ text: "", width: 0 });
+  return lines;
+}
+
+export interface TextBlockLayout {
+  lines: TextLineMetrics[];
+  fontSizePx: number;
+  lineHeightPx: number;
+  padXPx: number;
+  padYPx: number;
+  radiusPx: number;
+  maxWidthPx: number;
+  textWidth: number;
+  textHeight: number;
+  centerX: number;
+  centerY: number;
+  /** Прямоугольник глифов без отступов подложки. */
+  textBox: { x: number; y: number; w: number; h: number };
+  /** Прямоугольник подложки (глифы + padding). */
+  box: { x: number; y: number; w: number; h: number };
+  /** Минимальная область для DOM-textarea/рамки выделения (не уже 2em). */
+  inputBox: { x: number; y: number; w: number; h: number };
+}
+
+/**
+ * Единая геометрия текстового блока в пикселях canvas/DOM:
+ * центр в (x,y), масштаб шрифта от ширины, line-height 1.2,
+ * padding и радиус подложки пропорциональны размеру шрифта.
+ */
+export function computeTextLayout(
+  op: Pick<TextEditOp, "text" | "x" | "y" | "fontSizeNorm"> &
+    Partial<Pick<TextEditOp, "background" | "maxWidthNorm">>,
+  width: number,
+  height: number,
+  measure: (line: string) => number,
+): TextBlockLayout {
+  const w = Math.max(1, finiteOr(width, 1));
+  const h = Math.max(1, finiteOr(height, 1));
+  const fontSizePx = Math.max(1, normalizeTextFontSize(op.fontSizeNorm) * w);
+  const lineHeightPx = fontSizePx * TEXT_LINE_HEIGHT;
+  const padXPx = fontSizePx * TEXT_PADDING_X;
+  const padYPx = fontSizePx * TEXT_PADDING_Y;
+  const maxWidthPx = Math.max(fontSizePx, normalizeTextMaxWidth(op.maxWidthNorm) * w);
+  const measured = (line: string): number => {
+    try {
+      const value = Number(measure(line));
+      if (Number.isFinite(value) && value >= 0) return value;
+    } catch {
+      /* fallback ниже */
+    }
+    return line.length * fontSizePx * 0.6;
+  };
+  const lines = wrapTextLines(clampTextValue(op.text), maxWidthPx, measured);
+  const textWidth = lines.reduce((max, line) => Math.max(max, line.width), 0);
+  const textHeight = Math.max(1, lines.length) * lineHeightPx;
+  const centerX = clamp(finiteOr(op.x, 0.5), 0, 1) * w;
+  const centerY = clamp(finiteOr(op.y, 0.5), 0, 1) * h;
+  const background = normalizeTextBackground(op.background);
+  const radiusPx = fontSizePx * (background === "solid" ? 0.22 : 0.3);
+  const inputTextWidth = Math.max(textWidth, fontSizePx * 2);
+  return {
+    lines,
+    fontSizePx,
+    lineHeightPx,
+    padXPx,
+    padYPx,
+    radiusPx,
+    maxWidthPx,
+    textWidth,
+    textHeight,
+    centerX,
+    centerY,
+    textBox: {
+      x: centerX - textWidth / 2,
+      y: centerY - textHeight / 2,
+      w: textWidth,
+      h: textHeight,
+    },
+    box: {
+      x: centerX - textWidth / 2 - padXPx,
+      y: centerY - textHeight / 2 - padYPx,
+      w: textWidth + padXPx * 2,
+      h: textHeight + padYPx * 2,
+    },
+    inputBox: {
+      x: centerX - inputTextWidth / 2 - padXPx,
+      y: centerY - textHeight / 2 - padYPx,
+      w: inputTextWidth + padXPx * 2,
+      h: textHeight + padYPx * 2,
+    },
+  };
 }
 
 /* ─────────────────────────── Кисть и геометрия stage ─────────────────────────── */

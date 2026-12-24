@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added — Photo editor: text overlay tool
+
+- **Text tool UI** (`components/echo/app/media-preview-modal.tsx`, `components/echo/app/media-editor/editor-stage.tsx`):
+  - extended `EditorStageTool`/`activeTool` with `"text"` and added an **Aa** button to the mobile bottom toolbar and the desktop right toolbar; the button is disabled for video;
+  - added the text panel built on the shared `ColorPalette` (`text` color/opacity slot, recent colors), a **Подложка** segmented toggle (`none` / `soft` / `solid`), add/delete/undo/«Готово» buttons and a hint; changing color, opacity or background while a block is selected immediately patches that op, otherwise the choice becomes the default for the next block;
+  - `selectedTextId` and `editingTextId` are ephemeral UI state (never stored in `EditState`); Escape, Android back, toolbar close and tool switching finish text editing before closing the tool/picker, and cleaning effects clear stale selection ids after Undo, reset or frame switching.
+- **Interactive text layer** (`components/echo/app/media-editor/text-layer.tsx`):
+  - tap on an empty stage area creates a text block with the default text and immediately opens a transparent, pixel-positioned `<textarea>` (auto-focused in `useLayoutEffect`, default text selected; `maxLength` 300) over the canvas-rendered glyphs, so input/selection never depends on DOM font rendering;
+  - tap on an existing block selects it and opens editing; dragging the body moves `x`/`y` (clamped 0..1, 3 px drag threshold keeps taps distinct); the corner handle scales `fontSizeNorm` uniformly around the block center;
+  - `touch-action: none` is applied only to the text layer and scale handle when the tool is active; pointer handlers stop propagation so frame swipes outside the tool are unaffected;
+  - empty/whitespace-only text is removed on finish editing/blur; a global safeguard caps text blocks per frame at `TEXT_MAX_OPS = 20`; Undo while editing an empty new block cancels only that block instead of popping the previous op.
+- **Shared text layout core** (`lib/image-edit.ts`, `lib/image-edit-renderer.ts`):
+  - added `TextBackground`, `TextEditOp`/`TextOpPatch`, constants (`TEXT_FONT_STACK`, weight `600`, line-height `1.2`, padding `0.35em`/`0.22em`, default font size `0.09`, max width `0.86`, length/frame limits) and pure helpers `clampTextValue`, `normalizeTextFontSize`, `normalizeTextBackground`, `normalizeTextMaxWidth`, `textFontCss`, `createTextEditOp`, `updateTextOp`, `removeEditOp`, `countTextOps`, `canAddTextOp`, `wrapTextLines`, `computeTextLayout`;
+  - `wrapTextLines` preserves explicit `\n` (including empty lines) and word-wraps within `maxWidthNorm * width`, splitting overlong words by code point (surrogate-safe);
+  - `drawTextOp` now consumes the same `computeTextLayout` metrics as the DOM overlay: centered block with `textAlign="center"`/`textBaseline="middle"`, multiline `line-height 1.2`, `soft` (alpha 0.55) / `solid` (alpha 0.9) rounded plates with radius and padding proportional to font size, and op `opacity` applied via `globalAlpha`; `none` draws glyphs only;
+  - text ops remain in the ordered `ops` history, rendering in the unified canvas core after rotation and before crop (`renderEditState` / `renderOpsOnCanvas` → export crop → resize → encode), so preview and export match and cropping simply clips blocks outside the crop rectangle.
+- **Crop awareness** (`components/echo/app/media-editor/crop-layer.tsx`, `editor-stage.tsx`): added a non-interactive `readOnly` mode to `CropLayer` that darkens only the area outside the crop; it is shown under the text tool when a crop is set.
+- **Tests** (`tests/image-edit.test.mjs`, `tests/image-edit-renderer.test.mjs`): 8 new node tests for the 300-char/surrogate-safe limit, font/background normalization, `createTextEditOp` defaults/clamps, immutable `updateTextOp` patching, `removeEditOp`/`countTextOps`/`canAddTextOp` safeguard, `wrapTextLines` (explicit newlines, word wrap, long-word split, measure error fallback), `computeTextLayout` proportions/padding/radius/input box, and renderer wrapping/font stack/line positions/length cap.
+- **Verification:** `pnpm test` 221/221 and `npx tsc --noEmit` pass. Manual QA (iOS Safari/WKWebView, Android WebView, desktop; text edge positions, rotation + crop + export, undo, video-disabled buttons, with-crop overlay) remains pending.
+
 ### Added — Photo editor: custom color picker with opacity and recent colors
 
 - **Custom `ColorPickerPopover`** (`components/echo/app/media-editor/color-picker-popover.tsx`, `color-palette.tsx`, `color-slider.tsx`): replaced the native `<input type="color">` in the photo mini-editor:

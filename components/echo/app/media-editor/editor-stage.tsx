@@ -8,10 +8,14 @@ import {
   isBlurStrokeCovered,
   type EditState,
   type NormalizedRect,
+  type TextOpPatch,
 } from "@/lib/image-edit";
 import { CropLayer } from "./crop-layer";
 import { BrushLayer } from "./brush-layer";
 import { PreviewCanvas, type PreviewCanvasHandle } from "./preview-canvas";
+import { TextLayer } from "./text-layer";
+
+export type EditorStageTool = "none" | "crop" | "draw" | "blur" | "text";
 
 export function EditorStage({
   draft,
@@ -21,15 +25,29 @@ export function EditorStage({
   color,
   opacity = 1,
   brushSize,
+  selectedTextId,
+  editingTextId,
+  onSelectText,
+  onStartEditText,
+  onFinishEditText,
+  onCreateText,
+  onUpdateText,
   onEditChange,
 }: {
   draft: DraftMedia;
   edit: EditState;
-  activeTool: "none" | "crop" | "draw" | "blur";
+  activeTool: EditorStageTool;
   brushMode: "draw" | "blur";
   color: string;
   opacity?: number;
   brushSize: number;
+  selectedTextId: string | null;
+  editingTextId: string | null;
+  onSelectText: (id: string | null) => void;
+  onStartEditText: (id: string) => void;
+  onFinishEditText: (id?: string) => void;
+  onCreateText: (x: number, y: number) => void;
+  onUpdateText: (id: string, patch: TextOpPatch) => void;
   onEditChange: (updater: (prev: EditState) => EditState) => void;
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
@@ -145,6 +163,25 @@ export function EditorStage({
                   return { ...prev, ops: appendEditOp(prev.ops, op) };
                 })
               }
+            />
+          )}
+
+          {activeTool === "text" && edit.crop && (
+            <CropLayer crop={edit.crop} onChange={() => {}} readOnly />
+          )}
+
+          {activeTool === "text" && (
+            <TextLayer
+              ops={edit.ops}
+              stageWidth={stageRect.w}
+              stageHeight={stageRect.h}
+              selectedId={selectedTextId}
+              editingId={editingTextId}
+              onSelect={onSelectText}
+              onStartEdit={onStartEditText}
+              onFinishEdit={onFinishEditText}
+              onCreate={onCreateText}
+              onUpdate={onUpdateText}
             />
           )}
         </div>

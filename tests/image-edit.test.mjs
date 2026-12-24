@@ -7,10 +7,15 @@ import {
   blurStackRadius,
   blurTargetLongSide,
   blurTargetSize,
+  canAddTextOp,
+  clampTextValue,
   clientToNormalized,
   computeOutputSize,
   computeStageRect,
+  computeTextLayout,
+  countTextOps,
   createEmptyEditState,
+  createTextEditOp,
   cropToPixels,
   exportFileName,
   fitWithin,
@@ -20,8 +25,21 @@ import {
   makeEditOpId,
   nextDowngradeStep,
   normalizeCrop,
+  normalizeTextBackground,
+  normalizeTextFontSize,
   previewSize,
+  removeEditOp,
   shouldKeepStrokePoint,
+  TEXT_DEFAULT_FONT_SIZE_NORM,
+  TEXT_DEFAULT_TEXT,
+  TEXT_MAX_FONT_SIZE_NORM,
+  TEXT_MAX_LENGTH,
+  TEXT_MAX_OPS,
+  TEXT_MIN_FONT_SIZE_NORM,
+  TEXT_PADDING_X,
+  TEXT_PADDING_Y,
+  updateTextOp,
+  wrapTextLines,
   MAX_EXPORT_BYTES,
   MAX_ORIGINAL_SIDE,
   MIN_STROKE_POINT_DISTANCE,
@@ -296,4 +314,207 @@ test("isBlurStrokeCovered: skip только полностью покрытых
 
   const draw = { id: "d1", kind: "draw", points: [{ x: 0.1, y: 0.1 }], color: "#fff", widthNorm: 0.02 };
   assert.equal(isBlurStrokeCovered([existing, draw], [{ x: 0.4, y: 0.2 }], 0.02), false);
+});
+
+test("clampTextValue: лимит 300 символов и безопасность суррогатных пар", () => {
+  assert.equal(clampTextValue("a".repeat(350)).length, TEXT_MAX_LENGTH);
+  assert.equal(clampTextValue(123), "");
+  assert.equal(clampTextValue(null), "");
+  const emoji = "😀".repeat(TEXT_MAX_LENGTH + 10);
+  const clamped = clampTextValue(emoji);
+  assert.equal(Array.from(clamped).length, TEXT_MAX_LENGTH);
+  assert.equal(clamped.length, TEXT_MAX_LENGTH * 2);
+});
+
+test("normalizeTextFontSize/Background: зажим размера и валидация подложки", () => {
+  assert.equal(normalizeTextFontSize(0.0001), TEXT_MIN_FONT_SIZE_NORM);
+  assert.equal(normalizeTextFontSize(99), TEXT_MAX_FONT_SIZE_NORM);
+  assert.equal(normalizeTextFontSize(NaN), TEXT_DEFAULT_FONT_SIZE_NORM);
+  assert.equal(normalizeTextFontSize(undefined), TEXT_DEFAULT_FONT_SIZE_NORM);
+  assert.equal(normalizeTextBackground("soft"), "soft");
+  assert.equal(normalizeTextBackground("solid"), "solid");
+  assert.equal(normalizeTextBackground("none"), "none");
+  assert.equal(normalizeTextBackground("bogus"), "none");
+});
+
+test("createTextEditOp: дефолты, зажим координат/размера и лимит текста", () => {
+  const op = createTextEditOp({
+    id: "t1",
+    x: 2,
+    y: -1,
+    color: "#ffcc00",
+    background: "soft",
+    opacity: 2,
+    fontSizeNorm: 0.4,
+  });
+  assert.equal(op.kind, "text");
+  assert.equal(op.id, "t1");
+  assert.equal(op.text, TEXT_DEFAULT_TEXT);
+  assert.equal(op.x, 1);
+  assert.equal(op.y, 0);
+  assert.equal(op.color, "#ffcc00");
+  assert.equal(op.background, "soft");
+  assert.equal(op.opacity, 1);
+  assert.equal(op.fontSizeNorm, 0.4);
+
+  const clamped = createTextEditOp({
+    id: "t2",
+    x: 0.5,
+    y: 0.5,
+    color: "#fff",
+    text: "a".repeat(TEXT_MAX_LENGTH + 50),
+    fontSizeNorm: 0.0001,
+    background: "none",
+  });
+  assert.equal(clamped.text.length, TEXT_MAX_LENGTH);
+  assert.equal(clamped.fontSizeNorm, TEXT_MIN_FONT_SIZE_NORM);
+  assert.equal(clamped.background, "none");
+  assert.equal(clamped.opacity, undefined);
+});
+
+test("updateTextOp: патч только целевой операции, без мутаций и лишних обновлений", () => {
+  const base = [
+    createTextEditOp({ id: "t1", x: 0.5, y: 0.5, color: "#ffffff", background: "none" }),
+    createTextEditOp({ id: "t2", x: 0.2, y: 0.2, color: "#ffffff", background: "none" }),
+  ];
+  assert.equal(updateTextOp(base, "missing", { text: "x" }), base);
+  assert.equal(updateTextOp(base, "t1", { x: 0.5 }), base);
+
+  const updated = updateTextOp(base, "t1", {
+    text: "Привет",
+    x: 2,
+    y: -1,
+    color: "#ff0000",
+    opacity: 0.4,
+    background: "solid",
+    fontSizeNorm: 0.2,
+  });
+  assert.notEqual(updated, base);
+  assert.equal(base[0].text, TEXT_DEFAULT_TEXT);
+  assert.equal(updated[0].text, "Привет");
+  assert.equal(updated[0].x, 1);
+  assert.equal(updated[0].y, 0);
+  assert.equal(updated[0].color, "#ff0000");
+  assert.equal(updated[0].opacity, 0.4);
+  assert.equal(updated[0].background, "solid");
+  assert.equal(updated[0].fontSizeNorm, 0.2);
+  assert.equal(updated[1], base[1]);
+
+  const clamped = updateTextOp(base, "t1", { text: "a".repeat(400), fontSizeNorm: 99 });
+  assert.equal(clamped[0].text.length, TEXT_MAX_LENGTH);
+  assert.equal(clamped[0].fontSizeNorm, TEXT_MAX_FONT_SIZE_NORM);
+});
+
+test("removeEditOp/countTextOps/canAddTextOp: удаление и общий предохранитель", () => {
+  const base = [
+    createTextEditOp({ id: "t1", x: 0.5, y: 0.5, color: "#fff" }),
+    createTextEditOp({ id: "t2", x: 0.2, y: 0.2, color: "#fff" }),
+    { id: "d1", kind: "draw", points: [{ x: 0, y: 0 }], color: "#fff", widthNorm: 0.01 },
+  ];
+  assert.equal(removeEditOp(base, "missing"), base);
+  assert.deepEqual(removeEditOp(base, "t1").map((o) => o.id), ["t2", "d1"]);
+  assert.equal(countTextOps(base), 2);
+  assert.equal(canAddTextOp(base), true);
+
+  const many = Array.from({ length: TEXT_MAX_OPS }, (_, i) =>
+    createTextEditOp({ id: `t${i}`, x: 0.5, y: 0.5, color: "#fff" }),
+  );
+  assert.equal(countTextOps(many), TEXT_MAX_OPS);
+  assert.equal(canAddTextOp(many), false);
+  assert.equal(canAddTextOp(many.slice(0, TEXT_MAX_OPS - 1)), true);
+});
+
+test("wrapTextLines: явные \\n, перенос по словам и разбиение длинного слова", () => {
+  const mono = (s) => s.length * 10;
+  const wrapped = wrapTextLines("один два три", 50, mono);
+  assert.deepEqual(wrapped.map((l) => l.text), ["один", "два", "три"]);
+  assert.deepEqual(wrapped.map((l) => l.width), [40, 30, 30]);
+
+  const explicit = wrapTextLines("ab\n\ncd", 1000, mono);
+  assert.deepEqual(explicit.map((l) => l.text), ["ab", "", "cd"]);
+
+  const broken = wrapTextLines("abcdefgh", 30, mono);
+  assert.deepEqual(broken.map((l) => l.text), ["abc", "def", "gh"]);
+  assert.deepEqual(broken.map((l) => l.width), [30, 30, 20]);
+
+  const safe = wrapTextLines("abc", 10, () => {
+    throw new Error("measure failed");
+  });
+  assert.deepEqual(safe.map((l) => l.text), ["abc"]);
+  assert.equal(safe[0].width, 0);
+});
+
+test("computeTextLayout: центр, пропорции padding/радиуса и перенос по maxWidthNorm", () => {
+  const mono = (s) => s.length * 10;
+  const layout = computeTextLayout(
+    {
+      text: "Привет",
+      x: 0.5,
+      y: 0.5,
+      fontSizeNorm: 0.1,
+      background: "soft",
+      maxWidthNorm: 0.86,
+    },
+    1000,
+    500,
+    mono,
+  );
+  assert.equal(layout.fontSizePx, 100);
+  assert.equal(layout.lineHeightPx, 120);
+  assert.equal(layout.padXPx, 100 * TEXT_PADDING_X);
+  assert.equal(layout.padYPx, 100 * TEXT_PADDING_Y);
+  assert.equal(layout.radiusPx, 30);
+  assert.equal(layout.centerX, 500);
+  assert.equal(layout.centerY, 250);
+  assert.deepEqual(layout.textBox, { x: 470, y: 190, w: 60, h: 120 });
+  assert.deepEqual(layout.box, {
+    x: 470 - 35,
+    y: 190 - 22,
+    w: 60 + 70,
+    h: 120 + 44,
+  });
+  assert.deepEqual(layout.inputBox, {
+    x: 500 - 100 - 35,
+    y: 190 - 22,
+    w: 200 + 70,
+    h: 120 + 44,
+  });
+
+  const solid = computeTextLayout(
+    { text: "A", x: 0.5, y: 0.5, fontSizeNorm: 0.1, background: "solid" },
+    1000,
+    500,
+    mono,
+  );
+  assert.equal(solid.radiusPx, 22);
+
+  const doubled = computeTextLayout(
+    { text: "A", x: 0.5, y: 0.5, fontSizeNorm: 0.2, background: "none" },
+    1000,
+    500,
+    mono,
+  );
+  assert.equal(doubled.padXPx, layout.padXPx * 2);
+  assert.equal(doubled.padYPx, layout.padYPx * 2);
+  assert.equal(doubled.lineHeightPx, layout.lineHeightPx * 2);
+
+  const wrapped = computeTextLayout(
+    { text: "один два три", x: 0.5, y: 0.5, fontSizeNorm: 0.1, maxWidthNorm: 0.1 },
+    1000,
+    500,
+    mono,
+  );
+  assert.equal(wrapped.maxWidthPx, 100);
+  assert.deepEqual(wrapped.lines.map((l) => l.text), ["один два", "три"]);
+
+  const empty = computeTextLayout(
+    { text: "", x: 0.5, y: 0.5, fontSizeNorm: 0.1, background: "none" },
+    1000,
+    500,
+    mono,
+  );
+  assert.equal(empty.textWidth, 0);
+  assert.equal(empty.box.w, 70);
+  assert.equal(empty.inputBox.w, 270);
+  assert.equal(empty.textHeight, 120);
 });

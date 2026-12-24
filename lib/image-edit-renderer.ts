@@ -4,9 +4,13 @@ import {
   applyRotation,
   blurStackRadius,
   blurTargetSize,
+  clampTextValue,
+  computeTextLayout,
   getBlurStrokes,
   hasOpGeometry,
   normalizeRotation,
+  normalizeTextFontSize,
+  textFontCss,
   type EditOp,
   type EditRotation,
   type EditState,
@@ -201,12 +205,6 @@ export function opacityToGlobalAlpha(opacity?: number | null): number {
   return Math.min(1, Math.max(0, opacity));
 }
 
-const TEXT_FONT_STACK =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
-const TEXT_LINE_HEIGHT = 1.2;
-const TEXT_PADDING_X = 0.35;
-const TEXT_PADDING_Y = 0.22;
-
 function fillRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -231,7 +229,8 @@ function fillRoundedRect(
 }
 
 /**
- * Текстовый блок: тот же расчёт метрик в превью и экспорте.
+ * Текстовый блок: та же чистая раскладка (`computeTextLayout`), что и у
+ * DOM-оверлея ввода, поэтому переносы/подложка совпадают в превью и экспорте.
  * Прозрачность (op.opacity) умножается на alpha подложки и глифов.
  */
 export function drawTextOp(
@@ -240,53 +239,50 @@ export function drawTextOp(
   width: number,
   height: number,
 ): void {
-  const text = typeof op.text === "string" ? op.text : "";
+  const text = clampTextValue(op.text);
   if (text.trim().length === 0) return;
-  const lines = text.split(/\r?\n/);
-  const fontSize = Math.max(1, (Number.isFinite(op.fontSizeNorm) ? op.fontSizeNorm : 0.08) * width);
-  const lineHeight = fontSize * TEXT_LINE_HEIGHT;
-  const cx = (Number.isFinite(op.x) ? op.x : 0.5) * width;
-  const cy = (Number.isFinite(op.y) ? op.y : 0.5) * height;
   const alpha = opacityToGlobalAlpha(op.opacity);
+  const fontSizePx = Math.max(1, normalizeTextFontSize(op.fontSizeNorm) * width);
 
   ctx.save();
   ctx.globalAlpha = alpha;
-  ctx.font = `600 ${fontSize}px ${TEXT_FONT_STACK}`;
+  ctx.font = textFontCss(fontSizePx);
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
-  const widths = lines.map((line) => {
-    try {
-      if (typeof ctx.measureText === "function") return ctx.measureText(line).width;
-    } catch {
-      /* ignore */
-    }
-    return line.length * fontSize * 0.6;
-  });
-  const maxWidth = Math.max(0, ...widths);
-  const blockHeight = lines.length * lineHeight;
-  const background = op.background ?? "none";
+  const layout = computeTextLayout(
+    { ...op, text },
+    width,
+    height,
+    (line) => {
+      try {
+        if (typeof ctx.measureText === "function") return ctx.measureText(line).width;
+      } catch {
+        /* ignore */
+      }
+      return line.length * fontSizePx * 0.6;
+    },
+  );
 
+  ctx.font = textFontCss(layout.fontSizePx);
+  const background = op.background ?? "none";
   if (background !== "none") {
-    const padX = fontSize * TEXT_PADDING_X;
-    const padY = fontSize * TEXT_PADDING_Y;
-    const radius = background === "solid" ? fontSize * 0.22 : fontSize * 0.3;
     const bgAlpha = background === "solid" ? 0.9 : 0.55;
     ctx.fillStyle = `rgba(0, 0, 0, ${bgAlpha})`;
     fillRoundedRect(
       ctx,
-      cx - maxWidth / 2 - padX,
-      cy - blockHeight / 2 - padY,
-      maxWidth + padX * 2,
-      blockHeight + padY * 2,
-      radius,
+      layout.box.x,
+      layout.box.y,
+      layout.box.w,
+      layout.box.h,
+      layout.radiusPx,
     );
   }
 
   ctx.fillStyle = op.color || "#ffffff";
-  const startY = cy - blockHeight / 2 + lineHeight / 2;
-  for (let i = 0; i < lines.length; i++) {
-    ctx.fillText(lines[i], cx, startY + i * lineHeight);
+  const startY = layout.textBox.y + layout.lineHeightPx / 2;
+  for (let i = 0; i < layout.lines.length; i++) {
+    ctx.fillText(layout.lines[i].text, layout.centerX, startY + i * layout.lineHeightPx);
   }
   ctx.restore();
 }

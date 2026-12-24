@@ -33,10 +33,24 @@ import {
   type AnchoredPopoverLayout,
 } from "@/lib/anchored-popover";
 import {
+  appendEditOp,
+  canAddTextOp,
+  countTextOps,
   createEmptyEditState,
+  createTextEditOp,
+  makeEditOpId,
+  normalizeTextBackground,
+  removeEditOp,
+  TEXT_DEFAULT_FONT_SIZE_NORM,
+  TEXT_DEFAULT_TEXT,
+  TEXT_MAX_OPS,
+  updateTextOp,
   type EditedMediaItem,
   type EditState,
   type ImageQuality,
+  type TextBackground,
+  type TextEditOp,
+  type TextOpPatch,
 } from "@/lib/image-edit";
 import { measureVideoFile, renderEditedImage } from "@/lib/image-edit-canvas";
 import {
@@ -48,13 +62,14 @@ import {
   isPresetColor,
   loadEditorColors,
   normalizeHexColor,
+  normalizeOpacity,
   pushRecentColor,
   saveEditorColors,
   type EditorColorSlot,
   type EditorColors,
   type EditorOpacities,
 } from "@/lib/image-edit-colors";
-import { EditorStage } from "./media-editor/editor-stage";
+import { EditorStage, type EditorStageTool } from "./media-editor/editor-stage";
 import { ColorPalette } from "./media-editor/color-palette";
 import { MediaPicker } from "./media-picker";
 
@@ -106,7 +121,10 @@ export function MediaPreviewModal({
   const [compression, setCompression] = useState(true);
   const [quality, setQuality] = useState<ImageQuality>("hd");
   const [caption, setCaption] = useState("");
-  const [activeTool, setActiveTool] = useState<"none" | "crop" | "draw" | "blur">("none");
+  const [activeTool, setActiveTool] = useState<EditorStageTool>("none");
+  const [textBackground, setTextBackground] = useState<TextBackground>("soft");
+  const [selectedTextId, setSelectedTextId] = useState<string | null>(null);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [brushMode, setBrushMode] = useState<"draw" | "blur">("draw");
   const [colors, setColors] = useState<EditorColors>({ ...DEFAULT_EDITOR_COLORS });
   const [opacities, setOpacities] = useState<EditorOpacities>({ ...DEFAULT_EDITOR_OPACITIES });
@@ -128,6 +146,7 @@ export function MediaPreviewModal({
   const emojiButtonRef = useRef<HTMLButtonElement>(null);
   const emojiPopoverRef = useRef<HTMLDivElement>(null);
   const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const emptyTextRemovedAtRef = useRef(0);
   const exportingRef = useRef(false);
   const seenDraftIdsRef = useRef<Set<string>>(new Set());
   exportingRef.current = exporting;
@@ -183,6 +202,9 @@ export function MediaPreviewModal({
     captionValueRef.current = "";
     captionSelectionRef.current = { start: 0, end: 0 };
     setActiveTool("none");
+    setTextBackground("soft");
+    setSelectedTextId(null);
+    setEditingTextId(null);
     setBrushMode("draw");
     setPickerOpen(false);
     setMenuOpen(false);
@@ -231,6 +253,148 @@ export function MediaPreviewModal({
     [currentId],
   );
 
+  const selectedTextOp: TextEditOp | null = useMemo(() => {
+    if (!selectedTextId) return null;
+    const found = edit.ops.find((op) => op.id === selectedTextId && op.kind === "text");
+    return found && found.kind === "text" ? found : null;
+  }, [edit.ops, selectedTextId]);
+
+  const effectiveTextColor = selectedTextOp?.color ?? colors.text;
+  const effectiveTextOpacity = selectedTextOp?.opacity ?? opacities.text;
+  const effectiveTextBackground: TextBackground = selectedTextOp
+    ? normalizeTextBackground(selectedTextOp.background)
+    : textBackground;
+  const textOpCount = countTextOps(edit.ops);
+
+  const finishTextEditing = useCallback(
+    (idToFinish?: string): boolean => {
+      const id = idToFinish ?? editingTextId;
+      if (!id) return false;
+      const state = states[currentId];
+      const op = state?.ops.find((o) => o.id === id);
+      const isEmpty = op?.kind === "text" && op.text.trim().length === 0;
+      if (isEmpty) {
+        emptyTextRemovedAtRef.current = Date.now();
+        setStates((prev) => {
+          const cur = prev[currentId];
+          if (!cur) return prev;
+          const ops = removeEditOp(cur.ops, id);
+          if (ops === cur.ops) return prev;
+          return { ...prev, [currentId]: { ...cur, ops } };
+        });
+        setSelectedTextId((prev) => (prev === id ? null : prev));
+      }
+      setEditingTextId((prev) => (prev === id ? null : prev));
+      return isEmpty;
+    },
+    [currentId, editingTextId, states],
+  );
+
+  const updateText = useCallback(
+    (id: string, patch: TextOpPatch) => {
+      setStates((prev) => {
+        const cur = prev[currentId] ?? emptyEdit();
+        const ops = updateTextOp(cur.ops, id, patch);
+        if (ops === cur.ops) return prev;
+        return { ...prev, [currentId]: { ...cur, ops } };
+      });
+    },
+    [currentId],
+  );
+
+  const addTextBlock = useCallback(
+    (x = 0.5, y = 0.5) => {
+      if (!currentId || isVideo) return;
+      const state = states[currentId] ?? emptyEdit();
+      if (!canAddTextOp(state.ops)) return;
+      const id = makeEditOpId();
+      const op = createTextEditOp({
+        id,
+        x,
+        y,
+        text: TEXT_DEFAULT_TEXT,
+        color: colors.text,
+        opacity: opacities.text,
+        fontSizeNorm: TEXT_DEFAULT_FONT_SIZE_NORM,
+        background: textBackground,
+      });
+      setStates((prev) => {
+        const cur = prev[currentId] ?? emptyEdit();
+        if (!canAddTextOp(cur.ops)) return prev;
+        return { ...prev, [currentId]: { ...cur, ops: appendEditOp(cur.ops, op) } };
+      });
+      setSelectedTextId(id);
+      setEditingTextId(id);
+    },
+    [currentId, isVideo, states, colors.text, opacities.text, textBackground],
+  );
+
+  const deleteTextBlock = useCallback(
+    (id: string) => {
+      setStates((prev) => {
+        const cur = prev[currentId];
+        if (!cur) return prev;
+        const ops = removeEditOp(cur.ops, id);
+        if (ops === cur.ops) return prev;
+        return { ...prev, [currentId]: { ...cur, ops } };
+      });
+      setSelectedTextId((prev) => (prev === id ? null : prev));
+      setEditingTextId((prev) => (prev === id ? null : prev));
+    },
+    [currentId],
+  );
+
+  const setTextColor = useCallback(
+    (next: string) => {
+      const valid = normalizeHexColor(next);
+      if (!valid) return;
+      setEditorColor("text", valid);
+      if (selectedTextId) updateText(selectedTextId, { color: valid });
+    },
+    [selectedTextId, setEditorColor, updateText],
+  );
+
+  const setTextOpacity = useCallback(
+    (next: number) => {
+      setEditorOpacity("text", next);
+      if (selectedTextId) {
+        updateText(selectedTextId, { opacity: normalizeOpacity(next) });
+      }
+    },
+    [selectedTextId, setEditorOpacity, updateText],
+  );
+
+  const changeTextBackground = useCallback(
+    (next: TextBackground) => {
+      setTextBackground(next);
+      if (selectedTextId) updateText(selectedTextId, { background: next });
+    },
+    [selectedTextId, updateText],
+  );
+
+  const deactivateTool = useCallback(() => {
+    finishTextEditing();
+    setActiveTool("none");
+    setSelectedTextId(null);
+  }, [finishTextEditing]);
+
+  // Выделение и режим редактирования эфемерны: если операцию убрали
+  // (Undo/сброс/смена кадра), указатели на неё очищаются.
+  useEffect(() => {
+    if (
+      selectedTextId &&
+      !edit.ops.some((op) => op.id === selectedTextId && op.kind === "text")
+    ) {
+      setSelectedTextId(null);
+    }
+    if (
+      editingTextId &&
+      !edit.ops.some((op) => op.id === editingTextId && op.kind === "text")
+    ) {
+      setEditingTextId(null);
+    }
+  }, [edit.ops, selectedTextId, editingTextId]);
+
   const requestClose = useCallback(() => {
     if (exportingRef.current) return;
     if (dirty) {
@@ -258,15 +422,30 @@ export function MediaPreviewModal({
         setEmojiOpen(false);
         return;
       }
+      if (editingTextId) {
+        finishTextEditing();
+        return;
+      }
       if (activeTool !== "none") {
+        finishTextEditing();
         setActiveTool("none");
+        setSelectedTextId(null);
         return;
       }
       requestClose();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, activeTool, menuOpen, emojiOpen, pickerOpen, requestClose]);
+  }, [
+    open,
+    activeTool,
+    menuOpen,
+    emojiOpen,
+    pickerOpen,
+    editingTextId,
+    finishTextEditing,
+    requestClose,
+  ]);
 
   // Android back: инструмент → модалка (верхний слой над шторкой).
   useEffect(() => {
@@ -288,14 +467,29 @@ export function MediaPreviewModal({
           setEmojiOpen(false);
           return;
         }
+        if (editingTextId) {
+          finishTextEditing();
+          return;
+        }
         if (activeTool !== "none") {
+          finishTextEditing();
           setActiveTool("none");
+          setSelectedTextId(null);
           return;
         }
         requestClose();
       },
     });
-  }, [open, menuOpen, emojiOpen, pickerOpen, activeTool, requestClose]);
+  }, [
+    open,
+    menuOpen,
+    emojiOpen,
+    pickerOpen,
+    activeTool,
+    editingTextId,
+    finishTextEditing,
+    requestClose,
+  ]);
 
   const updateEmojiLayout = useCallback(() => {
     const anchorEl = emojiButtonRef.current;
@@ -352,6 +546,8 @@ export function MediaPreviewModal({
     setLocalDrafts(next);
     setActiveIndex(Math.min(safeIndex, next.length - 1));
     setActiveTool("none");
+    setSelectedTextId(null);
+    setEditingTextId(null);
     setStates((prev) => {
       const n = { ...prev };
       delete n[current.draftId];
@@ -362,6 +558,17 @@ export function MediaPreviewModal({
 
   const undo = () => {
     if (isVideo) return;
+    // Undo во время редактирования пустого блока отменяет сам пустой блок,
+    // не снимая заодно предыдущую операцию. Учитываем и blur от нажатия на
+    // кнопку (textarea теряет фокус и удаляет пустой блок до click).
+    if (finishTextEditing()) return;
+    if (
+      emptyTextRemovedAtRef.current > 0 &&
+      Date.now() - emptyTextRemovedAtRef.current < 500
+    ) {
+      emptyTextRemovedAtRef.current = 0;
+      return;
+    }
     updateEdit((prev) => {
       if (prev.ops.length > 0) return { ...prev, ops: prev.ops.slice(0, -1) };
       if (prev.crop) return { ...prev, crop: null };
@@ -372,27 +579,38 @@ export function MediaPreviewModal({
 
   const resetCurrent = () => {
     if (!currentId) return;
+    setSelectedTextId(null);
+    setEditingTextId(null);
     setStates((prev) => ({ ...prev, [currentId]: emptyEdit() }));
   };
 
-  const openTool = (tool: "crop" | "draw" | "blur") => {
+  const openTool = (tool: "crop" | "draw" | "blur" | "text") => {
     if (isVideo) return;
+    finishTextEditing();
     setPickerOpen(false);
     setMenuOpen(false);
     setEmojiOpen(false);
     if (tool === "draw") {
       setActiveTool((prev) => (prev === "draw" || prev === "blur" ? "none" : "draw"));
       setBrushMode("draw");
+      setSelectedTextId(null);
     } else if (tool === "blur") {
       setActiveTool((prev) => (prev === "blur" ? "none" : "blur"));
       setBrushMode("blur");
+      setSelectedTextId(null);
+    } else if (tool === "text") {
+      setActiveTool((prev) => (prev === "text" ? "none" : "text"));
+      setSelectedTextId(null);
     } else {
       setActiveTool((prev) => (prev === "crop" ? "none" : "crop"));
+      setSelectedTextId(null);
     }
   };
 
   const toggleBrushMode = () => {
+    finishTextEditing();
     setPickerOpen(false);
+    setSelectedTextId(null);
     setBrushMode((m) => (m === "draw" ? "blur" : "draw"));
     setActiveTool((prev) => (prev === "draw" || prev === "blur" ? (brushMode === "draw" ? "blur" : "draw") : "draw"));
   };
@@ -566,12 +784,82 @@ export function MediaPreviewModal({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTool("none")}
+            onClick={deactivateTool}
             className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold bg-primary text-primary-foreground"
           >
             <TbCheck className="w-4 h-4" />
             Готово
           </button>
+        </>
+      ) : activeTool === "text" ? (
+        <>
+          <ColorPalette
+            label="Цвет текста"
+            value={effectiveTextColor}
+            opacity={effectiveTextOpacity}
+            recentColors={recentColors}
+            onChange={setTextColor}
+            onOpacityChange={setTextOpacity}
+            onAddRecent={addRecentColor}
+            open={pickerOpen}
+            onOpenChange={setPickerOpen}
+            isMobile={isMobile}
+          />
+          <div
+            role="group"
+            aria-label="Подложка текста"
+            className="flex rounded-lg bg-white/5 p-0.5 text-xs"
+          >
+            {(["none", "soft", "solid"] as const).map((bg) => (
+              <button
+                key={bg}
+                type="button"
+                aria-pressed={effectiveTextBackground === bg}
+                onClick={() => changeTextBackground(bg)}
+                className={cn(
+                  "rounded-md px-2 py-1 transition-colors duration-150",
+                  effectiveTextBackground === bg
+                    ? "bg-white/15 text-white"
+                    : "text-zinc-400 hover:text-zinc-200",
+                )}
+              >
+                {bg === "none" ? "Без фона" : bg === "soft" ? "Мягкая" : "Плотная"}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => addTextBlock(0.5, 0.5)}
+            disabled={textOpCount >= TEXT_MAX_OPS}
+            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-100 bg-white/10 hover:bg-white/15 disabled:opacity-40"
+          >
+            + Добавить
+          </button>
+          <button
+            type="button"
+            onClick={() => selectedTextId && deleteTextBlock(selectedTextId)}
+            disabled={!selectedTextOp}
+            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-red-300 hover:bg-red-500/10 disabled:opacity-40"
+          >
+            Удалить
+          </button>
+          <button
+            type="button"
+            onClick={undo}
+            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/10"
+          >
+            Отменить
+          </button>
+          <button
+            type="button"
+            onClick={deactivateTool}
+            className="rounded-lg px-2.5 py-1.5 text-xs font-semibold bg-primary text-primary-foreground"
+          >
+            Готово
+          </button>
+          <span className="w-full text-center text-[11px] text-zinc-400">
+            Тапните по фото, чтобы добавить текст; перетаскивайте блок и ручку размера
+          </span>
         </>
       ) : (
         <>
@@ -631,7 +919,7 @@ export function MediaPreviewModal({
           </button>
           <button
             type="button"
-            onClick={() => setActiveTool("none")}
+            onClick={deactivateTool}
             className="rounded-lg px-2.5 py-1.5 text-xs font-semibold bg-primary text-primary-foreground"
           >
             Готово
@@ -789,7 +1077,7 @@ export function MediaPreviewModal({
             type="button"
             aria-label="Закрыть"
             onClick={() => {
-              if (activeTool !== "none") setActiveTool("none");
+              if (activeTool !== "none") deactivateTool();
               else requestClose();
             }}
             className="w-10 h-10 rounded-full flex items-center justify-center text-zinc-200 hover:bg-white/10"
@@ -817,6 +1105,13 @@ export function MediaPreviewModal({
             color={colors.draw}
             opacity={opacities.draw}
             brushSize={brushSize}
+            selectedTextId={selectedTextId}
+            editingTextId={editingTextId}
+            onSelectText={setSelectedTextId}
+            onStartEditText={setEditingTextId}
+            onFinishEditText={finishTextEditing}
+            onCreateText={addTextBlock}
+            onUpdateText={updateText}
             onEditChange={updateEdit}
           />
           {localDrafts.length > 1 && activeTool === "none" && (
@@ -842,7 +1137,7 @@ export function MediaPreviewModal({
         <div className="shrink-0 border-t border-white/[0.06] bg-black/90">
           {captionBlock}
           <div
-            className="px-3 pt-2 flex items-center gap-2"
+            className="px-3 pt-2 flex items-center gap-1"
             style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 8px)" }}
           >
             <button
@@ -852,7 +1147,7 @@ export function MediaPreviewModal({
               disabled={isVideo}
               onClick={() => openTool("crop")}
               className={cn(
-                "h-11 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium",
+                "h-11 px-2 rounded-xl flex items-center gap-1 text-xs font-medium",
                 activeTool === "crop" ? "bg-white/10 text-primary" : "text-zinc-300",
                 isVideo && "opacity-40",
               )}
@@ -867,7 +1162,7 @@ export function MediaPreviewModal({
               disabled={isVideo}
               onClick={() => openTool(activeTool === "draw" || activeTool === "blur" ? "draw" : "draw")}
               className={cn(
-                "h-11 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium",
+                "h-11 px-2 rounded-xl flex items-center gap-1 text-xs font-medium",
                 activeTool === "draw" || activeTool === "blur" ? "bg-white/10 text-primary" : "text-zinc-300",
                 isVideo && "opacity-40",
               )}
@@ -877,9 +1172,23 @@ export function MediaPreviewModal({
             </button>
             <button
               type="button"
+              title={isVideo ? "Видео не редактируется" : "Текст на фото"}
+              aria-label="Текст на фото"
+              disabled={isVideo}
+              onClick={() => openTool("text")}
+              className={cn(
+                "h-11 w-11 rounded-xl flex items-center justify-center text-sm font-semibold",
+                activeTool === "text" ? "bg-white/10 text-primary" : "text-zinc-300",
+                isVideo && "opacity-40",
+              )}
+            >
+              Aa
+            </button>
+            <button
+              type="button"
               aria-label="Качество"
               onClick={cycleQuality}
-              className="h-9 px-2.5 rounded-full bg-white/10 text-[11px] font-semibold text-zinc-100"
+              className="h-9 px-2 rounded-full bg-white/10 text-[11px] font-semibold text-zinc-100"
             >
               {qualityLabel}
             </button>
@@ -1030,6 +1339,13 @@ export function MediaPreviewModal({
             color={colors.draw}
             opacity={opacities.draw}
             brushSize={brushSize}
+            selectedTextId={selectedTextId}
+            editingTextId={editingTextId}
+            onSelectText={setSelectedTextId}
+            onStartEditText={setEditingTextId}
+            onFinishEditText={finishTextEditing}
+            onCreateText={addTextBlock}
+            onUpdateText={updateText}
             onEditChange={updateEdit}
           />
 
@@ -1041,7 +1357,7 @@ export function MediaPreviewModal({
                   type="button"
                   onClick={() => {
                     setActiveIndex(i);
-                    setActiveTool("none");
+                    deactivateTool();
                   }}
                   className={cn(
                     "w-[52px] h-[52px] shrink-0 rounded-lg overflow-hidden bg-black/50",
@@ -1091,6 +1407,22 @@ export function MediaPreviewModal({
                 )}
               >
                 <TbBrush className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                title={isVideo ? "Видео не редактируется" : "Текст на фото"}
+                aria-label="Текст на фото"
+                disabled={isVideo}
+                onClick={() => openTool("text")}
+                className={cn(
+                  "w-9 h-9 rounded-xl flex items-center justify-center text-sm font-semibold",
+                  activeTool === "text"
+                    ? "bg-white/10 text-primary"
+                    : "text-zinc-300 hover:bg-white/10",
+                  isVideo && "opacity-40 cursor-not-allowed",
+                )}
+              >
+                Aa
               </button>
               <button
                 type="button"

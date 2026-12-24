@@ -8,9 +8,12 @@ type Handle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "move";
 export function CropLayer({
   crop,
   onChange,
+  readOnly = false,
 }: {
   crop: NormalizedRect | null;
   onChange: (rect: NormalizedRect) => void;
+  /** Только затемнение вне области кропа (например, поверх инструмента «Текст»). */
+  readOnly?: boolean;
 }) {
   const rect = normalizeCrop(crop);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -64,6 +67,22 @@ export function CropLayer({
     { id: "sw", className: "left-0 bottom-0 -translate-x-1/2 translate-y-1/2 cursor-nesw-resize" },
     { id: "w", className: "left-0 top-1/2 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize" },
   ];
+
+  if (readOnly) {
+    return (
+      <div aria-hidden data-crop-overlay className="absolute inset-0 z-20 pointer-events-none">
+        <div
+          className="absolute border border-white/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.55)]"
+          style={{
+            left: `${rect.x * 100}%`,
+            top: `${rect.y * 100}%`,
+            width: `${rect.w * 100}%`,
+            height: `${rect.h * 100}%`,
+          }}
+        />
+      </div>
+    );
+  }
 
   return (
     <div
