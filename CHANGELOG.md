@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Fixed — Documents and legacy photo files routing
+
+- **Explicit document flag** (`lib/files.ts`, `hooks/echo/types.ts`, `lib/image-edit.ts`, `components/echo/app/chat-input.tsx`, `components/echo/app/attachment-sheet.tsx`, `components/echo/app/media-preview-modal.tsx`, `components/echo/app/chat-area.tsx`):
+  - added `asDocument?: boolean` to `FileMeta`, `FilePayload`, `PendingMedia`, offline queue serialization and `EditedMediaItem`;
+  - desktop hidden file input («Файл без сжатия»), mobile File-tab non-media files and the editor's «Отправить как файл» action now explicitly send `asDocument: true`; `chat-area.onSendFile` carries the flag into optimistic messages, final `content`, offline retry and the pending queue;
+  - `messagePreview()` shows `📎 name` / `📎 Файл` for documents even with an image MIME.
+- **Safe attachment routing** (`lib/image-attachment.ts`, `components/echo/app/image-bubble.tsx`, `components/echo/app/secure-image.tsx`, `components/echo/app/message-bubble.tsx`):
+  - `getImageAttachment()` no longer infers photos from MIME alone: `type:"file"` opens `ImageBubble` only with explicit `mediaKind === "image"`, an image MIME and no `asDocument`; legacy `type:"image"` is unchanged;
+  - old `file` + `image/*` messages without `mediaKind` fall back to `FileBubble` with name/size/download intact;
+  - file-backed `ImageBubble` shows an embedded file fallback (name, size, «Открыть файл») instead of a blank scene when decoding/loading finally fails.
+- **Forwarding** (`lib/forward-message.ts`, `lib/forward.ts`): forwarded files keep `asDocument`, `mediaKind` and media dimensions/quality so routing does not change after forwarding.
+- **Tests** (`tests/image-attachment.test.mjs`, `tests/network-queue.test.mjs`, `tests/stubs/tauri-*.mjs`, `tests/stubs/tus.mjs`): getImageAttachment matrix (legacy file+image, mediaKind image/video, asDocument priority, MIME mismatch, legacy type image), makeFileMeta/parseFileMeta round-trip, messagePreview document output, and queue serialization preserving `asDocument`.
+- **Verification:** `pnpm test` 178/178 and `npx tsc --noEmit` pass.
+
 ### Fixed — Shared emoji picker in media preview caption
 
 - **Caption picker** (`components/echo/app/media-preview-modal.tsx`, `components/echo/app/media-picker.tsx`): replaced the hardcoded 16-emoji grid with the shared `MediaPicker`, rendered through a `createPortal` fixed popover (340×420 on desktop, clamped to the viewport on mobile) so it is not clipped by the modal's `overflow-hidden`;

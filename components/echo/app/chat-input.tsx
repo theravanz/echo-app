@@ -57,7 +57,7 @@ interface ChatInputProps {
   isFullPickerOpen: boolean;
   onToggleFullPicker: () => void;
   onSendVoice?: (blob: Blob, durationSec: number) => void;
-  onSendFile?: (file: File) => void;
+  onSendFile?: (file: File, options?: { asDocument?: boolean }) => void;
   /** Desktop-меню «Фото или видео» / fallback-пикер → черновики → редактор. */
   onMediaFilesSelected?: (files: File[]) => void;
   /** Mobile (< 768px): скрепка открывает AttachmentSheet. */
@@ -644,7 +644,7 @@ export function ChatInput({
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     e.currentTarget.value = ""; // сброс — повторный выбор того же файла тоже сработает
-                    if (f) onSendFile?.(f);
+                    if (f) onSendFile?.(f, { asDocument: true });
                   }}
                 />
                 <div

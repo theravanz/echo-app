@@ -1223,6 +1223,7 @@ export function ChatArea({
       edited?: boolean;
       quality?: "sd" | "hd" | "original";
       mediaKind?: "image" | "video";
+      asDocument?: boolean;
       localPreviewUrl?: string;
       localWidth?: number;
       localHeight?: number;
@@ -1258,6 +1259,7 @@ export function ChatArea({
     if (typeof extra?.edited === "boolean") metaExtra.edited = extra.edited;
     if (extra?.quality === "sd" || extra?.quality === "hd" || extra?.quality === "original") metaExtra.quality = extra.quality;
     if (extra?.mediaKind === "image" || extra?.mediaKind === "video") metaExtra.mediaKind = extra.mediaKind;
+    if (typeof extra?.asDocument === "boolean") metaExtra.asDocument = extra.asDocument;
     const previewUrl = extra?.localPreviewUrl;
 
       // Оптимистичный UI только если файл летит в ОТКРЫТЫЙ чат.
@@ -1524,6 +1526,7 @@ export function ChatArea({
         edited: item.edited,
         quality: item.quality,
         mediaKind: item.kind,
+        asDocument: item.asDocument,
         localPreviewUrl,
         localWidth: item.width,
         localHeight: item.height,
@@ -2123,7 +2126,7 @@ export function ChatArea({
             setEditingMessage={setEditingMessageSafe}
             onSend={() => handleSendMessage(selectedChat, user!, newMessage, "text", undefined, enqueuePending)}
             onSendVoice={(blob, sec) => handleSendVoice(selectedChat, user!, blob, sec, enqueuePending)}
-            onSendFile={onSendFile}
+            onSendFile={(file, options) => onSendFile(file, selectedChat?.id, options)}
             onMediaFilesSelected={(files) => {
               void routeIncomingFiles(files, "dialog", selectedChat?.id);
             }}
@@ -2155,7 +2158,7 @@ export function ChatArea({
           open={attachmentSheetOpen && isMobile}
           isMobile={isMobile}
           onClose={closeAttachmentSheet}
-          onSendFile={(file) => onSendFile(file, selectedChat?.id)}
+          onSendFile={(file, options) => onSendFile(file, selectedChat?.id, options)}
           onNextAssetIds={handleSheetNext}
           onMediaFilesFromFileTab={handleSheetMediaFiles}
           onCameraCapture={handleSheetCamera}

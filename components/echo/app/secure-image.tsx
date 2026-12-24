@@ -76,6 +76,7 @@ export function SecureImage({
   imgRef,
   onLoad,
   onDecoded,
+  onError,
 }: {
   src?: string | null;
   bucket: string;
@@ -97,6 +98,8 @@ export function SecureImage({
   imgRef?: Ref<HTMLImageElement>;
   onLoad?: (e: SyntheticEvent<HTMLImageElement>) => void;
   onDecoded?: (size: { width: number; height: number }) => void;
+  /** Финальная ошибка загрузки/декодирования (после одной попытки refresh). */
+  onError?: () => void;
 }) {
   const isPublicBucket = PUBLIC_BUCKETS.has(bucket);
   const hasAttachment = Boolean(attachment?.meta?.path && attachment?.meta?.nonce && attachment?.keyUserId);
@@ -156,15 +159,24 @@ export function SecureImage({
     if (effectiveSrc.startsWith("blob:") || effectiveSrc.startsWith("data:")) {
       if (hasAttachment) {
         const key = `att|${attachment?.meta?.path ?? ""}|${attachment?.meta?.nonce ?? ""}`;
-        if (refreshedKey === key) return;
+        if (refreshedKey === key) {
+          onError?.();
+          return;
+        }
         setRefreshedKey(key);
         invalidateAttachmentImage(attachment?.meta);
         attachmentState.refresh();
         return;
       }
-      if (!hasV2) return;
+      if (!hasV2) {
+        onError?.();
+        return;
+      }
       const key = `${bucket}|${media?.mediaId ?? ""}|${media?.keyId ?? ""}`;
-      if (refreshedKey === key) return;
+      if (refreshedKey === key) {
+        onError?.();
+        return;
+      }
       setRefreshedKey(key);
       v2.refresh();
       return;
@@ -173,10 +185,14 @@ export function SecureImage({
       !effectiveSrc.includes("/storage/v1/object/") &&
       !effectiveSrc.includes("token=")
     ) {
+      onError?.();
       return;
     }
     const refreshKey = `${bucket}|${path ?? ""}|${nonce ?? ""}|${src ?? ""}`;
-    if (refreshedKey === refreshKey) return;
+    if (refreshedKey === refreshKey) {
+      onError?.();
+      return;
+    }
     setRefreshedKey(refreshKey);
     invalidateSignedStorageUrl(bucket, effectiveSrc);
     if (src) invalidateSignedStorageUrl(bucket, src);

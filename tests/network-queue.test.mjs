@@ -132,6 +132,39 @@ test("parseLegacyQueue/parseQueueItem отбрасывают битые запи
   assert.equal(parseQueueItem(JSON.stringify({ id: "local_a" })), null);
 });
 
+test("parseQueueItem сохраняет asDocument в media и content офлайн-очереди", () => {
+  const content = JSON.stringify({
+    path: "sender/file-1.enc",
+    nonce: "nonce-1",
+    mime: "image/jpeg",
+    name: "photo.jpg",
+    size: 1234,
+    to: "peer-1",
+    kind: "file",
+    mediaKind: "image",
+    asDocument: true,
+  });
+  const item = makeItem({
+    type: "file",
+    content,
+    media: {
+      kind: "file",
+      outboxPath: "outbox/local_a.enc",
+      remotePath: "sender/file-1.enc",
+      nonce: "nonce-1",
+      mime: "image/jpeg",
+      name: "photo.jpg",
+      size: 1234,
+      mediaKind: "image",
+      asDocument: true,
+    },
+  });
+  const parsed = parseQueueItem(JSON.stringify(item));
+  assert.ok(parsed);
+  assert.equal(parsed.media.asDocument, true);
+  assert.equal(parsed.content, content);
+});
+
 test("queueBackoffDelayMs: экспонента, предельная степень и equal jitter в границах", () => {
   assert.equal(QUEUE_BACKOFF_BASE_MS, 1_000);
   assert.equal(QUEUE_BACKOFF_MAX_EXP, 8);

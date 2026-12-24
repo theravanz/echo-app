@@ -62,6 +62,8 @@ export interface EditedMediaItem {
   quality: ImageQuality;
   /** Тумблер «Сжать». */
   compression: boolean;
+  /** Отправка как документа («Отправить как файл») — не ImageBubble. */
+  asDocument?: boolean;
   /** Не фатальное предупреждение (GIF-анимация, уменьшение для canvas и т.п.). */
   warning?: string;
 }

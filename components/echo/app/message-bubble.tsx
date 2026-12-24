@@ -802,6 +802,7 @@ export const MessageBubble = memo(({
           localPreviewUrl={(msg as any)?._localPreviewUrl}
           onFileCancel={onFileCancel}
           onFileResume={onFileResume}
+          onFileOpen={onFileOpen}
           replyNode={
             msg.reply_to ? (
               <div className="w-full max-w-[280px]">

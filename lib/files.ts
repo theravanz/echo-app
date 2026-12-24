@@ -50,6 +50,8 @@ export interface FileMeta {
   edited?: boolean;
   quality?: "sd" | "hd" | "original";
   mediaKind?: "image" | "video";
+  /** Явный признак документа: приоритетнее mediaKind/MIME (никогда не ImageBubble). */
+  asDocument?: boolean;
 }
 
 export type UploadStatus = "uploading" | "paused" | "error";
@@ -119,6 +121,9 @@ function optionalMediaFields(raw: any): Partial<FileMeta> {
   }
   if (raw?.mediaKind === "image" || raw?.mediaKind === "video") {
     out.mediaKind = raw.mediaKind;
+  }
+  if (typeof raw?.asDocument === "boolean") {
+    out.asDocument = raw.asDocument;
   }
   return out;
 }
@@ -446,6 +451,7 @@ export interface FilePayload {
   edited?: boolean;
   quality?: "sd" | "hd" | "original";
   mediaKind?: "image" | "video";
+  asDocument?: boolean;
 }
 
 /**
@@ -458,7 +464,7 @@ export async function encryptFilePayload(
   file: File,
   pubkeyOverride?: string | null,
   extraMeta?: Partial<
-    Pick<FilePayload, "width" | "height" | "caption" | "durationMs" | "edited" | "quality" | "mediaKind">
+    Pick<FilePayload, "width" | "height" | "caption" | "durationMs" | "edited" | "quality" | "mediaKind" | "asDocument">
   >,
 ): Promise<FilePayload> {
   const pubkey = pubkeyOverride || (await getPublicKey(receiverId));
@@ -494,6 +500,7 @@ export function makeFileMeta(
     edited?: boolean;
     quality?: "sd" | "hd" | "original";
     mediaKind?: "image" | "video";
+    asDocument?: boolean;
   },
   receiverId: string,
 ): FileMeta {
@@ -514,6 +521,7 @@ export function makeFileMeta(
   if (typeof p.edited === "boolean") meta.edited = p.edited;
   if (p.quality === "sd" || p.quality === "hd" || p.quality === "original") meta.quality = p.quality;
   if (p.mediaKind === "image" || p.mediaKind === "video") meta.mediaKind = p.mediaKind;
+  if (typeof p.asDocument === "boolean") meta.asDocument = p.asDocument;
   return meta;
 }
 

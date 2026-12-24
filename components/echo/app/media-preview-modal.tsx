@@ -1098,6 +1098,7 @@ export function MediaPreviewModal({
               edited: false,
               quality: "original",
               compression: false,
+              asDocument: true,
             });
           } else {
             const item = await renderEditedImage(d.file, emptyEdit(), {
@@ -1106,7 +1107,7 @@ export function MediaPreviewModal({
               compression: false,
               quality: "original",
             });
-            results.push(item);
+            results.push({ ...item, asDocument: true });
           }
         }
         const finalCaption = caption.trim().length > 0 ? caption.slice(0, MAX_CAPTION) : "";

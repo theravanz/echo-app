@@ -34,8 +34,11 @@ export const messagePreview = (msg: any): string => {
     if (!meta && typeof msg.content === "string") {
       try { meta = JSON.parse(msg.content); } catch { /* ignore */ }
     }
+    if (meta?.asDocument === true) {
+      return meta?.name ? `📎 ${meta.name}` : "📎 Файл";
+    }
     const mime = String(meta?.mime || "").toLowerCase();
-    if (meta?.mediaKind === "image" || mime.startsWith("image/")) {
+    if (meta?.mediaKind === "image") {
       return meta?.caption?.trim?.() || "🖼 Фото";
     }
     if (meta?.mediaKind === "video" || mime.startsWith("video/")) {

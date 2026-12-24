@@ -1,11 +1,12 @@
 "use client";
 
-import React, { memo, useMemo, useRef, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import {
   TbCheck as Check,
   TbChecks as CheckCheck,
   TbClock as Clock,
+  TbFile,
   TbPlayerPlayFilled as Play,
   TbX as X,
   TbRotateClockwise as ResumeIcon,
@@ -52,11 +53,16 @@ export interface ImageBubbleProps {
   localPreviewUrl?: string;
   onFileCancel?: (msg: any) => void;
   onFileResume?: (msg: any) => void;
+  /** Открыть вложение системным приложением (fallback файла при ошибке фото). */
+  onFileOpen?: (msg: any) => void;
   /** Готовый ReplyQuote самого MessageBubble (чтобы не дублировать логику). */
   replyNode?: React.ReactNode;
 }
 
 const isPendingStatus = (status?: string) => status === "pending" || status === "sending";
+
+const formatBytes = (n: number) =>
+  n < 1024 ? `${n} Б` : n < 1048576 ? `${(n / 1024).toFixed(1)} КБ` : `${(n / 1048576).toFixed(1)} МБ`;
 
 function DeliveryIcons({ status, isMe, className }: { status?: string; isMe: boolean; className?: string }) {
   if (!isMe) return null;
@@ -126,9 +132,11 @@ export const ImageBubble = memo(function ImageBubble({
   localPreviewUrl,
   onFileCancel,
   onFileResume,
+  onFileOpen,
   replyNode,
 }: ImageBubbleProps) {
   const meta = attachment.meta;
+  const isFileBacked = msg?.type === "file";
   const caption = (attachment.caption || "").trim();
   const hasCaption = caption.length > 0;
   const time = msg?.created_at
@@ -146,6 +154,7 @@ export const ImageBubble = memo(function ImageBubble({
     metaW > 0 && metaH > 0 ? { w: metaW, h: metaH } : null,
   );
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [imageLoadFailed, setImageLoadFailed] = useState(false);
   const sceneRef = useRef<HTMLDivElement>(null);
   const touchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressClickRef = useRef(false);
@@ -185,6 +194,12 @@ export const ImageBubble = memo(function ImageBubble({
     groupKeyB64,
     Boolean(!previewUrl && meta.path && meta.nonce),
   );
+  const attachmentFailed =
+    !previewUrl && (resolvedBlob.status === "corrupted" || resolvedBlob.status === "denied");
+  const showFileFallback = isFileBacked && (imageLoadFailed || attachmentFailed);
+  useEffect(() => {
+    setImageLoadFailed(false);
+  }, [meta.path, meta.nonce, previewUrl]);
   const lightboxSrc = previewUrl ?? (resolvedBlob.status === "ready" ? resolvedBlob.url : null);
   const geometry = useMemo(
     () =>
@@ -351,6 +366,10 @@ export const ImageBubble = memo(function ImageBubble({
             className="relative overflow-hidden bg-zinc-900/60 cursor-pointer"
             style={sceneStyle}
             onClick={() => {
+              if (showFileFallback) {
+                onFileOpen?.(msg);
+                return;
+              }
               if (suppressClickRef.current) {
                 suppressClickRef.current = false;
                 return;
@@ -374,7 +393,27 @@ export const ImageBubble = memo(function ImageBubble({
                 geometry.mode === "tall" && "justify-start",
               )}
             >
-              {previewUrl || (meta.path && meta.nonce) ? (
+              {showFileFallback ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onFileOpen?.(msg);
+                  }}
+                  className="w-full h-full min-h-[96px] flex flex-col items-center justify-center gap-1.5 p-3 bg-white/[0.04] text-center cursor-pointer"
+                >
+                  <TbFile className="w-6 h-6 text-white/60" />
+                  <span className="max-w-full truncate text-xs font-medium text-white/85">
+                    {meta.name || "Файл"}
+                  </span>
+                  <span className="text-[10px] text-white/50 tabular-nums">
+                    {formatBytes(Number(meta.size) || 0)}
+                  </span>
+                  {onFileOpen && (
+                    <span className="text-[11px] text-primary">Открыть файл</span>
+                  )}
+                </button>
+              ) : previewUrl || (meta.path && meta.nonce) ? (
                 <SecureImage
                   bucket="files"
                   attachment={attachmentArg}
@@ -395,6 +434,7 @@ export const ImageBubble = memo(function ImageBubble({
                   fetchPriority={uploading ? "high" : "auto"}
                   draggable={false}
                   onDecoded={handleDecoded}
+                  onError={() => setImageLoadFailed(true)}
                   fallback={
                     <div
                       className="w-full h-full flex items-center justify-center bg-white/[0.04]"

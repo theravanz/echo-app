@@ -276,6 +276,7 @@ export interface PendingMedia {
   edited?: boolean;
   quality?: 'sd' | 'hd' | 'original';
   mediaKind?: 'image' | 'video';
+  asDocument?: boolean;
 }
 
 /**

@@ -178,6 +178,13 @@ async function prepareForwardedMedia(
   const mime = media.mime || "application/octet-stream";
   const name = mediaFileName(media, post);
   const file = new File([bytes as unknown as BlobPart], name, { type: mime });
+  const extra: Partial<FileMeta> = {};
+  if (mime.toLowerCase().startsWith("image/")) extra.mediaKind = "image";
+  else if (mime.toLowerCase().startsWith("video/")) extra.mediaKind = "video";
+  if (typeof media.width === "number" && media.width > 0) extra.width = Math.round(media.width);
+  if (typeof media.height === "number" && media.height > 0) extra.height = Math.round(media.height);
+  if (typeof media.duration === "number" && media.duration > 0) extra.durationMs = Math.round(media.duration);
+  if ((media as any).asDocument === true) extra.asDocument = true;
 
   if (targetChat.type === "group") {
     const groupKey = targetChat.msg_key_0;
@@ -186,7 +193,7 @@ async function prepareForwardedMedia(
     }
     // v:3 / enc='group': один шифротекст читают все участники группы.
     const handle = encryptAndUploadGroupFile(user.id, targetChat.id, groupKey, file);
-    return await handle.metaPromise;
+    return { ...(await handle.metaPromise), ...extra };
   }
 
   // DM: NaCl box под публичный ключ получателя, v:2 (сырые байты).
@@ -195,6 +202,7 @@ async function prepareForwardedMedia(
     targetChat.id,
     file,
     targetChat.public_key ?? null,
+    extra,
   );
   await uploadFileCipher(payload.cipher, payload.remotePath);
   return makeFileMeta(payload, targetChat.id);

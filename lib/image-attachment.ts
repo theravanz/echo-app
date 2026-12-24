@@ -40,9 +40,10 @@ export function parseImageAttachment(content: unknown): ImageAttachment | null {
 
 /**
  * Распознать фото-вложение в сообщении:
- *  A) msg.type === "image" — legacy/будущие клиенты;
- *  B) msg.type === "file" + mime image/* (или mediaKind === "image");
- *  C) иначе null.
+ *  A) msg.type === "image" — legacy/будущие клиенты (ветка не меняется);
+ *  B) msg.type === "file" — только при явном mediaKind === "image",
+ *     MIME image/* и отсутствии asDocument;
+ *  C) иначе null (старые file + image/* без mediaKind → FileBubble).
  */
 export function getImageAttachment(
   msg: any,
@@ -59,10 +60,10 @@ export function getImageAttachment(
   } else if (msg.type === "file") {
     meta = metaFromContent(msg.content) ?? (msg.file as FileMeta | null | undefined) ?? null;
     if (!meta) return null;
+    if (meta.asDocument) return null;
+    if (meta.mediaKind !== "image") return null;
     const mime = String(meta.mime || "").toLowerCase();
-    const isImage = meta.mediaKind === "image" || mime.startsWith("image/");
-    if (!isImage || meta.mediaKind === "video") return null;
-    if (!meta.mediaKind) meta = { ...meta, mediaKind: "image" };
+    if (!mime.startsWith("image/")) return null;
   } else {
     return null;
   }

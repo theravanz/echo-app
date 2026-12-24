@@ -227,6 +227,15 @@ export async function forwardChatMessageToChat(
     const newMeta: FileMeta = {
       ...(await encryptFileForChat(deps, file)),
       forward: meta.forward ?? message.forward ?? deps.source,
+      // Пересылка не должна менять маршрутизацию вложения: документ остаётся
+      // документом, а фото/видео — медиа редактора.
+      ...(typeof meta.asDocument === "boolean" ? { asDocument: meta.asDocument } : {}),
+      ...(meta.mediaKind ? { mediaKind: meta.mediaKind } : {}),
+      ...(meta.width ? { width: meta.width } : {}),
+      ...(meta.height ? { height: meta.height } : {}),
+      ...(meta.durationMs ? { durationMs: meta.durationMs } : {}),
+      ...(typeof meta.edited === "boolean" ? { edited: meta.edited } : {}),
+      ...(meta.quality ? { quality: meta.quality } : {}),
     };
     const content = JSON.stringify(newMeta);
     const inserted = await insertRow({

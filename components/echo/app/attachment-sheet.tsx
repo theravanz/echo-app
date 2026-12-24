@@ -39,7 +39,7 @@ export interface AttachmentSheetProps {
   isMobile: boolean;
   onClose: () => void;
   /** Не-медиа файлы из вкладки File уходят прежним путём (без сжатия). */
-  onSendFile: (file: File) => void;
+  onSendFile: (file: File, options?: { asDocument?: boolean }) => void;
   /** «Далее (N)»: прочитать выбранные assetId и открыть MediaPreviewModal. */
   onNextAssetIds: (ids: string[]) => Promise<void> | void;
   /** Медиа из вкладки File → черновики → MediaPreviewModal. */
@@ -271,7 +271,7 @@ function AttachmentSheetContent({
     e.currentTarget.value = "";
     if (!files.length) return;
     const { media, other } = partitionMediaFiles(files);
-    for (const file of other) onSendFile(file);
+    for (const file of other) onSendFile(file, { asDocument: true });
     if (!media.length) return;
     setBusy(true);
     void (async () => {
