@@ -68,6 +68,16 @@
   --sidebar-accent-foreground: oklch(0.98 0.01 280);
   --sidebar-border: oklch(0.18 0.03 280);
   --sidebar-ring: oklch(0.7 0.16 285);
+
+  /* Motion-токены UI-хрома (см. lib/motion.ts): только UI, не canvas/геометрия. */
+  --motion-fast: 180ms;
+  --motion-base: 220ms;
+  --motion-max: 240ms;
+  --motion-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --motion-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --motion-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-drawer-in: 320ms;
+  --motion-drawer-out: 260ms;
 }
 
 @theme inline {
@@ -491,6 +501,209 @@
     outline-offset: -2px;
     background: color-mix(in oklab, var(--primary) 12%, transparent);
     transition: outline-color 0.15s ease, background-color 0.15s ease;
+  }
+}
+
+/* ── Motion utilities ───────────────────────────────────────────────
+ * Короткие transition для UI-хрома. В reduced-motion — только fade <=120ms,
+ * transform отключается, чтобы не было scale/translate.
+ */
+.motion-colors {
+  transition-property: color, background-color, border-color;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-ease);
+}
+.motion-scale {
+  transition-property: transform, background-color, border-color, color;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-ease);
+}
+.motion-number {
+  transition-property: opacity, transform;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-ease);
+}
+.motion-transform {
+  transition-property: transform;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-ease);
+}
+
+/* ── Presence-переходы (data-state="open" | "closed") ───────────────
+ * Вход — через @starting-style, выход — data-state="closed" на время
+ * exit-таймера usePresence. Анимируются только transform и opacity.
+ */
+
+/* Всплывающие поверхности (меню скрепки, панели инструментов, пикеры):
+ * растут из --motion-origin — точки привязки к своему триггеру. */
+.motion-popover {
+  --motion-pop-scale: 0.94;
+  --motion-pop-y: 6px;
+  transform-origin: var(--motion-origin, bottom left);
+  transition-property: opacity, transform;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--motion-ease);
+  will-change: transform, opacity;
+}
+.motion-popover[data-state="closed"] {
+  opacity: 0;
+  transform: scale(var(--motion-pop-scale)) translate3d(0, var(--motion-pop-y), 0);
+  pointer-events: none;
+  transition-duration: 130ms;
+}
+@starting-style {
+  .motion-popover[data-state="open"] {
+    opacity: 0;
+    transform: scale(var(--motion-pop-scale)) translate3d(0, var(--motion-pop-y), 0);
+  }
+}
+
+/* Модалка: центрированная карточка (desktop) или полноэкранный слой (mobile). */
+.motion-modal-backdrop {
+  transition: opacity var(--motion-fast) var(--motion-ease);
+}
+.motion-modal-backdrop[data-state="closed"] {
+  opacity: 0;
+  pointer-events: none;
+}
+@starting-style {
+  .motion-modal-backdrop[data-state="open"] {
+    opacity: 0;
+  }
+}
+.motion-modal-card {
+  --motion-modal-scale: 0.97;
+  --motion-modal-y: 8px;
+  transform-origin: var(--motion-origin, center);
+  transition-property: opacity, transform;
+  transition-duration: var(--motion-base);
+  transition-timing-function: var(--motion-ease);
+  will-change: transform, opacity;
+}
+.motion-modal-card[data-state="closed"] {
+  opacity: 0;
+  transform: scale(var(--motion-modal-scale)) translate3d(0, var(--motion-modal-y), 0);
+  pointer-events: none;
+  transition-duration: 160ms;
+}
+@starting-style {
+  .motion-modal-card[data-state="open"] {
+    opacity: 0;
+    transform: scale(var(--motion-modal-scale)) translate3d(0, var(--motion-modal-y), 0);
+  }
+}
+/* Полноэкранный просмотр на mobile выезжает из нижней кромки (от шторки). */
+.motion-modal-mobile {
+  --motion-origin: center bottom;
+  --motion-modal-scale: 0.985;
+  --motion-modal-y: 28px;
+}
+
+/* Нижняя шторка: выезд снизу, drag ведёт transform напрямую (data-dragging). */
+.motion-sheet-scrim {
+  transition: opacity var(--motion-fast) var(--motion-ease);
+}
+.motion-sheet-scrim[data-state="closed"] {
+  opacity: 0;
+  pointer-events: none;
+}
+@starting-style {
+  .motion-sheet-scrim[data-state="open"] {
+    opacity: 0;
+  }
+}
+.motion-sheet-panel {
+  --motion-sheet-hidden: translate3d(0, 100%, 0);
+  --motion-sheet-hidden-opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition: transform var(--motion-drawer-in) var(--motion-drawer);
+  will-change: transform;
+}
+.motion-sheet-panel[data-dragging="true"] {
+  transition: none;
+}
+.motion-sheet-panel[data-state="closed"] {
+  opacity: var(--motion-sheet-hidden-opacity);
+  transform: var(--motion-sheet-hidden);
+  pointer-events: none;
+  transition-duration: var(--motion-drawer-out);
+}
+@starting-style {
+  .motion-sheet-panel[data-state="open"] {
+    opacity: var(--motion-sheet-hidden-opacity);
+    transform: var(--motion-sheet-hidden);
+  }
+}
+
+/* Смена контента внутри панели инструментов: мягкий fade-in без прыжка. */
+@keyframes motion-tool-content-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes motion-tool-content-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.motion-tool-content {
+  animation: motion-tool-content-in 140ms var(--motion-ease) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion-colors,
+  .motion-scale,
+  .motion-number,
+  .motion-transform {
+    transition-duration: 100ms;
+    transition-timing-function: linear;
+  }
+  .motion-scale,
+  .motion-number {
+    transform: none !important;
+  }
+  .motion-popover,
+  .motion-popover[data-state="closed"] {
+    --motion-pop-scale: 1;
+    --motion-pop-y: 0px;
+    transition-duration: 100ms;
+    transition-timing-function: linear;
+  }
+  .motion-modal-backdrop,
+  .motion-modal-backdrop[data-state="closed"],
+  .motion-sheet-scrim,
+  .motion-sheet-scrim[data-state="closed"] {
+    transition-duration: 100ms;
+    transition-timing-function: linear;
+  }
+  .motion-modal-card,
+  .motion-modal-mobile,
+  .motion-modal-card[data-state="closed"] {
+    --motion-modal-scale: 1;
+    --motion-modal-y: 0px;
+    transition-duration: 100ms;
+    transition-timing-function: linear;
+  }
+  .motion-sheet-panel,
+  .motion-sheet-panel[data-state="closed"] {
+    --motion-sheet-hidden: translate3d(0, 0, 0);
+    --motion-sheet-hidden-opacity: 0;
+    transition-property: opacity;
+    transition-duration: 100ms;
+    transition-timing-function: linear;
+  }
+  .motion-tool-content {
+    animation-name: motion-tool-content-fade;
+    animation-duration: 100ms;
+    animation-timing-function: linear;
   }
 }
 

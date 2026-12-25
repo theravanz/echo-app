@@ -2,10 +2,15 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "framer-motion";
 import { TbColorPicker, TbX } from "react-icons/tb";
 import { cn } from "@/lib/utils";
 import { computeAnchoredPopover } from "@/lib/anchored-popover";
+import {
+  MOTION_EXIT_FAST_MS,
+  MOTION_REDUCED_MS,
+  usePrefersReducedMotion,
+  usePresence,
+} from "@/lib/motion";
 import {
   COLOR_GRID,
   hexToHsv,
@@ -80,6 +85,11 @@ export function ColorPickerPopover({
   const popoverRef = useRef<HTMLDivElement>(null);
   const svRef = useRef<HTMLDivElement>(null);
   const svDraggingRef = useRef(false);
+  const reduceMotion = usePrefersReducedMotion();
+  const { mounted, state } = usePresence(
+    open,
+    reduceMotion ? MOTION_REDUCED_MS : MOTION_EXIT_FAST_MS,
+  );
 
   const normalized = normalizeHexColor(color) ?? "#ffffff";
   const opacityValue = normalizeOpacity(opacity);
@@ -228,40 +238,66 @@ export function ColorPickerPopover({
     }
   };
 
-  if (typeof document === "undefined") return null;
+  if (typeof document === "undefined" || !mounted) return null;
+
+  // Точка роста/сворачивания — кнопка-кружок палитры (на mobile — нижняя кромка).
+  const triggerRect = triggerRef?.current?.getBoundingClientRect() ?? null;
+  const origin = isMobile
+    ? "50% calc(100% + 24px)"
+    : layout
+      ? `${Math.round(
+          (triggerRect
+            ? triggerRect.left + triggerRect.width / 2
+            : (anchorRect?.left ?? layout.left)) - layout.left,
+        )}px ${Math.round(
+          (triggerRect
+            ? triggerRect.bottom
+            : (anchorRect?.bottom ?? layout.top + layout.height)) - layout.top,
+        )}px`
+      : "50% 100%";
+
+  const panelStyle = (
+    isMobile
+      ? {
+          maxHeight: "min(78dvh, 560px)",
+          overflowY: "auto",
+          "--motion-origin": origin,
+        }
+      : layout
+        ? {
+            position: "fixed",
+            left: layout.left,
+            top: layout.top,
+            width: layout.width,
+            height: layout.height,
+            overflowY: "auto",
+            zIndex: 95,
+            "--motion-origin": origin,
+          }
+        : {
+            position: "fixed",
+            left: 16,
+            top: 16,
+            zIndex: 95,
+            "--motion-origin": origin,
+          }
+  ) as unknown as React.CSSProperties;
 
   const panel = (
-    <motion.div
+    <div
       ref={popoverRef}
       key="color-picker-popover"
       role="dialog"
       aria-modal="false"
       aria-label="Выбор цвета"
       data-color-picker-popover
-      initial={{ opacity: 0, y: isMobile ? 10 : 6, scale: 0.97 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: isMobile ? 10 : 6, scale: 0.97 }}
-      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+      data-state={state}
       onClick={(e) => e.stopPropagation()}
       className={cn(
-        "pointer-events-auto flex flex-col rounded-2xl border border-white/10 bg-zinc-950/95 text-zinc-100 shadow-2xl backdrop-blur-xl",
+        "motion-popover pointer-events-auto flex flex-col rounded-2xl border border-white/10 bg-zinc-950/95 text-zinc-100 shadow-2xl backdrop-blur-xl",
         isMobile ? "w-[min(344px,calc(100vw-16px))] p-3" : "p-3",
       )}
-      style={
-        isMobile
-          ? { maxHeight: "min(78dvh, 560px)", overflowY: "auto" }
-          : layout
-            ? {
-                position: "fixed",
-                left: layout.left,
-                top: layout.top,
-                width: layout.width,
-                height: layout.height,
-                overflowY: "auto",
-                zIndex: 95,
-              }
-            : { position: "fixed", left: 16, top: 16, zIndex: 95 }
-      }
+      style={panelStyle}
     >
       {/* Шапка: закрыть · Цвета · пипетка */}
       <div className="relative h-8 flex items-center justify-between mb-2 shrink-0">
@@ -535,7 +571,7 @@ export function ColorPickerPopover({
           })}
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 
   const portalContent = isMobile ? (
@@ -549,8 +585,5 @@ export function ColorPickerPopover({
     panel
   );
 
-  return createPortal(
-    <AnimatePresence>{open && portalContent}</AnimatePresence>,
-    document.body,
-  );
+  return createPortal(mounted ? portalContent : null, document.body);
 }

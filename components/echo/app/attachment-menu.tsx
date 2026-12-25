@@ -2,6 +2,12 @@
 
 import React, { useEffect, useRef } from "react";
 import { TbFile, TbPhoto } from "react-icons/tb";
+import {
+  MOTION_EXIT_FAST_MS,
+  MOTION_REDUCED_MS,
+  usePrefersReducedMotion,
+  usePresence,
+} from "@/lib/motion";
 
 export interface AttachmentMenuProps {
   open: boolean;
@@ -13,7 +19,7 @@ export interface AttachmentMenuProps {
 }
 
 const ITEM_CLASS =
-  "w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium text-zinc-200 hover:bg-white/[0.06] focus-visible:bg-white/[0.08] focus-visible:outline-none transition-colors";
+  "w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium text-zinc-200 hover:bg-white/[0.06] focus-visible:bg-white/[0.08] focus-visible:outline-none motion-colors";
 
 function isMacPlatform(): boolean {
   if (typeof navigator === "undefined") return false;
@@ -24,6 +30,9 @@ function isMacPlatform(): boolean {
 /**
  * Компактный поповер скрепки для desktop (>= 768px):
  * «Фото или видео» → пикер → MediaPreviewModal, «Файл без сжатия» → onSendFile.
+ *
+ * Анимация — чистый CSS (класс .motion-popover): меню растёт из центра кнопки
+ * скрепки (--motion-origin), вход/выход только opacity + scale/translate.
  */
 export function AttachmentMenu({
   open,
@@ -35,6 +44,11 @@ export function AttachmentMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const onCloseRef = useRef(onClose);
+  const reduceMotion = usePrefersReducedMotion();
+  const { mounted, state } = usePresence(
+    open,
+    reduceMotion ? MOTION_REDUCED_MS : MOTION_EXIT_FAST_MS,
+  );
   onCloseRef.current = onClose;
 
   useEffect(() => {
@@ -89,17 +103,25 @@ export function AttachmentMenu({
     };
   }, [open, anchorRef]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   const mac = isMacPlatform();
 
   return (
-    <div className="absolute bottom-full left-0 z-[60] pb-2">
+    <div
+      className="absolute bottom-full left-0 z-[60] pb-2"
+      // Во время exit пункты не должны перехватывать клики/фокус.
+      style={{ pointerEvents: open ? "auto" : "none" }}
+    >
       <div
         ref={menuRef}
         role="menu"
         aria-label="Вложения"
-        className="w-60 origin-bottom-left rounded-xl border border-white/10 bg-zinc-900/95 py-1.5 shadow-2xl backdrop-blur-xl animate-in fade-in zoom-in-95 duration-150"
+        data-state={state}
+        // Центр кнопки скрепки (40px → x=20px) на 8px ниже карточки (верх кнопки):
+        // scale/opacity растут и сворачиваются строго из триггера.
+        style={{ "--motion-origin": "20px calc(100% + 8px)" } as React.CSSProperties}
+        className="motion-popover w-60 rounded-xl border border-white/10 bg-zinc-900/95 py-1.5 shadow-2xl backdrop-blur-xl"
       >
         <button
           ref={(el) => {

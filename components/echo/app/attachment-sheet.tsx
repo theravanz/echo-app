@@ -1,13 +1,13 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
-import {
-  AnimatePresence,
-  motion,
-  useDragControls,
-  useReducedMotion,
-} from "framer-motion";
 import { toast } from "sonner";
 import {
   TbCamera,
@@ -37,6 +37,14 @@ import {
 import { formatDurationMs } from "@/lib/image-edit";
 import { useRecentMedia } from "@/hooks/echo/use-recent-media";
 import { registerNavLayer } from "@/lib/back-nav";
+import {
+  MOTION_EASE_CSS,
+  MOTION_REDUCED_MS,
+  MOTION_SHEET_EXIT_MS,
+  springKeyframes,
+  usePrefersReducedMotion,
+  usePresence,
+} from "@/lib/motion";
 
 export interface AttachmentSheetProps {
   open: boolean;
@@ -64,6 +72,38 @@ interface DragSelectGesture {
   captureEl: HTMLElement | null;
 }
 
+interface SheetDragGesture {
+  pointerId: number;
+  startY: number;
+  lastY: number;
+  lastT: number;
+  /** Позиция, с которой начался жест (может быть серединой возврата). */
+  base: number;
+  current: number;
+  /** Скорость пальца в px/ms; > 0 — вниз. */
+  velocity: number;
+  height: number;
+  captureEl: HTMLElement;
+}
+
+/** Текущий translateY из computed transform (matrix / matrix3d). */
+function readTranslateY(el: HTMLElement | null): number {
+  if (!el) return 0;
+  const raw = getComputedStyle(el).transform;
+  if (!raw || raw === "none") return 0;
+  try {
+    return new DOMMatrixReadOnly(raw).m42;
+  } catch {
+    return 0;
+  }
+}
+
+/** Упругое сопротивление при потягивании шторки вверх за resting-позицию. */
+function rubberBandOverscroll(overshoot: number, dimension: number): number {
+  if (overshoot <= 0) return 0;
+  return (1 - 1 / ((overshoot * 0.55) / dimension + 1)) * dimension;
+}
+
 /**
  * Мобильная (< 768px) выдвижная шторка вложений:
  * нижняя панель с вкладками Gallery / File, плитка камеры, сетка превью,
@@ -72,12 +112,25 @@ interface DragSelectGesture {
  */
 export function AttachmentSheet(props: AttachmentSheetProps) {
   const { open, isMobile } = props;
+  const reduceMotion = usePrefersReducedMotion();
+  const active = open && isMobile;
+  // Шторка остаётся в DOM на время exit-перехода (data-state="closed"),
+  // чтобы уход снизу доигрывался CSS-классом .motion-sheet-panel.
+  const { mounted, state } = usePresence(
+    active,
+    reduceMotion ? MOTION_REDUCED_MS : MOTION_SHEET_EXIT_MS,
+  );
   if (typeof document === "undefined") return null;
   return createPortal(
     <div className="pointer-events-none fixed inset-0 z-[70]">
-      <AnimatePresence>
-        {open && isMobile ? <AttachmentSheetContent key="attachment-sheet" {...props} /> : null}
-      </AnimatePresence>
+      {mounted ? (
+        <AttachmentSheetContent
+          key="attachment-sheet"
+          {...props}
+          open={active}
+          state={state}
+        />
+      ) : null}
     </div>,
     document.body,
   );
@@ -99,23 +152,34 @@ function formatAssetDate(createdAt: number): { date: string; time: string } {
 }
 
 function AttachmentSheetContent({
+  open,
+  state,
   onClose,
   onSendFile,
   onNextAssetIds,
   onMediaFilesFromFileTab,
   onCameraCapture,
-}: AttachmentSheetProps) {
+}: AttachmentSheetProps & { state: "open" | "closed" }) {
   const [tab, setTab] = useState<"gallery" | "file">("gallery");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const selectedIdsRef = useRef<string[]>([]);
+  // Последний номер каждого кружка: нужен, чтобы номер плавно исчезал
+  // (opacity/scale) при снятии выбора, а не пропадал в тот же кадр.
+  const lastSelectionNumbersRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    for (let i = 0; i < selectedIds.length; i++) {
+      lastSelectionNumbersRef.current[selectedIds[i]] = i + 1;
+    }
+  }, [selectedIds]);
   const [busy, setBusy] = useState(false);
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
   const [dragSelectActive, setDragSelectActive] = useState(false);
   const dragSelectRef = useRef<DragSelectGesture | null>(null);
   const suppressClickUntilRef = useRef(0);
 
-  const reduceMotion = useReducedMotion();
-  const dragControls = useDragControls();
+  const reduceMotion = usePrefersReducedMotion();
+  const dragRef = useRef<SheetDragGesture | null>(null);
+  const releaseAnimsRef = useRef<Animation[]>([]);
 
   const panelRef = useRef<HTMLDivElement>(null);
   const scrimRef = useRef<HTMLDivElement>(null);
@@ -430,6 +494,205 @@ function AttachmentSheetContent({
     }
   };
 
+  const cancelReleaseAnims = useCallback(() => {
+    for (const anim of releaseAnimsRef.current) {
+      try {
+        anim.cancel();
+      } catch {
+        /* ignore */
+      }
+    }
+    releaseAnimsRef.current = [];
+  }, []);
+
+  useEffect(() => () => cancelReleaseAnims(), [cancelReleaseAnims]);
+
+  // Закрытие (Escape, клик по scrim, back или завершение drag-инерции):
+  // снимаем ручные inline-стили, чтобы CSS-переход стартовал из текущей точки
+  // (CSS transition ретаргетится от последнего отрисованного transform).
+  useLayoutEffect(() => {
+    if (state !== "closed") return;
+    cancelReleaseAnims();
+    dragRef.current = null;
+    const panel = panelRef.current;
+    const scrim = scrimRef.current;
+    if (panel) {
+      panel.style.transform = "";
+      panel.style.pointerEvents = "";
+      delete panel.dataset.dragging;
+    }
+    if (scrim) {
+      scrim.style.transition = "";
+      scrim.style.opacity = "";
+      scrim.style.pointerEvents = "";
+    }
+  }, [state, cancelReleaseAnims]);
+
+  const updateSheetDrag = (drag: SheetDragGesture, clientY: number) => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    let next = drag.base + (clientY - drag.startY);
+    if (next < 0) {
+      next = -rubberBandOverscroll(-next, Math.max(160, drag.height * 0.45));
+    }
+    drag.current = next;
+    panel.style.transform = `translate3d(0, ${next.toFixed(2)}px, 0)`;
+    const scrim = scrimRef.current;
+    if (scrim) {
+      // Затемнение следует за шторкой и гаснет по мере ухода вниз.
+      const progress = Math.min(1, Math.max(0, next) / (drag.height * 0.8));
+      scrim.style.opacity = String(1 - progress);
+    }
+  };
+
+  const beginSheetDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!open || reduceMotion) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (dragRef.current) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+    const height = panel.offsetHeight || 1;
+    // Стартуем с текущей видимой позиции — без скачка при прерывании
+    // входа или возврата после прошлого жеста.
+    const current = readTranslateY(panel);
+    cancelReleaseAnims();
+    panel.style.transform = `translate3d(0, ${current.toFixed(2)}px, 0)`;
+    panel.dataset.dragging = "true";
+
+    const scrim = scrimRef.current;
+    if (scrim) {
+      const opacity = getComputedStyle(scrim).opacity;
+      scrim.style.transition = "none";
+      scrim.style.opacity = opacity;
+    }
+
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      lastY: e.clientY,
+      lastT: performance.now(),
+      base: current,
+      current,
+      velocity: 0,
+      height,
+      captureEl: e.currentTarget,
+    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const moveSheetDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const now = performance.now();
+    const dt = now - drag.lastT;
+    if (dt > 0) {
+      const instant = (e.clientY - drag.lastY) / dt; // px/ms
+      drag.velocity = drag.velocity * 0.35 + instant * 0.65;
+    }
+    drag.lastY = e.clientY;
+    drag.lastT = now;
+    updateSheetDrag(drag, e.clientY);
+  };
+
+  const finishSheetDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    cancelled = false,
+  ) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    try {
+      if (drag.captureEl.hasPointerCapture(e.pointerId)) {
+        drag.captureEl.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      /* ignore */
+    }
+    const panel = panelRef.current;
+    if (!panel) return;
+    const scrim = scrimRef.current;
+
+    if (!cancelled) updateSheetDrag(drag, e.clientY);
+    const offset = drag.current;
+    const stale = performance.now() - drag.lastT > 90;
+    const velocity = cancelled || stale ? 0 : drag.velocity; // px/ms
+
+    // Физика отпускания: дистанция ИЛИ скорость вниз (flick), как в нативных sheet.
+    const dismissDistance = Math.min(140, drag.height * 0.3);
+    const shouldDismiss =
+      !cancelled && (offset > dismissDistance || (velocity > 0.55 && offset > 10));
+
+    if (scrim) scrim.style.transition = "none";
+
+    if (shouldDismiss) {
+      // Уводим шторку вниз пружиной с начальной скоростью пальца; scrim гаснет
+      // синхронно. onClose вызовем в конце — CSS exit подхватит уже скрытую панель.
+      const { frames, durationMs } = springKeyframes({
+        from: offset,
+        to: drag.height + 32,
+        velocity: velocity * 1000,
+        maxDurationMs: 420,
+      });
+      const panelAnim = panel.animate(
+        frames.map((f) => ({
+          offset: f.offset,
+          transform: `translate3d(0, ${f.value.toFixed(2)}px, 0)`,
+        })),
+        { duration: durationMs, easing: "linear", fill: "forwards" },
+      );
+      releaseAnimsRef.current.push(panelAnim);
+      if (scrim) {
+        const fromOpacity = Number(getComputedStyle(scrim).opacity) || 0;
+        const scrimAnim = scrim.animate(
+          [{ opacity: fromOpacity }, { opacity: 0 }],
+          { duration: Math.min(200, durationMs), easing: MOTION_EASE_CSS, fill: "forwards" },
+        );
+        releaseAnimsRef.current.push(scrimAnim);
+        scrim.style.pointerEvents = "none";
+      }
+      panel.style.pointerEvents = "none";
+      panelAnim.onfinish = () => onClose();
+      return;
+    }
+
+    // Возврат: та же пружина с начальной скоростью (быстрый flick вверх
+    // мгновенно возвращает шторку, без «приклеивания» к фиксированной кривой).
+    const { frames, durationMs } = springKeyframes({
+      from: offset,
+      to: 0,
+      velocity: velocity * 1000,
+      maxDurationMs: 480,
+    });
+    const panelAnim = panel.animate(
+      frames.map((f) => ({
+        offset: f.offset,
+        transform: `translate3d(0, ${f.value.toFixed(2)}px, 0)`,
+      })),
+      { duration: durationMs, easing: "linear", fill: "forwards" },
+    );
+    releaseAnimsRef.current.push(panelAnim);
+    if (scrim) {
+      // CSS-transition доиграет затемнение из текущей непрозрачности.
+      scrim.style.transition = "";
+      scrim.style.opacity = "";
+    }
+    panelAnim.onfinish = () => {
+      const idx = releaseAnimsRef.current.indexOf(panelAnim);
+      if (idx >= 0) releaseAnimsRef.current.splice(idx, 1);
+      try {
+        panelAnim.cancel();
+      } catch {
+        /* ignore */
+      }
+      panel.style.transform = "";
+      delete panel.dataset.dragging;
+    };
+  };
+
   const onPanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -459,50 +722,32 @@ function AttachmentSheetContent({
 
   return (
     <>
-      <motion.div
-        key="attachment-sheet-scrim"
+      <div
         ref={scrimRef}
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        transition={{ duration: 0.2 }}
-        className="pointer-events-auto absolute inset-0 z-[70] bg-black/60 backdrop-blur-[2px]"
-        onClick={onClose}
+        data-state={state}
+        className="motion-sheet-scrim pointer-events-auto absolute inset-0 z-[70] bg-black/60 backdrop-blur-[2px]"
+        onClick={open ? onClose : undefined}
         aria-hidden="true"
       />
-      <motion.div
-        key="attachment-sheet-panel"
+      <div
         ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label="Вложения"
         tabIndex={-1}
-        initial={reduceMotion ? { opacity: 0 } : { y: "100%" }}
-        animate={reduceMotion ? { opacity: 1 } : { y: 0 }}
-        exit={reduceMotion ? { opacity: 0 } : { y: "100%" }}
-        transition={reduceMotion ? { duration: 0.15 } : { type: "spring", damping: 30, stiffness: 300 }}
-        drag={reduceMotion ? false : "y"}
-        dragListener={false}
-        dragControls={dragControls}
-        dragConstraints={{ top: 0, bottom: 0 }}
-        dragElastic={{ top: 0, bottom: 0.6 }}
-        onDrag={(_, info) => {
-          if (scrimRef.current) {
-            scrimRef.current.style.opacity = String(Math.max(0.15, 1 - info.offset.y / 320));
-          }
-        }}
-        onDragEnd={(_, info) => {
-          if (scrimRef.current) scrimRef.current.style.opacity = "";
-          if (info.offset.y > 120 || info.velocity.y > 600) onClose();
-        }}
+        data-state={state}
         onKeyDown={onPanelKeyDown}
         style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
-        className="pointer-events-auto absolute inset-x-0 bottom-0 z-[71] flex h-[min(78dvh,680px)] flex-col overflow-hidden rounded-t-[20px] border-t border-white/10 bg-zinc-950 shadow-2xl outline-none"
+        className="motion-sheet-panel pointer-events-auto absolute inset-x-0 bottom-0 z-[71] flex h-[min(78dvh,680px)] flex-col overflow-hidden rounded-t-[20px] border-t border-white/10 bg-zinc-950 shadow-2xl outline-none"
       >
-        {/* Grabber (drag-to-dismiss) */}
+        {/* Grabber (drag-to-dismiss: следует за пальцем, отпускание — пружина) */}
         <div
-          className="flex shrink-0 touch-none justify-center pb-1 pt-2.5"
-          onPointerDown={(e) => dragControls.start(e)}
+          className="flex shrink-0 touch-none cursor-grab justify-center pb-1 pt-2.5 active:cursor-grabbing"
+          onPointerDown={beginSheetDrag}
+          onPointerMove={moveSheetDrag}
+          onPointerUp={(e) => finishSheetDrag(e)}
+          onPointerCancel={(e) => finishSheetDrag(e, true)}
+          onLostPointerCapture={(e) => finishSheetDrag(e, true)}
         >
           <div className="h-1 w-10 rounded-full bg-white/20" />
         </div>
@@ -649,6 +894,9 @@ function AttachmentSheetContent({
                     : items.map((asset, index) => {
                         const number = selectedIds.indexOf(asset.id) + 1;
                         const selected = number > 0;
+                        const displayNumber = selected
+                          ? number
+                          : (lastSelectionNumbersRef.current[asset.id] ?? 0);
                         const broken =
                           brokenThumbs.has(asset.id) || isPlaceholderThumbnail(asset.thumbnailUrl);
                         const { date, time } = formatAssetDate(asset.createdAt);
@@ -676,7 +924,7 @@ function AttachmentSheetContent({
                               }
                             }}
                             className={cn(
-                              "relative aspect-square cursor-pointer select-none overflow-hidden rounded-[2px] bg-zinc-900 transition-transform duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                              "relative aspect-square cursor-pointer select-none overflow-hidden rounded-[2px] bg-zinc-900 transition-transform duration-[180ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
                               selected && "scale-[0.96] ring-2 ring-primary/70",
                             )}
                             style={{ WebkitTouchCallout: "none" } as React.CSSProperties}
@@ -738,13 +986,21 @@ function AttachmentSheetContent({
                               onClick={(e) => e.stopPropagation()}
                               style={{ WebkitTouchCallout: "none" } as React.CSSProperties}
                               className={cn(
-                                "absolute right-1 top-1 flex h-7 w-7 touch-none cursor-pointer select-none items-center justify-center rounded-full border-2 text-[11px] font-semibold shadow-lg transition-colors",
+                                "motion-scale absolute right-1 top-1 flex h-7 w-7 touch-none cursor-pointer select-none items-center justify-center rounded-full border-2 text-[11px] font-semibold shadow-lg text-primary-foreground",
                                 selected
-                                  ? "border-primary bg-primary text-primary-foreground"
-                                  : "border-white bg-black/50 text-transparent",
+                                  ? "scale-105 border-primary bg-primary"
+                                  : "scale-100 border-white bg-black/50",
                               )}
                             >
-                              {selected ? number : ""}
+                              <span
+                                aria-hidden
+                                className={cn(
+                                  "motion-number leading-none",
+                                  selected ? "scale-100 opacity-100" : "scale-50 opacity-0",
+                                )}
+                              >
+                                {displayNumber || ""}
+                              </span>
                             </span>
                           </div>
                         );
@@ -884,7 +1140,7 @@ function AttachmentSheetContent({
           className="hidden"
           onChange={handleFileTabChange}
         />
-      </motion.div>
+      </div>
     </>
   );
 }

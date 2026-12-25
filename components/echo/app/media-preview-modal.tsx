@@ -1,8 +1,14 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "framer-motion";
 import {
   TbArrowLeft,
   TbArrowBackUp,
@@ -19,6 +25,14 @@ import {
 } from "react-icons/tb";
 import { cn } from "@/lib/utils";
 import { registerNavLayer } from "@/lib/back-nav";
+import {
+  MOTION_EXIT_FAST_MS,
+  MOTION_EXIT_MS,
+  MOTION_MODAL_EXIT_MS,
+  MOTION_REDUCED_MS,
+  usePrefersReducedMotion,
+  usePresence,
+} from "@/lib/motion";
 import {
   getQueueNumber,
   getSendQueue,
@@ -116,6 +130,7 @@ export function MediaPreviewModal({
   externalDragOver = false,
   onRemoveDraft,
 }: MediaPreviewModalProps) {
+  const reduceMotion = usePrefersReducedMotion();
   const [localDrafts, setLocalDrafts] = useState<DraftMedia[]>([]);
   const [excludedIds, setExcludedIds] = useState<Set<string>>(() => new Set());
   const [activeIndex, setActiveIndex] = useState(0);
@@ -153,6 +168,39 @@ export function MediaPreviewModal({
   const exportingRef = useRef(false);
   const seenDraftIdsRef = useRef<Set<string>>(new Set());
   exportingRef.current = exporting;
+
+  // ── Presence (чистый CSS): модалка, панель инструментов, emoji-пикер, «…» ──
+  // Exit-кадр строится по локальному снапшоту localDrafts: родитель может сразу
+  // очистить стор и отозвать objectURL, но уже декодированные canvas/img живут
+  // до конца exit-фазы (пока modalMounted не снимет модалку с DOM).
+  const modalActive = open && localDrafts.length > 0;
+  const { mounted: modalMounted, state: modalState } = usePresence(
+    modalActive,
+    reduceMotion ? MOTION_REDUCED_MS : MOTION_MODAL_EXIT_MS,
+  );
+
+  const toolActive = activeTool !== "none";
+  const { mounted: toolMounted, state: toolState } = usePresence(
+    toolActive,
+    reduceMotion ? MOTION_REDUCED_MS : MOTION_EXIT_FAST_MS,
+  );
+  const lastToolRef = useRef<EditorStageTool>("crop");
+  if (toolActive) lastToolRef.current = activeTool;
+  // Во время exit панель показывает последний инструмент, а не пустое состояние.
+  const shownTool = toolActive ? activeTool : lastToolRef.current;
+  const toolPanelRef = useRef<HTMLDivElement>(null);
+  const toolTriggerRefs = useRef<
+    Partial<Record<"crop" | "draw" | "text", HTMLButtonElement | null>>
+  >({});
+
+  const { mounted: emojiMounted, state: emojiState } = usePresence(
+    open && emojiOpen && emojiLayout !== null,
+    reduceMotion ? MOTION_REDUCED_MS : MOTION_EXIT_MS,
+  );
+  const { mounted: menuMounted, state: menuState } = usePresence(
+    open && menuOpen,
+    reduceMotion ? MOTION_REDUCED_MS : MOTION_EXIT_MS,
+  );
 
   // Цвета переживают перезапуск: читаем валидированный localStorage один раз
   // после монтирования (на сервере localStorage нет).
@@ -252,6 +300,14 @@ export function MediaPreviewModal({
   const currentQueueNumber = currentId
     ? getQueueNumber(localDrafts, excludedIds, currentId)
     : 0;
+  // Последний валидный номер очереди: при исключении кадра номер плавно
+  // исчезает в кружке (opacity/scale), а не подменяется нулём.
+  const lastQueueNumberRef = useRef(currentQueueNumber);
+  useEffect(() => {
+    if (currentQueueNumber > 0) lastQueueNumberRef.current = currentQueueNumber;
+  }, [currentQueueNumber]);
+  const displayQueueNumber =
+    currentQueueNumber > 0 ? currentQueueNumber : lastQueueNumberRef.current;
   const edit = states[currentId] ?? emptyEdit();
   const isVideo = current?.kind === "video";
   const dirty = caption.length > 0 || Object.values(states).some((s) => hasAnyEdit(s));
@@ -568,8 +624,8 @@ export function MediaPreviewModal({
   const deleteCurrent = () => {
     if (!current) return;
     if (localDrafts.length <= 1) {
-      revokeDraftPreview(current);
-      setLocalDrafts([]);
+      // Локальный снапшот не чистим: модалка должна доиграть exit тем же кадром.
+      // Стор и objectURL очищает родитель по onClose (после exit — unmount).
       dropExcludedId(current.draftId);
       onRemoveDraft?.(current.draftId);
       onClose("deleted-last");
@@ -795,11 +851,44 @@ export function MediaPreviewModal({
     }
   };
 
-  if (!open || !current) return null;
+  // Точка роста/сворачивания панели инструментов — центр кнопки, открывшей её.
+  // Один и тот же origin используется и для входа, и для exit (data-state=closed).
+  const updateToolOrigin = useCallback(() => {
+    const panel = toolPanelRef.current;
+    if (!panel) return;
+    const last = lastToolRef.current;
+    const key: "crop" | "draw" | "text" =
+      last === "crop" ? "crop" : last === "text" ? "text" : "draw";
+    const trigger = toolTriggerRefs.current[key];
+    if (!trigger) return;
+    const panelRect = panel.getBoundingClientRect();
+    if (panelRect.width <= 0 || panelRect.height <= 0) return;
+    const triggerRect = trigger.getBoundingClientRect();
+    const x = triggerRect.left + triggerRect.width / 2 - panelRect.left;
+    const y = triggerRect.top + triggerRect.height / 2 - panelRect.top;
+    panel.style.setProperty("--motion-origin", `${Math.round(x)}px ${Math.round(y)}px`);
+  }, []);
 
-  const toolPanel = (
-    <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-2xl bg-zinc-900/95 border border-white/10 backdrop-blur-xl px-3 py-2 shadow-xl">
-      {activeTool === "crop" ? (
+  useLayoutEffect(() => {
+    if (!toolActive || !toolMounted) return;
+    updateToolOrigin();
+  }, [toolActive, toolMounted, shownTool, isMobile, updateToolOrigin]);
+
+  useEffect(() => {
+    if (!toolActive || typeof window === "undefined") return;
+    const onResize = () => updateToolOrigin();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [toolActive, updateToolOrigin]);
+
+  // Вместо framer-motion: модалка живёт до конца exit-перехода (modalMounted),
+  // даже если родитель уже очистил черновики. Уход — тот же CSS-класс
+  // .motion-modal-card с data-state="closed" (обратная пространственная логика).
+  if (!modalMounted || !current) return null;
+
+  const toolPanelContent = (
+    <>
+      {shownTool === "crop" ? (
         <>
           <button
             type="button"
@@ -826,7 +915,7 @@ export function MediaPreviewModal({
             Готово
           </button>
         </>
-      ) : activeTool === "text" ? (
+      ) : shownTool === "text" ? (
         <>
           <ColorPalette
             label="Цвет текста"
@@ -852,7 +941,7 @@ export function MediaPreviewModal({
                 aria-pressed={effectiveTextBackground === bg}
                 onClick={() => changeTextBackground(bg)}
                 className={cn(
-                  "rounded-md px-2 py-1 transition-colors duration-150",
+                  "motion-colors rounded-md px-2 py-1",
                   effectiveTextBackground === bg
                     ? "bg-white/15 text-white"
                     : "text-zinc-400 hover:text-zinc-200",
@@ -905,7 +994,7 @@ export function MediaPreviewModal({
                 setBrushMode("draw");
                 setActiveTool("draw");
               }}
-              className={cn("rounded-md px-2 py-1", brushMode === "draw" ? "bg-white/15 text-white" : "text-zinc-400")}
+              className={cn("motion-colors rounded-md px-2 py-1", brushMode === "draw" ? "bg-white/15 text-white" : "text-zinc-400")}
             >
               Рисование
             </button>
@@ -915,7 +1004,7 @@ export function MediaPreviewModal({
                 setBrushMode("blur");
                 setActiveTool("blur");
               }}
-              className={cn("rounded-md px-2 py-1", brushMode === "blur" ? "bg-white/15 text-white" : "text-zinc-400")}
+              className={cn("motion-colors rounded-md px-2 py-1", brushMode === "blur" ? "bg-white/15 text-white" : "text-zinc-400")}
             >
               Размытие
             </button>
@@ -961,39 +1050,72 @@ export function MediaPreviewModal({
           </button>
         </>
       )}
-    </div>
+    </>
   );
+
+  // Панель инструментов — один DOM-узел на все инструменты: при переключении
+  // Crop/Draw/Text контейнер не пересоздаётся и не «телепортируется»; меняется
+  // только контент (fade-in .motion-tool-content), а origin остаётся у кнопки.
+  const renderToolPanel = () =>
+    toolMounted ? (
+      <div
+        ref={toolPanelRef}
+        data-state={toolState}
+        className="motion-popover pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-2xl bg-zinc-900/95 border border-white/10 backdrop-blur-xl px-3 py-2 shadow-xl"
+      >
+        <div
+          key={shownTool}
+          className="motion-tool-content flex max-w-full flex-wrap items-center gap-2"
+        >
+          {toolPanelContent}
+        </div>
+      </div>
+    ) : null;
+
+  // Emoji-пикер растёт из кнопки-смайлика (точка привязки в координатах поповера).
+  const emojiAnchorRect =
+    emojiMounted && emojiLayout && emojiButtonRef.current
+      ? emojiButtonRef.current.getBoundingClientRect()
+      : null;
+  const emojiOrigin = emojiLayout
+    ? `${Math.round(
+        (emojiAnchorRect
+          ? emojiAnchorRect.left + emojiAnchorRect.width / 2
+          : emojiLayout.left + emojiLayout.width / 2) - emojiLayout.left,
+      )}px ${Math.round(
+        (emojiAnchorRect ? emojiAnchorRect.bottom : emojiLayout.top + emojiLayout.height) -
+          emojiLayout.top,
+      )}px`
+    : undefined;
 
   const emojiPopover =
     typeof document !== "undefined"
       ? createPortal(
-          <AnimatePresence>
-            {emojiOpen && emojiLayout && (
-              <motion.div
-                key="caption-emoji-picker"
-                ref={emojiPopoverRef}
-                data-caption-emoji-picker
-                initial={{ opacity: 0, y: 8, scale: 0.98 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 8, scale: 0.98 }}
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                style={{
+          emojiMounted && emojiLayout ? (
+            <div
+              key="caption-emoji-picker"
+              ref={emojiPopoverRef}
+              data-caption-emoji-picker
+              data-state={emojiState}
+              style={
+                {
                   position: "fixed",
                   left: emojiLayout.left,
                   top: emojiLayout.top,
                   width: emojiLayout.width,
                   height: emojiLayout.height,
                   zIndex: 90,
-                }}
-                className="rounded-2xl shadow-2xl"
-              >
-                <MediaPicker
-                  tabs={CAPTION_EMOJI_TABS}
-                  onEmojiSelect={insertEmoji}
-                />
-              </motion.div>
-            )}
-          </AnimatePresence>,
+                  "--motion-origin": emojiOrigin,
+                } as React.CSSProperties
+              }
+              className="motion-popover rounded-2xl shadow-2xl"
+            >
+              <MediaPicker
+                tabs={CAPTION_EMOJI_TABS}
+                onEmojiSelect={insertEmoji}
+              />
+            </div>
+          ) : null,
           document.body,
         )
       : null;
@@ -1099,7 +1221,8 @@ export function MediaPreviewModal({
         role="dialog"
         aria-modal="true"
         data-media-dropzone
-        className="fixed inset-0 z-[80] bg-black flex flex-col"
+        data-state={modalState}
+        className="motion-modal-card motion-modal-mobile fixed inset-0 z-[80] bg-black flex flex-col"
         style={{
           paddingTop: "env(safe-area-inset-top)",
         }}
@@ -1145,13 +1268,21 @@ export function MediaPreviewModal({
                 }
                 onClick={() => toggleExcluded(current.draftId)}
                 className={cn(
-                  "w-10 h-10 rounded-full border flex items-center justify-center text-sm font-semibold tabular-nums shrink-0 transition-colors",
+                  "motion-scale w-10 h-10 rounded-full border flex items-center justify-center text-sm font-semibold tabular-nums shrink-0 text-primary-foreground active:scale-95",
                   currentExcluded
-                    ? "border-white/60 bg-transparent text-transparent"
-                    : "border-transparent bg-primary text-primary-foreground",
+                    ? "scale-95 border-white/60 bg-transparent"
+                    : "scale-100 border-transparent bg-primary",
                 )}
               >
-                {currentExcluded ? null : currentQueueNumber}
+                <span
+                  aria-hidden
+                  className={cn(
+                    "motion-number inline-block leading-none",
+                    currentExcluded ? "scale-50 opacity-0" : "scale-100 opacity-100",
+                  )}
+                >
+                  {displayQueueNumber}
+                </span>
               </button>
             )}
           </div>
@@ -1195,24 +1326,32 @@ export function MediaPreviewModal({
           <div className="px-3 pb-1 text-center text-xs text-red-400">{error}</div>
         )}
 
-        {activeTool !== "none" && (
-          <div className="relative z-30 px-3 pb-2 flex justify-center overflow-x-auto">{toolPanel}</div>
-        )}
-
-        <div className="shrink-0 border-t border-white/[0.06] bg-black/90">
+        <div className="relative z-30 shrink-0 border-t border-white/[0.06] bg-black/90">
+          {/* Панель инструментов парит над нижним баром (absolute), а не занимает
+           * место в flex-колонке: stage/картинка не пересчитывают размер и не
+           * дёргаются при открытии/смене Crop / Draw / Text. */}
+          {toolMounted && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-full z-30 flex justify-center px-3 pb-2">
+              {renderToolPanel()}
+            </div>
+          )}
           {captionBlock}
           <div
             className="px-3 pt-2 flex items-center gap-1"
             style={{ paddingBottom: "calc(env(safe-area-inset-bottom) + 8px)" }}
           >
             <button
+              ref={(el) => {
+                toolTriggerRefs.current.crop = el;
+              }}
               type="button"
               title={isVideo ? "Видео не редактируется" : "Crop/Rotate"}
               aria-label="Crop/Rotate"
+              aria-pressed={activeTool === "crop"}
               disabled={isVideo}
               onClick={() => openTool("crop")}
               className={cn(
-                "h-11 px-2 rounded-xl flex items-center gap-1 text-xs font-medium",
+                "motion-scale h-11 px-2 rounded-xl flex items-center gap-1 text-xs font-medium active:scale-95",
                 activeTool === "crop" ? "bg-white/10 text-primary" : "text-zinc-300",
                 isVideo && "opacity-40",
               )}
@@ -1221,13 +1360,17 @@ export function MediaPreviewModal({
               Crop
             </button>
             <button
+              ref={(el) => {
+                toolTriggerRefs.current.draw = el;
+              }}
               type="button"
               title={isVideo ? "Видео не редактируется" : "Draw/Blur"}
               aria-label="Draw/Blur"
+              aria-pressed={activeTool === "draw" || activeTool === "blur"}
               disabled={isVideo}
-              onClick={() => openTool(activeTool === "draw" || activeTool === "blur" ? "draw" : "draw")}
+              onClick={() => openTool("draw")}
               className={cn(
-                "h-11 px-2 rounded-xl flex items-center gap-1 text-xs font-medium",
+                "motion-scale h-11 px-2 rounded-xl flex items-center gap-1 text-xs font-medium active:scale-95",
                 activeTool === "draw" || activeTool === "blur" ? "bg-white/10 text-primary" : "text-zinc-300",
                 isVideo && "opacity-40",
               )}
@@ -1236,13 +1379,17 @@ export function MediaPreviewModal({
               Draw
             </button>
             <button
+              ref={(el) => {
+                toolTriggerRefs.current.text = el;
+              }}
               type="button"
               title={isVideo ? "Видео не редактируется" : "Текст на фото"}
               aria-label="Текст на фото"
+              aria-pressed={activeTool === "text"}
               disabled={isVideo}
               onClick={() => openTool("text")}
               className={cn(
-                "h-11 w-11 rounded-xl flex items-center justify-center text-sm font-semibold",
+                "motion-scale h-11 w-11 rounded-xl flex items-center justify-center text-sm font-semibold active:scale-95",
                 activeTool === "text" ? "bg-white/10 text-primary" : "text-zinc-300",
                 isVideo && "opacity-40",
               )}
@@ -1291,7 +1438,8 @@ export function MediaPreviewModal({
   return (
     <div
       data-media-dropzone
-      className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      data-state={modalState}
+      className="motion-modal-backdrop fixed inset-0 z-[80] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) requestClose();
       }}
@@ -1302,7 +1450,8 @@ export function MediaPreviewModal({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-[min(92vw,1040px)] h-[min(88dvh,760px)] rounded-2xl bg-zinc-950/95 border border-white/10 shadow-2xl flex flex-col overflow-hidden"
+        data-state={modalState}
+        className="motion-modal-card w-[min(92vw,1040px)] h-[min(88dvh,760px)] rounded-2xl bg-zinc-950/95 border border-white/10 shadow-2xl flex flex-col overflow-hidden"
       >
         <div className="h-14 px-3 flex items-center gap-2 border-b border-white/[0.06] shrink-0">
           <button
@@ -1332,8 +1481,15 @@ export function MediaPreviewModal({
             >
               <TbDots className="w-5 h-5" />
             </button>
-            {menuOpen && (
-              <div className="absolute right-0 top-11 z-40 w-60 rounded-xl bg-zinc-900 border border-white/10 shadow-2xl p-2 text-sm">
+            {menuMounted && (
+              <div
+                role="menu"
+                aria-label="Настройки отправки"
+                data-state={menuState}
+                // Растёт из кнопки «…» (её центр: right 18px, top -8px).
+                style={{ "--motion-origin": "calc(100% - 18px) -8px" } as React.CSSProperties}
+                className="motion-popover absolute right-0 top-11 z-40 w-60 rounded-xl bg-zinc-900 border border-white/10 shadow-2xl p-2 text-sm"
+              >
                 <div className="flex items-center justify-between px-2 py-2">
                   <span className="text-zinc-200">Сжать</span>
                   <button
@@ -1348,14 +1504,15 @@ export function MediaPreviewModal({
                       });
                     }}
                     className={cn(
-                      "w-9 h-5 rounded-full transition-colors relative",
+                      "relative w-9 h-5 rounded-full motion-colors",
                       compression ? "bg-primary" : "bg-white/15",
                     )}
                   >
+                    {/* Кружок едет через transform (GPU), а не через left (layout). */}
                     <span
                       className={cn(
-                        "absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all",
-                        compression ? "left-[18px]" : "left-0.5",
+                        "absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white motion-transform",
+                        compression ? "translate-x-4" : "translate-x-0",
                       )}
                     />
                   </button>
@@ -1442,16 +1599,20 @@ export function MediaPreviewModal({
           )}
 
           <div className="pointer-events-none absolute bottom-4 right-4 z-30 flex max-w-[calc(100%-2rem)] flex-col items-end gap-2">
-            {activeTool !== "none" && toolPanel}
+            {renderToolPanel()}
             <div className="pointer-events-auto flex items-center gap-1 rounded-2xl bg-black/70 backdrop-blur-xl border border-white/10 p-1 shadow-xl">
               <button
+                ref={(el) => {
+                  toolTriggerRefs.current.crop = el;
+                }}
                 type="button"
                 title={isVideo ? "Видео не редактируется" : "Кроп / Поворот"}
                 aria-label="Кроп / Поворот"
+                aria-pressed={activeTool === "crop"}
                 disabled={isVideo}
                 onClick={() => openTool("crop")}
                 className={cn(
-                  "w-9 h-9 rounded-xl flex items-center justify-center",
+                  "motion-scale w-9 h-9 rounded-xl flex items-center justify-center active:scale-95",
                   activeTool === "crop" ? "bg-white/10 text-primary" : "text-zinc-300 hover:bg-white/10",
                   isVideo && "opacity-40 cursor-not-allowed",
                 )}
@@ -1459,13 +1620,17 @@ export function MediaPreviewModal({
                 <TbCrop className="w-5 h-5" />
               </button>
               <button
+                ref={(el) => {
+                  toolTriggerRefs.current.draw = el;
+                }}
                 type="button"
                 title={isVideo ? "Видео не редактируется" : "Кисть / Блюр"}
                 aria-label="Кисть / Блюр"
+                aria-pressed={activeTool === "draw" || activeTool === "blur"}
                 disabled={isVideo}
                 onClick={() => openTool("draw")}
                 className={cn(
-                  "w-9 h-9 rounded-xl flex items-center justify-center",
+                  "motion-scale w-9 h-9 rounded-xl flex items-center justify-center active:scale-95",
                   activeTool === "draw" || activeTool === "blur"
                     ? "bg-white/10 text-primary"
                     : "text-zinc-300 hover:bg-white/10",
@@ -1475,13 +1640,17 @@ export function MediaPreviewModal({
                 <TbBrush className="w-5 h-5" />
               </button>
               <button
+                ref={(el) => {
+                  toolTriggerRefs.current.text = el;
+                }}
                 type="button"
                 title={isVideo ? "Видео не редактируется" : "Текст на фото"}
                 aria-label="Текст на фото"
+                aria-pressed={activeTool === "text"}
                 disabled={isVideo}
                 onClick={() => openTool("text")}
                 className={cn(
-                  "w-9 h-9 rounded-xl flex items-center justify-center text-sm font-semibold",
+                  "motion-scale w-9 h-9 rounded-xl flex items-center justify-center text-sm font-semibold active:scale-95",
                   activeTool === "text"
                     ? "bg-white/10 text-primary"
                     : "text-zinc-300 hover:bg-white/10",
