@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import {
   MAX_MEDIA_BATCH,
   appendDrafts,
+  applyRangeSelection,
   createDraftFromFile,
+  getQueueNumber,
   getSelectionNumber,
+  getSendQueue,
   inferMimeFromName,
   isMediaMime,
   normalizeSelectionIds,
@@ -117,4 +120,62 @@ test("removeDraftById: снятие выбора перенумеровывае�
 
 test("normalizeSelectionIds: уникальность и порядок выбора", () => {
   assert.deepEqual(normalizeSelectionIds(["b", "a", "b", "", "c", "a"]), ["b", "a", "c"]);
+});
+
+test("getSendQueue/getQueueNumber: исключённые кадры не занимают номер в очереди", () => {
+  const drafts = ["1", "2", "3", "4"].map((n) =>
+    createDraftFromFile(file(`${n}.jpg`, "image/jpeg")),
+  );
+  const [d1, d2, d3, d4] = drafts;
+  const excluded = new Set([d2.draftId]);
+  assert.deepEqual(
+    getSendQueue(drafts, excluded).map((d) => d.draftId),
+    [d1.draftId, d3.draftId, d4.draftId],
+  );
+  assert.equal(getQueueNumber(drafts, excluded, d1.draftId), 1);
+  assert.equal(getQueueNumber(drafts, excluded, d2.draftId), 0);
+  assert.equal(getQueueNumber(drafts, excluded, d3.draftId), 2);
+  assert.equal(getQueueNumber(drafts, excluded, d4.draftId), 3);
+  assert.equal(getQueueNumber(drafts, excluded, "missing"), 0);
+
+  const allExcluded = new Set(drafts.map((d) => d.draftId));
+  assert.deepEqual(getSendQueue(drafts, allExcluded), []);
+  assert.equal(getQueueNumber(drafts, allExcluded, d1.draftId), 0);
+
+  assert.deepEqual(getSendQueue(drafts, new Set()), drafts);
+  assert.notEqual(getSendQueue(drafts, new Set()), drafts);
+});
+
+test("applyRangeSelection: непрерывный диапазон по индексам, без лимита и с перенумерацией", () => {
+  const ids = Array.from({ length: 12 }, (_, i) => `asset-${i}`);
+
+  // Протяжка вперёд и назад выделяет весь диапазон между стартом и текущей ячейкой.
+  assert.deepEqual(applyRangeSelection([], ids, 1, 5, "select"), [
+    "asset-1",
+    "asset-2",
+    "asset-3",
+    "asset-4",
+    "asset-5",
+  ]);
+  const backward = applyRangeSelection([], ids, 5, 2, "select");
+  assert.deepEqual(backward, ["asset-2", "asset-3", "asset-4", "asset-5"]);
+  assert.equal(backward.indexOf("asset-2") + 1, 1);
+  assert.equal(backward.indexOf("asset-5") + 1, 4);
+
+  // Никакого лимита в 10: диапазон из 12 ячеек выделяется целиком.
+  const all = applyRangeSelection([], ids, 0, 11, "select");
+  assert.equal(all.length, 12);
+  assert.equal(all.indexOf("asset-11") + 1, 12);
+
+  // Снятие выделения середины мгновенно перенумеровывает оставшиеся.
+  const partial = applyRangeSelection(["asset-1", "asset-2", "asset-3", "asset-4"], ids, 2, 2, "deselect");
+  assert.deepEqual(partial, ["asset-1", "asset-3", "asset-4"]);
+  assert.equal(partial.indexOf("asset-3") + 1, 2);
+
+  // Диапазон clamped по границам списка и идемпотентен без изменений.
+  assert.deepEqual(applyRangeSelection([], ids, -5, 1, "select"), ["asset-0", "asset-1"]);
+  assert.deepEqual(applyRangeSelection([], ids, 10, 99, "select"), ["asset-10", "asset-11"]);
+  const same = applyRangeSelection(partial, ids, 1, 1, "select");
+  assert.strictEqual(same, partial);
+  assert.deepEqual(applyRangeSelection([], [], 0, 5, "select"), []);
 });

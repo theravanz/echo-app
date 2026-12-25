@@ -22,7 +22,11 @@ import {
   TbVideo,
 } from "react-icons/tb";
 import { cn } from "@/lib/utils";
-import { MAX_MEDIA_BATCH, partitionMediaFiles } from "@/lib/media-drafts";
+import {
+  MAX_MEDIA_BATCH,
+  applyRangeSelection,
+  partitionMediaFiles,
+} from "@/lib/media-drafts";
 import {
   addFallbackGalleryFiles,
   clearFallbackGallery,
@@ -49,6 +53,16 @@ export interface AttachmentSheetProps {
 }
 
 const MAX_BATCH = MAX_MEDIA_BATCH;
+
+type DragSelectMode = "select" | "deselect";
+
+interface DragSelectGesture {
+  pointerId: number;
+  startIndex: number;
+  currentIndex: number;
+  mode: DragSelectMode;
+  captureEl: HTMLElement | null;
+}
 
 /**
  * Мобильная (< 768px) выдвижная шторка вложений:
@@ -96,6 +110,9 @@ function AttachmentSheetContent({
   const selectedIdsRef = useRef<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
+  const [dragSelectActive, setDragSelectActive] = useState(false);
+  const dragSelectRef = useRef<DragSelectGesture | null>(null);
+  const suppressClickUntilRef = useRef(0);
 
   const reduceMotion = useReducedMotion();
   const dragControls = useDragControls();
@@ -122,6 +139,9 @@ function AttachmentSheetContent({
     requestPermission,
   } = useRecentMedia({ enabled: true, limit: 30 });
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
   const fallbackMode = providerKind === "fallback";
   const selectedCount = selectedIds.length;
 
@@ -129,6 +149,104 @@ function AttachmentSheetContent({
     selectedIdsRef.current = next;
     setSelectedIds(next);
   }, []);
+
+  const applySelectionRange = useCallback(
+    (mode: DragSelectMode, startIndex: number, endIndex: number) => {
+      const orderedIds = itemsRef.current.map((a) => a.id);
+      const prev = selectedIdsRef.current;
+      const next = applyRangeSelection(prev, orderedIds, startIndex, endIndex, mode);
+      if (next === prev) return;
+      setSelection(next);
+    },
+    [setSelection],
+  );
+
+  const resolveSelectIndexAtPoint = (x: number, y: number): number | null => {
+    if (typeof document === "undefined") return null;
+    const el = document.elementFromPoint(x, y);
+    const cell = el?.closest<HTMLElement>("[data-media-index]");
+    if (!cell) return null;
+    const raw = cell.dataset.mediaIndex;
+    if (raw == null) return null;
+    const index = Number(raw);
+    return Number.isInteger(index) && index >= 0 ? index : null;
+  };
+
+  const applyDragAtPoint = (gesture: DragSelectGesture, x: number, y: number) => {
+    const index = resolveSelectIndexAtPoint(x, y);
+    if (index === null || index === gesture.currentIndex) return;
+    gesture.currentIndex = index;
+    applySelectionRange(gesture.mode, gesture.startIndex, index);
+  };
+
+  const beginDragSelect = (
+    e: React.PointerEvent<HTMLSpanElement>,
+    index: number,
+    assetId: string,
+  ) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (dragSelectRef.current) return;
+    if (!itemsRef.current[index]) return;
+    e.stopPropagation();
+    const mode: DragSelectMode = selectedIdsRef.current.includes(assetId)
+      ? "deselect"
+      : "select";
+    const gesture: DragSelectGesture = {
+      pointerId: e.pointerId,
+      startIndex: index,
+      currentIndex: index,
+      mode,
+      captureEl: e.currentTarget,
+    };
+    dragSelectRef.current = gesture;
+    suppressClickUntilRef.current = Number.POSITIVE_INFINITY;
+    setDragSelectActive(true);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    try {
+      navigator.vibrate?.(10);
+    } catch {
+      /* ignore */
+    }
+    applySelectionRange(mode, index, index);
+  };
+
+  const moveDragSelect = (e: React.PointerEvent<HTMLSpanElement>) => {
+    const gesture = dragSelectRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    applyDragAtPoint(gesture, e.clientX, e.clientY);
+  };
+
+  const finishDragSelect = (
+    e: React.PointerEvent<HTMLSpanElement>,
+    cancelled = false,
+  ) => {
+    const gesture = dragSelectRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    if (!cancelled) applyDragAtPoint(gesture, e.clientX, e.clientY);
+    dragSelectRef.current = null;
+    suppressClickUntilRef.current = Date.now() + 350;
+    setDragSelectActive(false);
+    const captureEl = gesture.captureEl;
+    try {
+      if (captureEl && captureEl.hasPointerCapture(e.pointerId)) {
+        captureEl.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleLostDragCapture = (e: React.PointerEvent<HTMLSpanElement>) => {
+    const gesture = dragSelectRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    dragSelectRef.current = null;
+    suppressClickUntilRef.current = Date.now() + 350;
+    setDragSelectActive(false);
+  };
 
   // Фокус-возврат, блокировка скролла body и очистка fallback-превью.
   useEffect(() => {
@@ -429,7 +547,17 @@ function AttachmentSheetContent({
             role="tabpanel"
             aria-labelledby="attachment-sheet-tab-gallery"
             ref={scrollRef}
-            className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain pb-3"
+            onClickCapture={(e) => {
+              if (Date.now() < suppressClickUntilRef.current) {
+                suppressClickUntilRef.current = 0;
+                e.preventDefault();
+                e.stopPropagation();
+              }
+            }}
+            className={cn(
+              "min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3",
+              dragSelectActive ? "touch-none" : "touch-pan-y",
+            )}
           >
             {fallbackMode && (
               <div className="mx-2 mb-2 mt-1 flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] p-2">
@@ -518,7 +646,7 @@ function AttachmentSheetContent({
                           className="aspect-square animate-pulse bg-white/[0.04]"
                         />
                       ))
-                    : items.map((asset) => {
+                    : items.map((asset, index) => {
                         const number = selectedIds.indexOf(asset.id) + 1;
                         const selected = number > 0;
                         const broken =
@@ -535,6 +663,7 @@ function AttachmentSheetContent({
                         return (
                           <div
                             key={asset.id}
+                            data-media-index={index}
                             role="checkbox"
                             aria-checked={selected}
                             aria-label={ariaLabel}
@@ -579,9 +708,12 @@ function AttachmentSheetContent({
                               />
                             )}
 
-                            {selected && (
-                              <div className="pointer-events-none absolute inset-0 bg-black/20" />
-                            )}
+                            <div
+                              className={cn(
+                                "pointer-events-none absolute inset-0 transition-colors",
+                                selected ? "bg-black/20" : "bg-transparent",
+                              )}
+                            />
 
                             {asset.mediaType === "video" && (
                               <>
@@ -598,22 +730,21 @@ function AttachmentSheetContent({
 
                             <span
                               aria-hidden="true"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleSelect(asset);
-                              }}
-                              className="absolute right-0 top-0 cursor-pointer p-2"
+                              onPointerDown={(e) => beginDragSelect(e, index, asset.id)}
+                              onPointerMove={moveDragSelect}
+                              onPointerUp={(e) => finishDragSelect(e)}
+                              onPointerCancel={(e) => finishDragSelect(e, true)}
+                              onLostPointerCapture={handleLostDragCapture}
+                              onClick={(e) => e.stopPropagation()}
+                              style={{ WebkitTouchCallout: "none" } as React.CSSProperties}
+                              className={cn(
+                                "absolute right-1 top-1 flex h-7 w-7 touch-none cursor-pointer select-none items-center justify-center rounded-full border-2 text-[11px] font-semibold shadow-lg transition-colors",
+                                selected
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-white bg-black/50 text-transparent",
+                              )}
                             >
-                              <span
-                                className={cn(
-                                  "pointer-events-none flex h-6 w-6 items-center justify-center rounded-full border-2 text-[11px] font-semibold shadow",
-                                  selected
-                                    ? "border-primary bg-primary text-primary-foreground"
-                                    : "border-white/80 bg-black/25 text-transparent",
-                                )}
-                              >
-                                {selected ? number : ""}
-                              </span>
+                              {selected ? number : ""}
                             </span>
                           </div>
                         );

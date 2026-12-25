@@ -216,6 +216,69 @@ export function getSelectionNumber(drafts: DraftMedia[], draftId: string): numbe
   return idx < 0 ? 0 : idx + 1;
 }
 
+/** Черновики, которые реально уйдут в отправку: порядок сохраняется, исключённые пропускаются. */
+export function getSendQueue<T extends { draftId: string }>(
+  drafts: readonly T[],
+  excludedIds: ReadonlySet<string>,
+): T[] {
+  if (excludedIds.size === 0) return [...drafts];
+  return drafts.filter((d) => !excludedIds.has(d.draftId));
+}
+
+/** 1-based номер кадра в очереди отправки; 0 — кадр исключён или не найден. */
+export function getQueueNumber(
+  drafts: readonly { draftId: string }[],
+  excludedIds: ReadonlySet<string>,
+  draftId: string,
+): number {
+  let number = 0;
+  for (const d of drafts) {
+    if (excludedIds.has(d.draftId)) continue;
+    number += 1;
+    if (d.draftId === draftId) return number;
+  }
+  return 0;
+}
+
+export type SelectionRangeMode = "select" | "deselect";
+
+/**
+ * Применить выделение/снятие выделения к непрерывному диапазону индексов
+ * [min(startIndex, endIndex)..max(startIndex, endIndex)] упорядоченного списка.
+ * Новые id дописываются в порядке обхода диапазона (номера 1,2,3 = indexOf + 1),
+ * без ограничения по количеству. При отсутствии изменений возвращает исходный массив.
+ */
+export function applyRangeSelection(
+  selectedIds: readonly string[],
+  orderedIds: readonly string[],
+  startIndex: number,
+  endIndex: number,
+  mode: SelectionRangeMode,
+): string[] {
+  if (!orderedIds.length || !Number.isFinite(startIndex) || !Number.isFinite(endIndex)) {
+    return selectedIds as string[];
+  }
+  const last = orderedIds.length - 1;
+  const from = Math.max(0, Math.min(last, Math.floor(Math.min(startIndex, endIndex))));
+  const to = Math.max(0, Math.min(last, Math.floor(Math.max(startIndex, endIndex))));
+  if (mode === "select") {
+    const have = new Set(selectedIds);
+    const next = [...selectedIds];
+    for (let i = from; i <= to; i++) {
+      const id = orderedIds[i];
+      if (!have.has(id)) {
+        have.add(id);
+        next.push(id);
+      }
+    }
+    return next.length === selectedIds.length ? (selectedIds as string[]) : next;
+  }
+  const range = new Set<string>();
+  for (let i = from; i <= to; i++) range.add(orderedIds[i]);
+  const next = selectedIds.filter((id) => !range.has(id));
+  return next.length === selectedIds.length ? (selectedIds as string[]) : next;
+}
+
 /** Уникальные id в исходном порядке выбора. */
 export function normalizeSelectionIds(ids: string[]): string[] {
   const seen = new Set<string>();

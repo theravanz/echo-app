@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added — Mobile send queue, smart fallback and AttachmentSheet drag-to-select
+
+- **Queue state and smart send** (`components/echo/app/media-preview-modal.tsx`, `lib/media-drafts.ts`):
+  - added `excludedIds: Set<string>` to `MediaPreviewModal`, reset on open; new drafts arrive included, deleting a draft removes its id, and toggling exclusion never changes `activeIndex` or closes the frame;
+  - added pure helpers `getSendQueue` / `getQueueNumber`; `send()` and `resetAllAndSendOriginal()` iterate included drafts (export progress uses the queue length) and caption goes to the first queue result; if the queue is empty, send falls back to the currently opened frame with the current caption instead of blocking the button;
+  - the mobile fullscreen header keeps the muted `safeIndex/total` viewing pill and adds a 40 px round queue toggle only when `total > 1`: `bg-primary` with the queue ordinal when included, transparent with `border-white/60` and empty content when excluded; `aria-pressed` and dynamic labels («В очереди отправки, номер N. Исключить» / «Исключён. Вернуть в отправку»).
+- **AttachmentSheet selection circles and drag-to-select** (`components/echo/app/attachment-sheet.tsx`, `lib/media-drafts.ts`):
+  - each 3-column grid thumbnail now has a 28×28 px top-right circle: translucent dark fill + white border when unselected, `bg-primary` with the 1-based selection number when selected;
+  - pressing a circle starts a pointer-captured gesture (`select` for an unselected start, `deselect` for a selected start), temporarily disables vertical scrolling of the gallery, resolves the cell under the finger through `data-media-index` + `document.elementFromPoint`, and applies the mode to the continuous index range between the start cell and current cell across rows;
+  - added `applyRangeSelection` with no artificial range-length cap, instant renumbering through `selectedIds.indexOf`, click suppression after drag gestures so release does not toggle the tile under the finger, and stable tile DOM (always-rendered selection overlay) so pointer capture survives re-renders.
+- **Tests** (`tests/media-drafts.test.mjs`): added `getSendQueue`/`getQueueNumber` coverage for excluded-frame renumbering, excluded/missing frames returning 0, all-excluded queue and non-mutating queue copy; added `applyRangeSelection` coverage for forward/backward ranges, clamping, idempotence and an unlimited 12-cell range.
+- **Verification:** `pnpm test` 223/223 and `npx tsc --noEmit` pass. Manual mobile QA remains pending.
+
 ### Added — Photo editor: text overlay tool
 
 - **Text tool UI** (`components/echo/app/media-preview-modal.tsx`, `components/echo/app/media-editor/editor-stage.tsx`):

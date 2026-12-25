@@ -20,6 +20,8 @@ import {
 import { cn } from "@/lib/utils";
 import { registerNavLayer } from "@/lib/back-nav";
 import {
+  getQueueNumber,
+  getSendQueue,
   revokeDraftPreview,
   type DraftMedia,
 } from "@/lib/media-drafts";
@@ -115,6 +117,7 @@ export function MediaPreviewModal({
   onRemoveDraft,
 }: MediaPreviewModalProps) {
   const [localDrafts, setLocalDrafts] = useState<DraftMedia[]>([]);
+  const [excludedIds, setExcludedIds] = useState<Set<string>>(() => new Set());
   const [activeIndex, setActiveIndex] = useState(0);
   const [htmlDragActive, setHtmlDragActive] = useState(false);
   const [states, setStates] = useState<Record<string, EditState>>({});
@@ -191,6 +194,7 @@ export function MediaPreviewModal({
     const start = Math.max(0, Math.min(initialIndex, Math.max(0, drafts.length - 1)));
     seenDraftIdsRef.current = new Set(drafts.map((d) => d.draftId));
     setLocalDrafts(drafts);
+    setExcludedIds(new Set());
     setActiveIndex(start);
     setHtmlDragActive(false);
     const initialStates: Record<string, EditState> = {};
@@ -238,9 +242,38 @@ export function MediaPreviewModal({
   const safeIndex = Math.min(activeIndex, Math.max(0, total - 1));
   const current = localDrafts[safeIndex] ?? null;
   const currentId = current?.draftId ?? "";
+  const queue = useMemo(
+    () => getSendQueue(localDrafts, excludedIds),
+    [localDrafts, excludedIds],
+  );
+  // Если пользователь исключил все кадры, «Отправить» отправляет текущий открытый кадр.
+  const sendQueue = queue.length > 0 ? queue : current ? [current] : [];
+  const currentExcluded = Boolean(currentId && excludedIds.has(currentId));
+  const currentQueueNumber = currentId
+    ? getQueueNumber(localDrafts, excludedIds, currentId)
+    : 0;
   const edit = states[currentId] ?? emptyEdit();
   const isVideo = current?.kind === "video";
   const dirty = caption.length > 0 || Object.values(states).some((s) => hasAnyEdit(s));
+
+  const toggleExcluded = useCallback((draftId: string) => {
+    if (!draftId) return;
+    setExcludedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(draftId)) next.delete(draftId);
+      else next.add(draftId);
+      return next;
+    });
+  }, []);
+
+  const dropExcludedId = useCallback((draftId: string) => {
+    setExcludedIds((prev) => {
+      if (!prev.has(draftId)) return prev;
+      const next = new Set(prev);
+      next.delete(draftId);
+      return next;
+    });
+  }, []);
 
   const updateEdit = useCallback(
     (updater: (prev: EditState) => EditState) => {
@@ -537,6 +570,7 @@ export function MediaPreviewModal({
     if (localDrafts.length <= 1) {
       revokeDraftPreview(current);
       setLocalDrafts([]);
+      dropExcludedId(current.draftId);
       onRemoveDraft?.(current.draftId);
       onClose("deleted-last");
       return;
@@ -544,6 +578,7 @@ export function MediaPreviewModal({
     revokeDraftPreview(current);
     const next = localDrafts.filter((d) => d.draftId !== current.draftId);
     setLocalDrafts(next);
+    dropExcludedId(current.draftId);
     setActiveIndex(Math.min(safeIndex, next.length - 1));
     setActiveTool("none");
     setSelectedTextId(null);
@@ -661,15 +696,15 @@ export function MediaPreviewModal({
   };
 
   const send = async () => {
-    if (exportingRef.current || localDrafts.length === 0) return;
+    if (exportingRef.current || sendQueue.length === 0) return;
     setError(null);
     setExporting(true);
     setExportProgress("");
     try {
       const results: EditedMediaItem[] = [];
-      for (let i = 0; i < localDrafts.length; i++) {
-        const d = localDrafts[i];
-        setExportProgress(`Экспорт ${i + 1}/${localDrafts.length}…`);
+      for (let i = 0; i < sendQueue.length; i++) {
+        const d = sendQueue[i];
+        setExportProgress(`Экспорт ${i + 1}/${sendQueue.length}…`);
         if (d.kind === "video") {
           let width = d.width;
           let height = d.height;
@@ -1072,7 +1107,7 @@ export function MediaPreviewModal({
         onDragLeave={onRootDragLeave}
         onDrop={onRootDrop}
       >
-        <div className="h-12 px-2 flex items-center justify-between bg-black/80 backdrop-blur shrink-0">
+        <div className="h-12 px-2 flex items-center justify-between gap-1 bg-black/80 backdrop-blur shrink-0">
           <button
             type="button"
             aria-label="Закрыть"
@@ -1080,16 +1115,46 @@ export function MediaPreviewModal({
               if (activeTool !== "none") deactivateTool();
               else requestClose();
             }}
-            className="w-10 h-10 rounded-full flex items-center justify-center text-zinc-200 hover:bg-white/10"
+            className="w-10 h-10 rounded-full flex items-center justify-center text-zinc-200 hover:bg-white/10 shrink-0"
           >
             <TbArrowLeft className="w-5 h-5" />
           </button>
-          <div className="truncate text-sm font-semibold text-zinc-100 px-2">
+          <div className="truncate text-sm font-semibold text-zinc-100 px-1 min-w-0 flex-1 text-center">
             {chatName || "Медиа"}
           </div>
-          <span className="rounded-full bg-white/10 px-2.5 py-1 text-xs text-zinc-200 tabular-nums shrink-0">
-            {safeIndex + 1} / {total}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              aria-label={`Просмотр: кадр ${safeIndex + 1} из ${total}`}
+              className="rounded-full border border-white/10 bg-white/[0.07] px-2 py-1 text-[11px] leading-none text-zinc-400 tabular-nums"
+            >
+              {safeIndex + 1}/{total}
+            </span>
+            {total > 1 && (
+              <button
+                type="button"
+                aria-pressed={!currentExcluded}
+                aria-label={
+                  currentExcluded
+                    ? "Исключён. Вернуть в отправку"
+                    : `В очереди отправки, номер ${currentQueueNumber}. Исключить`
+                }
+                title={
+                  currentExcluded
+                    ? "Исключён. Вернуть в отправку"
+                    : `В очереди отправки, №${currentQueueNumber}. Исключить`
+                }
+                onClick={() => toggleExcluded(current.draftId)}
+                className={cn(
+                  "w-10 h-10 rounded-full border flex items-center justify-center text-sm font-semibold tabular-nums shrink-0 transition-colors",
+                  currentExcluded
+                    ? "border-white/60 bg-transparent text-transparent"
+                    : "border-transparent bg-primary text-primary-foreground",
+                )}
+              >
+                {currentExcluded ? null : currentQueueNumber}
+              </button>
+            )}
+          </div>
         </div>
 
         <div
@@ -1204,7 +1269,8 @@ export function MediaPreviewModal({
             <button
               type="button"
               aria-label="Отправить"
-              disabled={exporting || total === 0}
+              title="Отправить"
+              disabled={exporting}
               onClick={() => void send()}
               className="h-11 min-w-11 px-3 rounded-full bg-primary text-primary-foreground flex items-center justify-center gap-1.5 text-xs font-semibold disabled:opacity-50"
             >
@@ -1321,7 +1387,7 @@ export function MediaPreviewModal({
                     resetAllAndSendOriginal();
                   }}
                   disabled={exporting}
-                  className="w-full text-left rounded-lg px-2 py-2 text-zinc-200 hover:bg-white/10 text-xs"
+                  className="w-full text-left rounded-lg px-2 py-2 text-zinc-200 hover:bg-white/10 text-xs disabled:opacity-40"
                 >
                   Отправить как файл
                 </button>
@@ -1447,7 +1513,7 @@ export function MediaPreviewModal({
             type="button"
             aria-label="Отправить"
             title="Отправить"
-            disabled={exporting || total === 0}
+            disabled={exporting}
             onClick={() => void send()}
             className="h-10 min-w-10 px-1 rounded-xl bg-primary text-primary-foreground flex items-center justify-center disabled:opacity-50 shrink-0"
           >
@@ -1464,13 +1530,16 @@ export function MediaPreviewModal({
   );
 
   function resetAllAndSendOriginal() {
-    // Быстрый путь: оригиналы без правок и без сжатия.
+    // Быстрый путь: оригиналы без правок и без сжатия, только кадры очереди.
     void (async () => {
       if (exportingRef.current) return;
+      const pending = getSendQueue(localDrafts, excludedIds);
+      const targets = pending.length > 0 ? pending : current ? [current] : [];
+      if (targets.length === 0) return;
       setExporting(true);
       try {
         const results: EditedMediaItem[] = [];
-        for (const d of localDrafts) {
+        for (const d of targets) {
           if (d.kind === "video") {
             let width = d.width;
             let height = d.height;
