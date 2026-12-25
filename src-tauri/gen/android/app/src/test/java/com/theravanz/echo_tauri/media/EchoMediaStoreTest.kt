@@ -105,6 +105,30 @@ class EchoMediaStoreTest {
     }
 
     @Test
+    fun readProjectionForKind_omitsColumnsUnavailableForImages() {
+        val image = readProjectionForKind("image", withOrientation = true)
+        assertTrue("_id" in image)
+        assertTrue("_size" in image)
+        assertTrue("orientation" in image)
+        assertFalse("duration" in image)
+
+        val imageLegacy = readProjectionForKind("image", withOrientation = false)
+        assertFalse("orientation" in imageLegacy)
+        assertFalse("duration" in imageLegacy)
+    }
+
+    @Test
+    fun readProjectionForKind_keepsDurationForVideo() {
+        val video = readProjectionForKind("video", withOrientation = true)
+        assertTrue("duration" in video)
+        assertTrue("orientation" in video)
+
+        val videoLegacy = readProjectionForKind("video", withOrientation = false)
+        assertTrue("duration" in videoLegacy)
+        assertFalse("orientation" in videoLegacy)
+    }
+
+    @Test
     fun extensionForMedia_prefersFileNameThenMime() {
         assertEquals("mp4", extensionForMedia("video/mp4", "clip.MP4"))
         assertEquals("webm", extensionForMedia("video/webm", "clip.unknown-ext-too-long"))

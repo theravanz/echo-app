@@ -121,6 +121,27 @@ internal fun extensionForMedia(mime: String?, fileName: String?): String {
     }
 }
 
+/**
+ * Проекция для чтения одной записи из коллекции Images/Video.
+ * `duration` нужен только видео, `orientation` доступна начиная с API 29;
+ * лишние колонки на части версий Android приводят к IllegalArgumentException.
+ */
+internal fun readProjectionForKind(kind: String, withOrientation: Boolean): Array<String> {
+    val cols = mutableListOf(
+        "_id",
+        "media_type",
+        "width",
+        "height",
+        "date_added",
+        "mime_type",
+        "_display_name",
+        "_size",
+    )
+    if (kind == "video") cols.add("duration")
+    if (withOrientation) cols.add("orientation")
+    return cols.toTypedArray()
+}
+
 private val MEDIA_ID_REGEX = Regex("^android:(image|video):([0-9]{1,19})$")
 
 // ─────────────────────────────── Store ───────────────────────────────
@@ -272,9 +293,15 @@ object EchoMediaStore {
         }
     }
 
+    /**
+     * Список строится строго по primary-хранилищу: непрозрачный id
+     * `android:<kind>:<MediaStore _id>` не содержит имя тома, а id из разных
+     * volume могут совпадать. Синтетический `VOLUME_EXTERNAL` объединяет SD-карту
+     * и primary, из-за чего read() потом открывал чужую/несуществующую запись.
+     */
     private fun filesCollectionUri(): Uri {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         } else {
             MediaStore.Files.getContentUri("external")
         }
@@ -316,27 +343,45 @@ object EchoMediaStore {
             val assetJson = assetToJson(asset)
 
             if (row.mediaType == MEDIA_TYPE_IMAGE) {
-                val bytes = readImageBytes(ctx, resolved.uri)
-                    ?: return errorEnvelope("not_found", "Файл не найден в галерее")
-                if (bytes.size > INLINE_LIMIT) {
-                    return errorEnvelope("too_large", "Изображение больше 24 МБ")
-                }
-                if (bytes.isEmpty()) {
-                    return errorEnvelope("not_found", "Файл пуст")
-                }
                 val mime = row.mime?.takeIf { it.isNotBlank() } ?: "image/jpeg"
                 val fileName = row.displayName?.takeIf { it.isNotBlank() } ?: "image_${row.id}.jpg"
-                val data = JSONObject().apply {
-                    put("asset", assetJson)
-                    put("mime", mime)
-                    put("fileName", fileName)
-                    put("size", bytes.size.toLong())
-                    put("dataBase64", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                    put("cachedPath", JSONObject.NULL)
+
+                // Большие фото не отдаём ошибкой too_large: читаем поток
+                // ContentResolver в AppCache и возвращаем cachedPath — так же,
+                // как видео. Иначе фото > 24 МБ (48/108 МП) вообще нельзя открыть.
+                val knownTooLarge = row.size > INLINE_LIMIT
+                val inline = if (knownTooLarge) null else readImageBytes(ctx, resolved.uri)
+                if (inline == null && !knownTooLarge) {
+                    return errorEnvelope("not_found", "Файл не найден в галерее")
                 }
-                okEnvelope(data)
+                if (inline != null && inline.isEmpty()) {
+                    return errorEnvelope("not_found", "Файл пуст")
+                }
+                if (inline != null && inline.size <= INLINE_LIMIT) {
+                    val data = JSONObject().apply {
+                        put("asset", assetJson)
+                        put("mime", mime)
+                        put("fileName", fileName)
+                        put("size", inline.size.toLong())
+                        put("dataBase64", Base64.encodeToString(inline, Base64.NO_WRAP))
+                        put("cachedPath", JSONObject.NULL)
+                    }
+                    okEnvelope(data)
+                } else {
+                    val copied = copyToCache(ctx, resolved.uri, rawId, row)
+                        ?: return errorEnvelope("not_found", "Файл не найден в галерее")
+                    val data = JSONObject().apply {
+                        put("asset", assetJson)
+                        put("mime", mime)
+                        put("fileName", fileName)
+                        put("size", copied.length())
+                        put("dataBase64", JSONObject.NULL)
+                        put("cachedPath", copied.absolutePath)
+                    }
+                    okEnvelope(data)
+                }
             } else {
-                val copied = copyVideoToCache(ctx, resolved.uri, rawId, row)
+                val copied = copyToCache(ctx, resolved.uri, rawId, row)
                     ?: return errorEnvelope("not_found", "Файл не найден в галерее")
                 val mime = row.mime?.takeIf { it.isNotBlank() } ?: "video/mp4"
                 val fileName = row.displayName?.takeIf { it.isNotBlank() }
@@ -362,11 +407,15 @@ object EchoMediaStore {
 
     private fun queryRowById(resolver: ContentResolver, parsed: ParsedMediaId): RawRow? {
         val uri = contentUriForKind(parsed.kind, parsed.id)
+        // Проекция зависит от типа: у Images до API 29 нет колонки duration,
+        // а orientation появилась только в API 29 — иначе query падает
+        // IllegalArgumentException и чтение фото превращается в native_error.
+        val canUseOrientation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val cursor = try {
-            resolver.query(uri, COLUMNS_WITH_ORIENTATION, null, null, null)
+            resolver.query(uri, readProjectionForKind(parsed.kind, canUseOrientation), null, null, null)
         } catch (e: Exception) {
             Log.w(TAG, "single query with orientation failed: ${e.javaClass.simpleName}")
-            resolver.query(uri, CORE_COLUMNS, null, null, null)
+            resolver.query(uri, readProjectionForKind(parsed.kind, false), null, null, null)
         } ?: return null
         try {
             if (!cursor.moveToFirst()) return null
@@ -380,8 +429,40 @@ object EchoMediaStore {
     }
 
     private fun readImageBytes(ctx: Context, uri: Uri): ByteArray? {
-        val stream = ctx.contentResolver.openInputStream(uri) ?: return null
+        val stream = openMediaStream(ctx, uri) ?: return null
         return stream.use { readLimited(it, INLINE_LIMIT + 1) }
+    }
+
+    /**
+     * Открыть оригинал через ContentResolver (Scoped Storage friendly):
+     * никаких путей из MediaStore.DATA и прямого доступа к /storage/emulated/0.
+     * На некоторых прошивках item-URI коллекции Images/Video не открывается —
+     * пробуем Files-URI того же primary-тома.
+     */
+    private fun openMediaStream(ctx: Context, uri: Uri): InputStream? {
+        val resolver = ctx.contentResolver
+        try {
+            resolver.openInputStream(uri)?.let { return it }
+        } catch (e: Exception) {
+            Log.w(TAG, "openInputStream failed for $uri: ${e.javaClass.simpleName}: ${e.message ?: ""}")
+        }
+        val fallbackUri = runCatching {
+            val id = ContentUris.parseId(uri)
+            val files = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Files.getContentUri("external")
+            }
+            ContentUris.withAppendedId(files, id)
+        }.getOrNull()
+        if (fallbackUri != null && fallbackUri != uri) {
+            try {
+                resolver.openInputStream(fallbackUri)?.let { return it }
+            } catch (e: Exception) {
+                Log.w(TAG, "openInputStream fallback failed for $fallbackUri: ${e.javaClass.simpleName}: ${e.message ?: ""}")
+            }
+        }
+        return null
     }
 
     private fun readLimited(input: InputStream, maxBytes: Int): ByteArray {
@@ -399,7 +480,7 @@ object EchoMediaStore {
         return out.toByteArray()
     }
 
-    private fun copyVideoToCache(
+    private fun copyToCache(
         ctx: Context,
         uri: Uri,
         rawId: String,
@@ -413,7 +494,7 @@ object EchoMediaStore {
         val hash = sha1Hex(rawId)
         val dest = File(dir, "$hash.$ext")
         val tmp = File(dir, "$hash.$ext.tmp")
-        val input = ctx.contentResolver.openInputStream(uri) ?: return null
+        val input = openMediaStream(ctx, uri) ?: return null
 
         try {
             input.use { ins ->
@@ -734,7 +815,13 @@ object EchoMediaStore {
     }
 
     private fun contentUriForKind(kind: String, id: Long): Uri {
-        val collection = if (kind == "video") {
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (kind == "video") {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+        } else if (kind == "video") {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         } else {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI

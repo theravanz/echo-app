@@ -16,3 +16,7 @@ export function resetTauriStub() {
   tauriState.calls.length = 0;
   tauriState.invokeHandler = null;
 }
+
+export function convertFileSrc(path) {
+  return `asset://localhost/${encodeURIComponent(path)}`;
+}

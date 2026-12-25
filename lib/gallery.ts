@@ -1,6 +1,6 @@
 "use client";
 
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { BaseDirectory, readFile, remove } from "@tauri-apps/plugin-fs";
 import { inferMimeFromName, makeDraftId, resolveFileMime } from "./media-drafts";
 
@@ -31,6 +31,12 @@ export interface MediaAssetContent {
   size: number;
   dataBase64: string | null;
   cachedPath: string | null;
+  /**
+   * Необязательный URL/путь, который плагин галереи может вернуть вместо
+   * cachedPath (например, webPath / convertFileSrc / content:// на Android).
+   * Нативный мост Echo его не отдаёт, но JS умеет его прочитать как fallback.
+   */
+  webPath?: string | null;
 }
 
 export type GalleryErrorCode =
@@ -468,6 +474,165 @@ export function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
+function errorText(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name;
+  if (typeof err === "string") return err;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+function bytesToFile(bytes: Uint8Array, name: string, mime: string): File {
+  const buffer = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(buffer).set(bytes);
+  return new File([buffer], name, { type: mime });
+}
+
+function fileUrlToFsPath(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "file:") return null;
+    return decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+}
+
+/** Прочитать байты по URL (convertFileSrc / asset:// / http(s) / content:// через fetch). */
+async function readBytesViaUrl(rawUrl: string): Promise<Uint8Array> {
+  const reasons: string[] = [];
+  const candidates: string[] = [];
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      const converted = convertFileSrc(rawUrl);
+      if (converted && converted !== rawUrl) candidates.push(converted);
+    } catch (err) {
+      reasons.push(`convertFileSrc: ${errorText(err)}`);
+    }
+  }
+  if (!candidates.includes(rawUrl)) candidates.push(rawUrl);
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength > 0) return new Uint8Array(buf);
+      reasons.push(`${url}: пустой ответ`);
+    } catch (err) {
+      reasons.push(`${url}: ${errorText(err)}`);
+    }
+  }
+  throw new Error(reasons.join("; ") || "не удалось прочитать URL");
+}
+
+const APP_CACHE_MARKER = "echo-media-pick/";
+
+/**
+ * Прочитать оригинал из cachedPath/webPath.
+ * Поддерживает:
+ *  • относительный путь в AppCache (`echo-media-pick/<sha1>.<ext>`);
+ *  • абсолютный путь из cacheDir (Kotlin возвращает `File.absolutePath`) —
+ *    сначала читаем как есть, затем через BaseDirectory.AppCache;
+ *  • хвост пути после `echo-media-pick/` (на случай несовпадения префикса
+ *    AppCache между нативным cacheDir и Tauri);
+ *  • file://, content://, asset:// и http(s) URL через convertFileSrc/fetch.
+ */
+async function readBytesFromPath(rawPath: string): Promise<Uint8Array> {
+  const original = rawPath.trim();
+  if (!original) throw new Error("пустой путь");
+
+  if (/^(content|asset|https?):\/\//i.test(original)) {
+    return readBytesViaUrl(original);
+  }
+
+  const reasons: string[] = [];
+  let fsPath = original;
+  if (/^file:\/\//i.test(original)) {
+    const converted = fileUrlToFsPath(original);
+    if (converted) {
+      fsPath = converted;
+    } else {
+      try {
+        return await readBytesViaUrl(original);
+      } catch (err) {
+        throw new Error(`file URL: ${errorText(err)}`);
+      }
+    }
+  }
+
+  type FsCandidate = { path: string; baseDir?: BaseDirectory };
+  const candidates: FsCandidate[] = [];
+  const markerIdx = fsPath.lastIndexOf(APP_CACHE_MARKER);
+  const tail = markerIdx >= 0 ? fsPath.slice(markerIdx) : null;
+
+  if (fsPath.startsWith("/")) {
+    candidates.push({ path: fsPath });
+    candidates.push({ path: fsPath, baseDir: BaseDirectory.AppCache });
+  } else {
+    candidates.push({ path: fsPath, baseDir: BaseDirectory.AppCache });
+    candidates.push({ path: fsPath });
+  }
+  if (tail && tail !== fsPath) {
+    candidates.push({ path: tail, baseDir: BaseDirectory.AppCache });
+  }
+
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = `${candidate.baseDir ?? "abs"}::${candidate.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = candidate.baseDir ? `appCache:${candidate.path}` : candidate.path;
+    try {
+      const bytes = await readFile(
+        candidate.path,
+        candidate.baseDir ? { baseDir: candidate.baseDir } : undefined,
+      );
+      if (bytes && bytes.byteLength > 0) return bytes;
+      reasons.push(`${label}: файл пуст`);
+    } catch (err) {
+      reasons.push(`${label}: ${errorText(err)}`);
+    }
+  }
+
+  // Последняя попытка для абсолютного пути: asset-протокол Tauri.
+  if (fsPath.startsWith("/") && typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      return await readBytesViaUrl(convertFileSrc(fsPath));
+    } catch (err) {
+      reasons.push(`convertFileSrc: ${errorText(err)}`);
+    }
+  }
+
+  throw new Error(reasons.join("; ") || "неизвестная ошибка чтения");
+}
+
+/** Удалить временную копию из AppCache (best-effort, ошибки только логируем). */
+async function cleanupCachedFile(rawPath: string): Promise<void> {
+  const path = rawPath.trim();
+  if (!path || /^(content|asset|https?):\/\//i.test(path)) return;
+  const fsPath = /^file:\/\//i.test(path) ? (fileUrlToFsPath(path) ?? path) : path;
+  const markerIdx = fsPath.lastIndexOf(APP_CACHE_MARKER);
+  const tail = markerIdx >= 0 ? fsPath.slice(markerIdx) : null;
+  const attempts: Array<{ path: string; baseDir?: BaseDirectory }> = [];
+  if (fsPath.startsWith("/")) attempts.push({ path: fsPath });
+  attempts.push({ path: fsPath, baseDir: BaseDirectory.AppCache });
+  if (tail && tail !== fsPath) attempts.push({ path: tail, baseDir: BaseDirectory.AppCache });
+  const seen = new Set<string>();
+  for (const attempt of attempts) {
+    const key = `${attempt.baseDir ?? "abs"}::${attempt.path}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      await remove(attempt.path, attempt.baseDir ? { baseDir: attempt.baseDir } : undefined);
+      return;
+    } catch {
+      /* кэш мог быть уже удалён или путь не в scope — не критично */
+    }
+  }
+}
+
 export async function materializeAssetFile(
   content: MediaAssetContent,
   fallbackFile?: File,
@@ -475,22 +640,44 @@ export async function materializeAssetFile(
   if (fallbackFile) return fallbackFile;
   const mime = content.mime || (content.asset.mediaType === "video" ? "video/mp4" : "image/jpeg");
   const name = content.fileName || (content.asset.mediaType === "video" ? "video.mp4" : "image.jpg");
+  const assetId = content.asset?.id ?? name;
+  const reasons: string[] = [];
+
   if (content.dataBase64) {
-    const bytes = base64ToBytes(content.dataBase64);
-    const buffer = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(buffer).set(bytes);
-    return new File([buffer], name, { type: mime });
-  }
-  if (content.cachedPath) {
-    const bytes = await readFile(content.cachedPath, { baseDir: BaseDirectory.AppCache });
     try {
-      await remove(content.cachedPath, { baseDir: BaseDirectory.AppCache });
-    } catch {
-      /* кэш мог быть уже удалён */
+      const bytes = base64ToBytes(content.dataBase64);
+      if (bytes.byteLength > 0) return bytesToFile(bytes, name, mime);
+      reasons.push("dataBase64: пустые байты");
+    } catch (err) {
+      reasons.push(`dataBase64: ${errorText(err)}`);
+      console.warn(`[GALLERY] base64 decode failed for ${assetId}:`, err);
     }
-    return new File([bytes], name, { type: mime });
   }
-  throw new GalleryError("not_found", "Не удалось прочитать выбранный файл");
+
+  const sources: Array<[label: string, path: string | null | undefined, cleanup: boolean]> = [
+    ["cachedPath", content.cachedPath, true],
+    ["webPath", content.webPath, false],
+  ];
+  for (const [label, rawPath, cleanup] of sources) {
+    const path = rawPath?.trim();
+    if (!path) continue;
+    try {
+      const bytes = await readBytesFromPath(path);
+      if (cleanup) await cleanupCachedFile(path);
+      return bytesToFile(bytes, name, mime);
+    } catch (err) {
+      const reason = `${label} (${path}): ${errorText(err)}`;
+      reasons.push(reason);
+      console.error(`[GALLERY] ${label} read failed for ${assetId}: ${reason}`);
+    }
+  }
+
+  if (reasons.length === 0) {
+    reasons.push("нативный мост вернул dataBase64=null, cachedPath=null и webPath=null");
+  }
+  const detail = reasons.join(" | ");
+  console.error(`[GALLERY] materializeAssetFile failed for ${assetId}: ${detail}`);
+  throw new GalleryError("not_found", `Не удалось прочитать выбранный файл: ${detail}`);
 }
 
 export function galleryMimeOrFallback(name: string, mime: string): string {

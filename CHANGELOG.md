@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed — Android gallery: «Не удалось открыть выбранный файл» при выборе из AttachmentSheet
+
+- **Opaque MediaStore id теперь однозначно указывает на primary-том** (`EchoMediaStore.kt`):
+  - `list` запрашивает `MediaStore.Files.getContentUri(VOLUME_EXTERNAL_PRIMARY)` вместо синтетического `VOLUME_EXTERNAL` (id из SD-карты и primary могли совпадать, а `read()` затем открывал чужую/несуществующую запись);
+  - `contentUriForKind` строит `content://media/external_primary/(images|video)/media/<id>` на API 29+; оригинал читается только через `ContentResolver.openInputStream` / `openMediaStream` (без `MediaStore.DATA` и сырых путей `/storage/emulated/0/...`), с fallback на Files-URI того же тома;
+  - проекция для одной записи зависит от типа (`readProjectionForKind`): `duration` только для видео, `orientation` только на API 29+ — иначе на части устройств `query` падал с `IllegalArgumentException: Invalid column`;
+  - фото больше inline-лимита 24 МБ больше не отклоняются ошибкой `too_large`: поток копируется в `cacheDir/echo-media-pick/<sha1>.<ext>` и возвращается `cachedPath` (как у видео).
+- **Надёжная материализация в JS** (`lib/gallery.ts`):
+  - `materializeAssetFile` декодирует `dataBase64`, при ошибке/отсутствии откатывается на `cachedPath` и `webPath`;
+  - `readBytesFromPath` читает относительный путь в `AppCache`, абсолютный путь из `cacheDir` (сначала напрямую, затем с `BaseDirectory.AppCache`, затем по хвосту `echo-media-pick/...`), а также `file://`, `content://`, `asset://`, `http(s)://` через `convertFileSrc()` + `fetch()`; пустые байты считаются ошибкой;
+  - временная копия удаляется best-effort после успешного чтения; при отказе всех источников в консоль пишется реальная причина по каждому (`[GALLERY] ...`), а `GalleryError` содержит сводку причин;
+  - `addFromAssetIds` логирует `{ id, code, message, cause }` (`hooks/echo/use-media-drafts.ts`).
+- **CSP** (`src-tauri/tauri.conf.json`): в `img-src` добавлен `blob:`, чтобы превью `URL.createObjectURL(file)` в `MediaPreviewModal` не блокировались WebView.
+- **Тесты:** Kotlin `readProjectionForKind` (Images/Video, с/без orientation), Node `tests/gallery-materialize.test.mjs` (base64, битый base64 → cachedPath, Android absolute path, несовпадающий cache-префикс, `webPath`/`content://` через `convertFileSrc`, понятная ошибка и логи).
+
 ### Added — Mobile send queue, smart fallback and AttachmentSheet drag-to-select
 
 - **Queue state and smart send** (`components/echo/app/media-preview-modal.tsx`, `lib/media-drafts.ts`):

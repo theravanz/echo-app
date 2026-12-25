@@ -243,7 +243,19 @@ export function useMediaDrafts(max: number = MAX_MEDIA_BATCH): UseMediaDraftsRes
           prepared.push(draft);
         } catch (err) {
           failed += 1;
-          console.error("[MEDIA-DRAFTS] read asset failed:", id, normalizeGalleryError(err));
+          const ge = normalizeGalleryError(err);
+          const cause =
+            err instanceof Error && err.cause
+              ? err.cause instanceof Error
+                ? err.cause.message
+                : String(err.cause)
+              : undefined;
+          console.error("[MEDIA-DRAFTS] read asset failed:", {
+            id,
+            code: ge.code,
+            message: ge.message,
+            cause,
+          });
         }
       }
 
